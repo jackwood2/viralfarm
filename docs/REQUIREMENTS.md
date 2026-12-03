@@ -72,6 +72,45 @@ autopilot on a channel they've actually set up and generated real content in.
 | `REQ-PROD-08` | A channel's AI spend never exceeds its configured budget cap (`REQ-PROD-02`); the system blocks or warns before an action that would exceed it. | Brainstorming decision, 2026-12-03 — the differentiator vs. autonomous "black box" competitors, see `docs/evidence/competitors.md` |
 | `REQ-PROD-09` | Creator can configure a channel to run in **autopilot**: a standing topic + cadence (e.g. daily), generating and posting automatically up to the budget cap, without per-video approval. For the Saturday demo this must be configurable and triggerable on demand ("run now"); it does **not** need to run unattended on a real schedule during the hackathon. | Brainstorming decision, 2026-12-03 |
 
+### 3.1.1 Granular breakdown
+
+`REQ-PROD-01`–`09` above are the acceptance-level statements (each still has its own end-to-end
+RTM test). The rows below decompose each into precisely testable sub-requirements — inputs,
+states, edge cases — so an Implementer doesn't have to guess and a Verifier doesn't have to
+invent the bar. **Additive only**: none of `REQ-PROD-01`–`09`'s wording changed; nothing here
+overrides them, each row only sharpens one.
+
+| ID | Requirement | Refines | Source |
+|---|---|---|---|
+| `REQ-PROD-10` | If a connection attempt fails (auth error, revoked token, provider outage), the UI shows a clear error; the channel is never left appearing "connected" when it isn't. | `REQ-PROD-01` | Brainstorming decision, 2026-12-03 |
+| `REQ-PROD-11` | Creator can see, per channel, which account(s) are connected, and can disconnect/reconnect. | `REQ-PROD-01` | Brainstorming decision, 2026-12-03 |
+| `REQ-PROD-12` | Required fields to create a channel: name (non-empty), niche/standing topic (non-empty), budget cap (numeric, > 0). Submission is rejected with a clear message if any is missing or invalid. | `REQ-PROD-02` | Brainstorming decision, 2026-12-03 |
+| `REQ-PROD-13` | Channel name must be unique per creator account. A duplicate name is rejected with a clear error — never silently overwritten or duplicated. | `REQ-PROD-02` | Brainstorming decision, 2026-12-03 |
+| `REQ-PROD-14` | Creator can edit a channel's niche and budget cap after creation. Lowering the cap below already-committed spend for the period does not retroactively fail or undo anything already generated — it only constrains future actions. | `REQ-PROD-02` | Brainstorming decision, 2026-12-03 |
+| `REQ-PROD-15` | Creator can view a list of their channels showing, per channel: niche, spend-vs-cap, and connected-account status at a glance. | `REQ-PROD-02` | Brainstorming decision, 2026-12-03 |
+| `REQ-PROD-16` | An idea is non-empty text within a sane length limit, and must be associated with exactly one existing channel — it cannot be submitted without a channel already created. | `REQ-PROD-03` | Brainstorming decision, 2026-12-03 |
+| `REQ-PROD-17` | The timeline-generation LLM call is itself a budget-checked spend, but cheap enough that it is blocked only when the channel's remaining manual-generation budget (`REQ-PROD-14`) is zero or negative — not gated by the stricter full-video cost check in `REQ-PROD-21`. | `REQ-PROD-04` | Brainstorming decision, 2026-12-03 |
+| `REQ-PROD-18` | The returned timeline is editable by the creator — reorder, edit, or delete beats; edit hook/body/CTA text — before approval. | `REQ-PROD-04` | Brainstorming decision, 2026-12-03 |
+| `REQ-PROD-19` | No video-generation spend (TTS, stock footage, render) occurs until the creator explicitly approves the timeline. This governs the **manual** flow; `REQ-PROD-36` defines the intentional autopilot exception. | `REQ-PROD-04` | Brainstorming decision, 2026-12-03 |
+| `REQ-PROD-20` | Creator can discard a proposed timeline without approving it; only the (cheap) timeline-generation spend already incurred is lost. | `REQ-PROD-04` | Brainstorming decision, 2026-12-03 |
+| `REQ-PROD-21` | Before generation starts, the system estimates its cost and checks it against the channel's remaining manual-generation budget; if insufficient, generation is blocked up front with a clear message rather than started and left failing partway. | `REQ-PROD-05` | Brainstorming decision, 2026-12-03 |
+| `REQ-PROD-22` | Generation produces one TTS voiceover track matching the approved script, one or more relevant stock B-roll clips, and text-hook overlays for at least the hook beat. | `REQ-PROD-05` | Brainstorming decision, 2026-12-03 |
+| `REQ-PROD-23` | Voiceover, B-roll, and text overlays are assembled into one rendered vertical (9:16) video file. | `REQ-PROD-05` | Brainstorming decision, 2026-12-03 |
+| `REQ-PROD-24` | If a generation sub-step fails, one automatic retry is attempted; if that also fails, the creator sees a clear failure state. No unbounded retry loop that could blow the budget cap. | `REQ-PROD-05` | Brainstorming decision, 2026-12-03 |
+| `REQ-PROD-25` | Creator can preview (watch) the rendered video before deciding to post or schedule it. | `REQ-PROD-05` | Brainstorming decision, 2026-12-03 |
+| `REQ-PROD-26` | Caption and hashtags are generated per video and are editable before posting. | `REQ-PROD-06` | Brainstorming decision, 2026-12-03 |
+| `REQ-PROD-27` | A bio is generated only on a channel's first-ever post, and is editable before being applied. Later posts do not regenerate it automatically. | `REQ-PROD-06` | Brainstorming decision, 2026-12-03 |
+| `REQ-PROD-28` | Creator can post a reviewed video live immediately, or schedule it for a specific future time. | `REQ-PROD-07` | Brainstorming decision, 2026-12-03 |
+| `REQ-PROD-29` | A scheduled post not yet fired can be cancelled or rescheduled. | `REQ-PROD-07` | Brainstorming decision, 2026-12-03 |
+| `REQ-PROD-30` | If posting fails (provider error, expired token), the creator sees a clear error and the rendered video remains available to retry posting — it is not lost. | `REQ-PROD-07` | Brainstorming decision, 2026-12-03 |
+| `REQ-PROD-31` | Every cost-incurring AI operation (timeline call, caption/hashtag/bio call, TTS, stock-footage fetch if paid, render compute if paid) is checked against remaining budget **before** running; an operation that would exceed the cap is blocked, not run-then-refunded. | `REQ-PROD-08` | Brainstorming decision, 2026-12-03 |
+| `REQ-PROD-32` | Creator can see current spend vs. cap per channel, updated after each AI operation, not only at day's end. | `REQ-PROD-08` | Brainstorming decision, 2026-12-03 |
+| `REQ-PROD-33` | If remaining manual-generation budget is insufficient for a full video generation, the creator is warned before investing time reviewing/approving a timeline that can't be completed. | `REQ-PROD-08` | Brainstorming decision, 2026-12-03 |
+| `REQ-PROD-34` | Autopilot configuration is a standing topic (defaults to the channel's niche, overridable) plus a cadence (e.g. daily) plus **its own separate budget cap**, distinct from the channel's manual-generation cap (`REQ-PROD-02`/`14`) — autopilot spend never draws against or is constrained by manual-flow budget, and vice versa. | `REQ-PROD-09` | Decision, 2026-12-03 — chosen over a shared cap so a creator can let autopilot run a higher (or lower) spend than they'd approve per-video manually |
+| `REQ-PROD-35` | Enabling autopilot requires an active paid plan (ties to `REQ-MON-02`). | `REQ-PROD-09` | Brainstorming decision, 2026-12-03 |
+| `REQ-PROD-36` | Autopilot's "run now" trigger executes one full cycle (idea from standing topic → timeline → generation → caption/bio → post) **without** per-video human timeline approval — an explicit, intentional exception to `REQ-PROD-19` — while still checking every AI operation against autopilot's own budget cap (`REQ-PROD-34`) exactly as `REQ-PROD-31` requires for the manual flow. | `REQ-PROD-09` | Brainstorming decision, 2026-12-03 |
+| `REQ-PROD-37` | For Day-1, autopilot does not need to fire unattended on a real schedule; the manual "run now" trigger (`REQ-PROD-36`) satisfies the requirement. | `REQ-PROD-09` | Brainstorming decision, 2026-12-03 |
+
 ### 3.2 Monetization
 
 | ID | Requirement | Source |
@@ -79,6 +118,14 @@ autopilot on a channel they've actually set up and generated real content in.
 | `REQ-MON-01` | The first generated video on a new channel is free. | Brainstorming decision, 2026-12-03 |
 | `REQ-MON-02` | Posting a video live, generating beyond the first free video, or enabling autopilot requires an active paid plan, purchased via Stripe Checkout inside the app. | Brainstorming decision, 2026-12-03 |
 | `REQ-MON-03` | A real Stripe charge, completed by the customer in `REQ-AUD-02`, during the hackathon, is what satisfies §1's "sold" criterion. | Brainstorming decision, 2026-12-03 |
+
+### 3.2.1 Granular breakdown
+
+| ID | Requirement | Refines | Source |
+|---|---|---|---|
+| `REQ-MON-04` | A single flat-price paid plan for Day-1 unlocks live posting, generation beyond the first free video, and autopilot together — no per-feature micro-paywalls. Keeps the Stripe integration to one Checkout price. | `REQ-MON-02` | Decision, 2026-12-03 — minimizes build surface |
+| `REQ-MON-05` | "First video free" is scoped **per channel**, not per account — creating multiple channels each grants one free video. **Known, accepted gap for Day-1** — not worth build time today; the real customer only needs one channel for the demo. Not silently discovered later: tracked explicitly here. | `REQ-MON-01` | Decision, 2026-12-03 |
+| `REQ-MON-06` | If payment fails (e.g. card declined) mid-checkout, the creator sees a clear error, remains on the free tier, and no feature partially unlocks. | `REQ-MON-02` | Brainstorming decision, 2026-12-03 |
 
 ---
 

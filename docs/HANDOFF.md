@@ -5,10 +5,14 @@ or `RTM.md`, they win.
 
 ## Current state (2026-12-03)
 
-- `docs/REQUIREMENTS.md` is **frozen (v1.0)** — 24 live requirements, all with an RTM row
-  (`node tools/check-rtm.js` passes). Two assumptions remain genuinely open: `A2` (posting
-  provider: Ayrshare vs. fallback) and `A3` (Stripe mode), both with a Saturday-morning decision
-  deadline — see REQUIREMENTS.md §0.
+- `docs/REQUIREMENTS.md` is **frozen (v1.0)** — 55 live requirements (the original 9 `REQ-PROD`
+  + 3 `REQ-MON` acceptance-level statements, each now decomposed additively into granular,
+  precisely testable sub-requirements with a `Refines` column back to its parent — nothing
+  renumbered, nothing reworded). All 55 have an RTM row (`node tools/check-rtm.js` passes). Two
+  assumptions remain genuinely open: `A2` (posting provider: Ayrshare vs. fallback) and `A3`
+  (Stripe mode), both with a Saturday-morning decision deadline — see REQUIREMENTS.md §0. Note
+  `REQ-PROD-34`: autopilot has its **own separate budget cap**, distinct from the channel's
+  manual-generation cap — a deliberate decision, not an oversight.
 - `docs/RTM.md` rows are all `planned` or `n/a` — no code exists yet. Every test named there
   still needs to be written before its requirement can be implemented (test-first, per
   `docs/ORCHESTRATION.md`'s Implementer role).
