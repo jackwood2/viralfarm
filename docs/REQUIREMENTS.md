@@ -4,7 +4,10 @@
 **Context:** AccelerateME hackathon, Saturday 2026-12-05. Judged in part on commercial track
 record — a real closed sale by end of day, not only a working demo.
 **Owner:** Jack Wood
-**Status:** v1.0 — frozen 2026-12-03. Two assumptions (A2, A3 below) remain genuinely open with
+**Status:** v1.1 — frozen 2026-12-03. v1.1 (same day) closed gaps found after the v1.0 freeze:
+creator accounts (§3.1.2), budget period and credits (§3.1.3), plan price and free-video rules
+(§3.2.1 `REQ-MON-07`–`10`), hosting and storage (§5 `REQ-TECH-09`–`11`). All additive — no
+existing row reworded or renumbered. Two assumptions (A2, A3 below) remain genuinely open with
 a decision deadline; everything else is locked.
 
 ---
@@ -111,6 +114,30 @@ overrides them, each row only sharpens one.
 | `REQ-PROD-36` | Autopilot's "run now" trigger executes one full cycle (idea from standing topic → timeline → generation → caption/bio → post) **without** per-video human timeline approval — an explicit, intentional exception to `REQ-PROD-19` — while still checking every AI operation against autopilot's own budget cap (`REQ-PROD-34`) exactly as `REQ-PROD-31` requires for the manual flow. | `REQ-PROD-09` | Brainstorming decision, 2026-12-03 |
 | `REQ-PROD-37` | For Day-1, autopilot does not need to fire unattended on a real schedule; the manual "run now" trigger (`REQ-PROD-36`) satisfies the requirement. | `REQ-PROD-09` | Brainstorming decision, 2026-12-03 |
 
+### 3.1.2 Creator accounts
+
+Added 2026-12-03 to close a gap: `REQ-PROD-13` ("per creator account") and `REQ-MON-02` (a paid
+plan belongs to someone) both assumed accounts, but nothing required them.
+
+| ID | Requirement | Refines | Source |
+|---|---|---|---|
+| `REQ-PROD-38` | Creator signs in with an **email magic link** — no password. The first sign-in with a new email creates the account. Every channel, idea, timeline, video, connected social account, and paid plan belongs to exactly one creator account. | — | Decision, 2026-12-03 — chosen over Google sign-in (needs an OAuth consent screen, shows an "unverified app" warning) and email+password (reset/hashing to build, no Day-1 benefit) |
+| `REQ-PROD-39` | A signed-out visitor requesting any app page is sent to sign-in, and any API route returns an unauthenticated error with no data. Exceptions: the sign-in page, the magic-link callback, and the payment provider's webhook. | `REQ-PROD-38` | Decision, 2026-12-03 |
+| `REQ-PROD-40` | A creator can read or change only their own data. A request for another creator's channel, video, or plan by ID is refused server-side; ownership is taken from the signed-in session, never from a client-supplied ID. | `REQ-PROD-38` | Decision, 2026-12-03 |
+| `REQ-PROD-41` | An expired or already-used magic link is rejected with a clear message and a way to request a new one. | `REQ-PROD-38` | Decision, 2026-12-03 |
+
+### 3.1.3 Budget accounting
+
+Added 2026-12-03 to close gaps: the budget rows above referred to "the period" and to "spend"
+without defining either.
+
+| ID | Requirement | Refines | Source |
+|---|---|---|---|
+| `REQ-PROD-42` | Both budget caps — the channel's manual-generation cap (`REQ-PROD-02`/`14`) and autopilot's separate cap (`REQ-PROD-34`) — apply per **calendar month in UTC**. Spend counts from 00:00 UTC on the 1st; at month rollover each cap's remaining budget resets to the full cap. Unused budget does not carry over. "Committed spend for the period" in `REQ-PROD-14` means spend in the current calendar month. | `REQ-PROD-08` | Decision, 2026-12-03 — chosen over lifetime (autopilot stalls permanently), daily, and rolling-30-day (hard to explain and test) because it's how a buyer budgets ("$X/month on this channel") |
+| `REQ-PROD-43` | Budget caps and spend are measured in **credits**. 1 credit = $0.01 of what ViralFarm actually pays providers, held as one config constant; an operation's cost rounds **up** to whole credits. Credits are a unit of measure only — never sold, granted, or pooled across channels; the creator sets each cap in credits. "AI spend" anywhere in this document means spend in credits. | `REQ-PROD-08` | Decision, 2026-12-03 — credits chosen over raw USD; measurement-only so `REQ-MON-04`'s single Stripe price is unaffected |
+| `REQ-PROD-44` | Before each cost-incurring operation, its **worst-case** cost is reserved against the relevant cap (manual or autopilot): for an LLM call, input tokens plus `max_tokens` at the provider's rates; for TTS, script length at the per-character rate; for any other paid step, its own upper bound. If the reservation exceeds remaining budget, the operation is blocked and never runs. On completion the actual cost is recorded and the rest of the reservation released; on failure, whatever the provider actually charged is recorded and the rest released. Remaining budget = cap − (recorded spend + open reservations), and recorded spend never exceeds the cap. The provider price constants used for these estimates must each trace to `docs/evidence/` (`REQ-EVID-01`). | `REQ-PROD-31` | Decision, 2026-12-03 — chosen over a fixed price list (spend drifts from reality) and typical-estimate-with-overshoot (breaks `REQ-PROD-08`'s "never exceeds") |
+| `REQ-PROD-45` | Checking and reserving is atomic per cap: two operations started at the same moment on the same cap cannot both pass a check that only one of them fits. | `REQ-PROD-44` | Decision, 2026-12-03 — without this, `REQ-PROD-44`'s guarantee fails under concurrency (e.g. autopilot "run now" while a manual generation is in flight is fine — separate caps — but two manual operations on one channel are not) |
+
 ### 3.2 Monetization
 
 | ID | Requirement | Source |
@@ -126,6 +153,10 @@ overrides them, each row only sharpens one.
 | `REQ-MON-04` | A single flat-price paid plan for Day-1 unlocks live posting, generation beyond the first free video, and autopilot together — no per-feature micro-paywalls. Keeps the Stripe integration to one Checkout price. | `REQ-MON-02` | Decision, 2026-12-03 — minimizes build surface |
 | `REQ-MON-05` | "First video free" is scoped **per channel**, not per account — creating multiple channels each grants one free video. **Known, accepted gap for Day-1** — not worth build time today; the real customer only needs one channel for the demo. Not silently discovered later: tracked explicitly here. | `REQ-MON-01` | Decision, 2026-12-03 |
 | `REQ-MON-06` | If payment fails (e.g. card declined) mid-checkout, the creator sees a clear error, remains on the free tier, and no feature partially unlocks. | `REQ-MON-02` | Brainstorming decision, 2026-12-03 |
+| `REQ-MON-07` | The paid plan is a **monthly subscription at $19/month (USD)**, one recurring Stripe Price, held per creator account (`REQ-PROD-38`) — one subscription covers all of that creator's channels. | `REQ-MON-04` | Decision, 2026-12-03 — subscription chosen over one-off (no recurring revenue, "forever" promise) and annual (harder first ask); $19 chosen as an easy yes for a first customer trying day-old software |
+| `REQ-MON-08` | "Active paid plan" means the creator's subscription is active as confirmed by Stripe server-to-server (webhook), never by the browser returning from Checkout. Renewal, cancellation, proration, and failed-renewal handling are **out of Day-1 scope** — only the first charge and the active check must work. | `REQ-MON-02` | Decision, 2026-12-03 — the first charge is the sale (§1); everything after it happens after the hackathon |
+| `REQ-MON-09` | The first free video's AI operations count against the channel's manual-generation cap exactly like any other (`REQ-PROD-44`) — "free" means no plan is required, not that the operations cost nothing. | `REQ-MON-01` | Decision, 2026-12-03 — one budget code path, and the spend shown is truthful from the first video |
+| `REQ-MON-10` | Without an active plan, the free video can be previewed in the app only — no download is offered. Choosing Post or Schedule on it opens the $19 Checkout (`REQ-MON-07`); after the plan activates, the creator returns to that same video, ready to post. | `REQ-MON-01` | Decision, 2026-12-03 — this is the sale moment: the customer has watched the result and paying is what puts it live; a download would let them post without paying |
 
 ---
 
@@ -133,7 +164,8 @@ overrides them, each row only sharpens one.
 
 ### 4.1 Day-1 (must work, must be sellable today)
 
-`REQ-PROD-01` through `REQ-PROD-09`, `REQ-MON-01` through `REQ-MON-03`. The first sale must be
+`REQ-PROD-01` through `REQ-PROD-09`, `REQ-PROD-38` (creator accounts), `REQ-MON-01` through
+`REQ-MON-03`, and every sub-requirement that refines one of them (§3.1.1–§3.1.3, §3.2.1). The first sale must be
 closed against the real customer named in `REQ-AUD-02`, not a hypothetical one.
 
 ### 4.2 Future (designed for, not built Saturday)
@@ -168,6 +200,14 @@ closed against the real customer named in `REQ-AUD-02`, not a hypothetical one.
 | `REQ-TECH-06` | Stripe Checkout integration capable of taking one real charge, per `A3`'s resolution. | `A3` |
 | `REQ-TECH-07` | Web app: Next.js (frontend + API routes), team's default stack choice. | Brainstorming decision, 2026-12-03 |
 | `REQ-TECH-08` | Budget cap (`REQ-PROD-08`) is enforced server-side, tracked per channel, and checked before each AI operation that incurs real cost (LLM calls, TTS, video assembly if it uses paid compute). | Brainstorming decision, 2026-12-03 |
+| `REQ-TECH-09` | The app is deployed on **Vercel** at a public HTTPS URL that the customer (`REQ-AUD-02`) can use on the day, not only on a developer's machine. | Decision, 2026-12-03 — chosen over a long-running server host and Vercel+Neon+Blob |
+| `REQ-TECH-10` | **Supabase** provides the Postgres database (all app data, including the credit ledger and reservations, so `REQ-PROD-45`'s atomicity comes from database transactions) and Auth (the magic link in `REQ-PROD-38`). | Decision, 2026-12-03 |
+| `REQ-TECH-11` | Rendered videos are stored in **Supabase Storage**, readable only by their owning creator (`REQ-PROD-40`) — and by the posting provider, in whatever way `A2`'s resolution requires. | Decision, 2026-12-03 |
+
+> **Open risk, decide in the `REQ-TECH-05` breakdown:** Vercel functions have execution time
+> limits that may be too short for a video render. Where rendering runs (inside a Vercel
+> function or on a separate worker) must be decided against an evidence file with the actual
+> limits, not assumed.
 
 ---
 
