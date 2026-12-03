@@ -5,89 +5,111 @@ or `RTM.md`, they win.
 
 ## ▶ Pick up here (next session — Yesh's Claude, or anyone)
 
-**Next task: break down `REQ-TECH-08` (budget enforcement) into granular sub-requirements.**
-Then continue down the `REQ-TECH` list in "What to do next" below. No product code yet — this
-is still requirements work, and the build itself is Saturday.
+**Two things are due Friday 2026-12-04, before any more requirements work matters:**
 
-Before starting, read `docs/REQUIREMENTS.md` in full (especially §3.1.3 and §5) and `docs/RTM.md`.
+- **`A5`:** commit Yesh's code-video engine (`hamster/`) and the launch style's short guide into
+  this repo, with the "shrink film" as reference output. The whole generation step (§3.1.4) now
+  depends on it.
+- **`A4`:** pick the worker host for the per-job sandboxed containers (`REQ-TECH-13`), checked
+  against an evidence file.
+
+**Then the next requirements task: break down `REQ-TECH-08` (budget enforcement).** After that,
+continue down the `REQ-TECH` list in "What to do next". No product code yet; the build is Saturday.
+
+Before starting, read `docs/REQUIREMENTS.md` in full (especially §3.1.3, §3.1.4, §5) and
+`docs/RTM.md`. `docs/design/video-service.md` is Yesh's engine design that v1.2 merged; where it
+and `REQUIREMENTS.md` differ, `REQUIREMENTS.md` wins (several of its "proposed" points were
+decided differently, e.g. no top-ups, no markup on Day-1).
 
 How the breakdown has been done so far — keep doing it the same way:
 
-1. **Additive only.** Never reword or renumber an existing row. New rows get the next free ID
-   (next free: `REQ-PROD-46`, `REQ-MON-11`, `REQ-TECH-12`) and a `Refines` column naming the parent.
-   A `REQ-TECH` breakdown goes in a new `### 5.1 Granular breakdown` table under §5.
+1. **Add rows; change existing rows only deliberately.** A breakdown adds rows with the next free
+   ID (next free: `REQ-PROD-57`, `REQ-MON-12`, `REQ-TECH-15`) and a `Refines` column naming the
+   parent. A `REQ-TECH` breakdown goes in a new `### 5.1 Granular breakdown` table under §5. If a
+   decision really changes an existing row: amend it in place and say so in its Source cell, or
+   move it to §9 with the ID as the first cell (`` `REQ-X-NN` ``) and a reason. Never delete one.
 2. **Decisions belong to the humans, not Claude.** Where a sub-requirement needs a product
    choice, ask the person you're working with (AskUserQuestion, a recommended option first,
    each question standalone) — don't pick silently. Record the choice and *why the alternatives
    lost* in the Source column, as `Decision, <date> — <reason>`.
 3. **Every new row gets an RTM row** in `docs/RTM.md`: `tests/req-<area>-<nn>.spec.*` with
-   a one-line concrete assertion, status `planned` (or `n/a` with a reason if not testable).
-4. **Run `node tools/check-rtm.js`** after each batch — it must print "All N live requirements
-   have an RTM row."
+   a one-line concrete assertion, status `planned` (or `n/a` with a reason if not testable). A row
+   moved to §9 keeps its RTM row, marked `n/a — rejected`.
+4. **Run `node tools/check-rtm.js`** after each batch. It must print "All N live requirements
+   have an RTM row." (currently 80). Rejected IDs are excluded from N.
 5. **Third-party facts need evidence.** Any claim about a provider's price, limit, or behavior
    must trace to a file in `docs/evidence/` (`REQ-EVID-01`). If it doesn't exist yet, write the
    requirement as "must be decided against an evidence file", list it under "Evidence needed",
    and don't state the number.
-6. Bump the version line at the top of `REQUIREMENTS.md` (v1.1 → v1.2) once a batch lands,
+6. Bump the version line at the top of `REQUIREMENTS.md` (v1.2 → v1.3) once a batch lands,
    update this file, then commit.
 
-For `TECH-08` specifically: `PROD-42`–`45` already fix the period (calendar month, UTC), the unit
-(credits), worst-case reservation, and atomicity. What's still open is the shape: what a ledger
-entry and a reservation record contain, how manual and autopilot caps stay separate in the data,
-what happens to a reservation left open by a crashed operation (it must not lock budget forever),
-and how the spend-vs-cap figure (`PROD-32`) is computed from them.
+For `TECH-08` specifically, already fixed: the period (calendar month UTC, `PROD-42`), credits
+(`PROD-43`), worst-case reservation (`PROD-44`), atomicity (`PROD-45`), agent ceilings
+(`PROD-48`), one charge per stage ID with reruns/failures/refusals at ViralFarm's cost
+(`PROD-51`–`53`), and the plan allowance that all caps must fit inside (`MON-11`). Still open:
+what a ledger entry and a reservation record contain, how manual and autopilot caps stay separate
+in the data, what happens to a reservation left open by a crashed worker (it must not lock budget
+forever, and it must fit `PROD-49`'s resume), and how spend-vs-cap (`PROD-32`) is computed.
 
-## Current state (2026-12-03, second session)
+## Current state (2026-12-03, end of second session)
 
-- `docs/REQUIREMENTS.md` is **frozen at v1.1** — 70 live requirements, all with an RTM row
-  (`node tools/check-rtm.js` passes). v1.1 closed six gaps the v1.0 freeze left open, each a
-  user decision recorded with its reason in the Source column:
-  - **Accounts** (§3.1.2, `REQ-PROD-38`–`41`): email magic link, no passwords. Nothing had
-    required accounts even though channels and the paid plan assumed them.
-  - **Budget period** (`REQ-PROD-42`): both caps reset per calendar month, UTC.
-  - **Spend unit and pre-check** (`REQ-PROD-43`–`45`): caps are in **credits** (1 credit =
-    $0.01 provider cost, round up, measurement only — never sold). Each operation reserves its
-    worst-case cost, then records actual and releases the rest; reservation is atomic per cap.
-  - **Price** (`REQ-MON-07`–`08`): $19/month USD subscription, per creator. Plan is active only
-    on a verified Stripe webhook. Renewal/cancellation handling is out of Day-1 scope.
-  - **Free video** (`REQ-MON-09`–`10`): counts against the cap; preview only, no download;
-    Post/Schedule opens Checkout and returns to the same video.
-  - **Hosting** (`REQ-TECH-09`–`11`): Vercel + Supabase (Postgres, Auth, Storage).
-- §4.1 now explicitly includes every sub-requirement that refines a Day-1 parent.
-- `docs/RTM.md` rows are all `planned` or `n/a` — no code exists yet.
-- Still open: `A2` (posting provider) and `A3` (Stripe mode), Saturday morning — see §0.
+- `docs/REQUIREMENTS.md` is **v1.2**, 80 live requirements, all with an RTM row.
+  - **v1.1** decided: magic-link accounts; monthly UTC budget period; credits (1 = $0.01
+    provider cost) with worst-case reservation; $19/month subscription activated only by a
+    verified webhook; free video counts against the cap, preview-only with Post opening
+    Checkout; Vercel + Supabase.
+  - **v1.2** merged Yesh's `design.md`: **code-made video** (an agent writes three.js against the
+    style's engine, headless Chrome + ffmpeg render it, in a sandboxed container per job)
+    replaces stock B-roll. Jobs move through saved stages and resume after a crash; up to 3
+    attempts per stage; failed/refused work costs the creator nothing. Added revisions,
+    prompt screening, a check stage, a concurrent-job limit, and a monthly plan credit
+    allowance (`MON-11`). Businesses as an audience, top-ups/markup and a multi-style picker
+    went to Future (§4.2).
+- `tools/check-rtm.js` had a second bug, fixed this session: it didn't recognise backticked
+  IDs in §9, so rejected requirements were still counted live. Verified both ways (a rejected
+  ID's RTM row can be removed, a live one can't).
+- `docs/RTM.md` rows are all `planned` or `n/a`. No code exists yet.
+- **Open:** `A2` (posting provider) and `A3` (Stripe mode), Saturday morning; `A4` (worker host)
+  and `A5` (engine in repo), Friday.
+- **Two config values have no number yet:** `PLAN_MONTHLY_CREDITS` and `FREE_TIER_CREDITS`
+  (`MON-11`). They must be set from one real measured job's cost, before the customer is charged.
 
 ## What to do next
 
-1. **Break down `REQ-TECH-*`**, additively with a `Refines` column, in this order:
-   - `TECH-08` budget enforcement — mostly covered now by `PROD-42`–`45`; what's left is the
-     ledger/reservation data model and per-cap separation.
-   - `TECH-05` render pipeline — output spec (1080×1920, H.264/AAC MP4, duration bounds) and
-     **where rendering runs**: Vercel function time limits may be too short (open risk noted
-     under §5). Needs an evidence file with the real limits before deciding.
-   - `TECH-02` LLM — a fixed output schema for the timeline (beat type, text, duration, B-roll
-     query), validation, and whether malformed output is a `PROD-24` sub-step failure.
-   - `TECH-06` Stripe — subscription-mode Checkout, webhook signature verification, duplicate
+1. Resolve `A5` and `A4` (Friday), then `A2` and `A3` (Saturday morning).
+2. **Measure one real job's cost** on Yesh's engine, then set `PLAN_MONTHLY_CREDITS`,
+   `FREE_TIER_CREDITS` and `MAX_CONCURRENT_JOBS`. That cost also answers whether $19/month
+   leaves any margin.
+3. **Break down `REQ-TECH-*`**, in this order:
+   - `TECH-08` budget ledger (see "Pick up here").
+   - `TECH-13` worker/sandbox: container lifecycle, what the container can reach, how a job is
+     handed to a fresh worker (`PROD-49`). Needs `A4`.
+   - `TECH-12` render: output spec (1080×1920, codec, duration bounds), frame rate, draft vs.
+     final render.
+   - `TECH-02` + `TECH-14` LLM/agent: the timeline's output schema (beat type, text, duration),
+     validation, model per stage, the ceiling values for `PROD-48`.
+   - `TECH-06` Stripe: subscription-mode Checkout, webhook signature verification, duplicate
      webhook delivery handled safely. `A3` only picks live vs. test mode.
-   - `TECH-03`/`04` — voice choice; beat → footage query; Pexels/Pixabay licensing (needs an
-     evidence file).
-   - `TECH-01` — hold until `A2` is resolved.
-2. **Evidence needed** (Source curator role): provider price constants for every paid step
-   (`PROD-44` requires them traced to `docs/evidence/`), Vercel function limits, stock-footage
-   licensing terms, and how Ayrshare (or the fallback) receives a video file (`TECH-11`).
-3. Then hand to the Orchestrator for the dependency-ordered task list (`ORCHESTRATION.md`).
-4. The commercial pass condition is a real $19 charge from the named customer (`REQ-MON-03`) —
-   not satisfied by tests alone.
+   - `TECH-03` TTS: voice choice, sync data for `PROD-47`.
+   - `TECH-01`: hold until `A2` is resolved.
+4. **Evidence needed** (Source curator role): provider price constants for every paid step
+   (`PROD-44`), worker-host candidates and their limits (`A4`), and how Ayrshare (or the
+   fallback) receives a video file (`TECH-11`).
+5. Then hand to the Orchestrator for the dependency-ordered task list (`ORCHESTRATION.md`).
+6. The commercial pass condition is a real $19 charge from the named customer (`REQ-MON-03`),
+   which tests alone don't satisfy.
 
 ## Traps for a fresh session
 
-- Credits are a **measurement unit only** — don't build a credit balance, packs, or a plan
-  allowance. The plan unlocks features; each channel's cap is set by the creator.
-- Don't unlock the plan from the Checkout success redirect — only from the verified webhook
+- Credits are **never sold** on Day-1. The plan includes an allowance (`MON-11`); don't build
+  top-ups, packs, or a markup (Future, §4.2).
+- Don't unlock the plan from the Checkout success redirect, only from the verified webhook
   (`REQ-MON-08`).
-- Don't add a download button to the free video (`REQ-MON-10`) — it's the paywall moment.
-- Don't start `REQ-TECH-01`/`06` code before `A2`/`A3` are resolved; everything else is
-  unblocked.
-- Don't build anything from §4.2 (Future) — flag it as a possible new requirement instead.
-- `RTM.md` `planned` rows are not evidence anything works — only a Verifier-confirmed `passing`.
-- The "share a trending TikTok link" mechanic is **rejected** (§9) — don't resurrect it.
+- Don't add a download button to the free video (`REQ-MON-10`). It's the paywall moment.
+- Stock footage is **gone** (§9). Don't build Pexels/Pixabay or a B-roll assembler.
+- Generation never runs inside a Vercel function. It runs in the per-job worker (`TECH-13`).
+- Don't start `REQ-TECH-01`/`06`/`13` code before `A2`/`A3`/`A4` are resolved.
+- Don't build anything from §4.2 (Future). Flag it as a possible new requirement instead.
+- `RTM.md` `planned` rows are not evidence anything works. Only a Verifier-confirmed `passing` is.
+- The "share a trending TikTok link" mechanic is **rejected** (§9). Don't resurrect it.

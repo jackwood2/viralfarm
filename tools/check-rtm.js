@@ -31,7 +31,8 @@ function readRejectedIds(requirementsText) {
   // A requirement is "rejected" only if ITS OWN ID is the first cell of a table row in §9,
   // never if it's merely mentioned inside another row's explanation text.
   const section = extractSection(requirementsText, /^## 9\. Rejected requirements\n/m);
-  const rowIdPattern = /^\|\s*(REQ-[A-Z]+-\d+)\s*\|/gm;
+  // IDs are written in backticks throughout REQUIREMENTS.md, so the first cell may be `REQ-X-NN`.
+  const rowIdPattern = /^\|\s*`?(REQ-[A-Z]+-\d+)`?\s*\|/gm;
   const ids = new Set();
   let match;
   while ((match = rowIdPattern.exec(section)) !== null) {
