@@ -16,17 +16,35 @@ function readReqIds(filePath) {
   return new Set(text.match(REQ_ID_PATTERN) || []);
 }
 
+function extractSection(text, headingPattern) {
+  // Bounded to one section only (from its heading to the next "## " heading, or end of file) -
+  // a plain-string-indexOf approach because lookaheads combined with /m "$" match too eagerly
+  // at the first blank line, silently truncating the section to nothing.
+  const headingMatch = text.match(headingPattern);
+  if (!headingMatch) return "";
+  const start = headingMatch.index + headingMatch[0].length;
+  const nextHeadingIndex = text.indexOf("\n## ", start);
+  return nextHeadingIndex === -1 ? text.slice(start) : text.slice(start, nextHeadingIndex);
+}
+
 function readRejectedIds(requirementsText) {
-  const rejectedHeadingMatch = requirementsText.match(/^## 9\. Rejected requirements[\s\S]*$/m);
-  if (!rejectedHeadingMatch) return new Set();
-  return new Set(rejectedHeadingMatch[0].match(REQ_ID_PATTERN) || []);
+  // A requirement is "rejected" only if ITS OWN ID is the first cell of a table row in §9,
+  // never if it's merely mentioned inside another row's explanation text.
+  const section = extractSection(requirementsText, /^## 9\. Rejected requirements\n/m);
+  const rowIdPattern = /^\|\s*(REQ-[A-Z]+-\d+)\s*\|/gm;
+  const ids = new Set();
+  let match;
+  while ((match = rowIdPattern.exec(section)) !== null) {
+    ids.add(match[1]);
+  }
+  return ids;
 }
 
 function main() {
   const requirementsText = fs.readFileSync(REQUIREMENTS_PATH, "utf8");
   const allReqIds = readReqIds(REQUIREMENTS_PATH);
   const rejectedIds = readRejectedIds(requirementsText);
-  const rtmIds = readRejectedIds(requirementsText).size >= 0 ? readReqIds(RTM_PATH) : new Set();
+  const rtmIds = readReqIds(RTM_PATH);
 
   const liveReqIds = [...allReqIds].filter((id) => !rejectedIds.has(id));
   const missing = liveReqIds.filter((id) => !rtmIds.has(id));
