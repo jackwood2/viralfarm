@@ -131,3 +131,14 @@ _Nothing rejected yet._
 
 - `docs/RTM.md` — Requirements Traceability Matrix: `REQ-ID` → test → status
 - `tools/check-rtm.js` — mechanically verifies every `REQ-ID` in this file has an RTM row
+
+---
+
+## 12. Agent roles and build discipline
+
+Tomorrow's build is executed by agents in the roles defined in `docs/ORCHESTRATION.md`
+(Orchestrator, Implementer, Verifier, Source curator). In short: an Implementer's reported pass
+is a claim, not a fact — only the Verifier re-running the test and checking cited evidence in
+`docs/evidence/` may mark a `REQ-ID` done in `RTM.md`. See that file for the full discipline and
+the failure modes it exists to catch (hallucinated third-party behavior, scope creep, drift
+between requirements and code, false-positive done-marking).

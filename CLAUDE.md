@@ -16,7 +16,8 @@ Supporting documents, all authoritative in their own area:
 |---|---|
 | `docs/REQUIREMENTS.md` | Everything. Scope, market positioning, functionality, done-criteria |
 | `docs/RTM.md` | Traceability — every `REQ-ID` maps to the test(s) that prove it, and their status |
-| `docs/evidence/` | Market/competitor research and customer conversations a requirement cites |
+| `docs/ORCHESTRATION.md` | Agent roles and build discipline for the autonomous build — who may implement, who may mark done, who may cite an external source |
+| `docs/evidence/` | Market/competitor research and customer conversations a requirement cites — only the Source-curator role (see `ORCHESTRATION.md`) adds files here |
 | `docs/HANDOFF.md` | Session bridge only. Authoritative over nothing |
 
 ## What this project is
@@ -42,6 +43,9 @@ unwritten — **do not write product code against assumptions this file doesn't 
   currently-passing test. A requirement with no test is unverified, not implicitly met.
 - Every claim in `docs/REQUIREMENTS.md` about the market or a competitor should trace to
   `docs/evidence/` (a note on what was found and where) — same discipline as citing a source.
+- **Tomorrow's build runs with the roles in `docs/ORCHESTRATION.md`.** A `REQ-ID` is not done
+  because an implementer reports success — only the Verifier role re-running the actual test and
+  checking the claim against real evidence can flip it to done in `RTM.md`.
 
 ## Run it
 
