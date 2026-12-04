@@ -15,14 +15,21 @@
 //   7. clamps the output limit to what is left (of the token ceiling, of the model's own output limit and context
 //      window, of the reservation in money), computes the call's worst case, checks it fits what is left of the
 //      reservation, and HOLDS the call's tokens and worst case in the budget until its answer is recorded;
-//   8. asks the control plane (beforePaidCall) and obeys a no (the hold is given back);
+//   8. asks the control plane (beforePaidCall), racing the signal, and obeys a no (the hold is given back); a stop while
+//      it is being asked ends the call there (phase-4 G5), and a call it said yes to that is then not sent is reported
+//      by onCallNotSent;
 //   9. sends it, with the output limit it computed, racing the signal;
 //  10. records what the provider reports, every kind apart, in place of the hold. A reply whose usage cannot be read,
 //      a send that fails and a stop while it is in flight are recorded at the call's worst case (whether the provider
 //      billed it is unknown). A billed prompt larger than was counted, or more output than the limit, ends the run as
 //      a `count_mismatch` failure and halts the budget.
-// Every error after step 2 is returned as a failure outcome, never thrown; a malformed request or a model other than
-// the stage's is the caller's bug and throws.
+// Every error after step 2 is returned as a failure outcome, never thrown (phase-4 G6: a reply that throws when read,
+// or whose cost does not fit a safe integer of micros, is recorded at the call's worst case and ends the run as a
+// failure); a malformed request or a model other than the stage's is the caller's bug and throws.
+//
+// A call refused at step 5 because calls still in flight hold what is left (not because the run has used it) is told
+// `ceiling_reached: tokens`, as before; `budget.tokensHeld > 0` at that moment tells the two apart, so a runner that
+// fans out can wait for its calls in flight and try again (the phase-4 Verifier's recorded risk).
 //
 // Why the cost never passes the reservation, R being the rate the stage is reserved at (./ceilings.ts, the dearest
 // rate of any token kind in any tier the ceiling reaches), when every billed prompt is at most its count's bound:
@@ -49,6 +56,7 @@ import {
   type AgentStage, type CallRecord, type CallUsage, type Ceilings, type NonTokenCost, type PaidCallDecision, type PaidCallIntent,
   type RunOutcome, type UsageReport,
 } from './runner';
+import { randomUUID } from 'node:crypto';
 import { worstCaseLlmCostMicros } from '../ledger';
 
 /**
@@ -183,6 +191,7 @@ export class RunBudget {
     beforePaidCall?: (call: PaidCallIntent) => PaidCallDecision | Promise<PaidCallDecision>;
     signal?: AbortSignal;
     onCall?: (call: CallRecord) => void;
+    onCallNotSent?: (callId: string) => void;
   }) {
     assertValidCeilings(opts.ceilings);
     this.worstCaseMicros = worstCaseForPricing(opts.ceilings, opts.pricing);
@@ -198,6 +207,11 @@ export class RunBudget {
   get tokensUsed(): number { return this.tokens; }
   /** What is left of the token ceiling for a new call: the ceiling less what is billed and what calls in flight hold. */
   get tokensLeft(): number { return this.opts.ceilings.maxTokens - this.tokens - this.heldTokens; }
+  /**
+   * Tokens held by calls in flight. A call refused `ceiling_reached: tokens` while this is above 0 may fit once those
+   * calls end (they are billed less than they hold, or fail): the ceiling itself has not been used up.
+   */
+  get tokensHeld(): number { return this.heldTokens; }
   /** Spent so far, exact sum rounded up once (calls in flight not counted). */
   get spentMicros(): number { return ceilMicros(this.spent); }
   /** The outcome that halted the budget (a count mismatch), if any: no call is admitted after it. */
@@ -296,6 +310,11 @@ function requestIdOf(e: unknown): string | null {
   return null;
 }
 
+/** Tells the control plane a call it said yes to was not sent (it cost nothing). A throwing callback is ignored. */
+function notSent(budget: RunBudget, callId: string): void {
+  try { budget.opts.onCallNotSent?.(callId); } catch { /* the call was not sent either way */ }
+}
+
 /** Races a promise against the signal: resolves to `aborted` if the signal fires first. */
 function raceAbort<T>(p: Promise<T>, signal: AbortSignal): Promise<{ v: T } | 'aborted'> {
   if (signal.aborted) { p.catch(() => undefined); return Promise.resolve('aborted'); }
@@ -374,30 +393,46 @@ export async function gatedModelCall(budget: RunBudget, client: ModelClient, req
   }
   const release = budget.hold(charged + maxOut, worstExact);
   const worstCaseMicros = ceilMicros(worstExact);
+  const callId = randomUUID();
 
-  // 8. the control plane
+  // 8. the control plane, racing the signal (G5: a check that never answers must not keep a stopped run waiting)
+  let saidYes = false;
   if (budget.opts.beforePaidCall) {
-    let d: PaidCallDecision;
+    let d: { v: PaidCallDecision } | 'aborted';
+    const check = budget.opts.beforePaidCall;
+    const asked = Promise.resolve().then(() => check({
+      callId, stage, model: pricing.apiModel, priceKey: tier.priceKey, promptTokens: prompt, promptBoundTokens: bound, maxOutputTokens: maxOut,
+      worstCaseMicros, spentMicros: budget.spentMicros, reservationMicros: budget.reservationMicros,
+    }));
     try {
-      d = await budget.opts.beforePaidCall({
-        stage, model: pricing.apiModel, priceKey: tier.priceKey, promptTokens: prompt, promptBoundTokens: bound, maxOutputTokens: maxOut,
-        worstCaseMicros, spentMicros: budget.spentMicros, reservationMicros: budget.reservationMicros,
-      });
+      d = await raceAbort(asked, budget.signal);
     } catch (e) {
       release();
       return failure('error', `the control plane's check before the call failed: ${message(e)}`);
     }
-    if (!d?.ok) {
+    if (d === 'aborted') {
+      // The answer may still come (a yes may have recorded the call in flight): the call is not sent, so say so if it does.
       release();
-      return failure('not_permitted', `the control plane refused the call: ${d && 'reason' in d ? d.reason : 'no answer'}`);
+      asked.then((v) => { if (v?.ok) notSent(budget, callId); }, () => undefined);
+      return { ok: false, outcome: budget.aborted()! };
     }
+    if (!d.v?.ok) {
+      release();
+      const v = d.v;
+      return failure('not_permitted', `the control plane refused the call: ${v && 'reason' in v ? v.reason : 'no answer'}`);
+    }
+    saidYes = true;
   }
   const again = budget.aborted() ?? budget.halted;
-  if (again) { release(); return { ok: false, outcome: again }; }
+  if (again) {
+    release();
+    if (saidYes) notSent(budget, callId);
+    return { ok: false, outcome: again };
+  }
 
   // 9. send
   const round = budget.open();
-  const base = { round, model: pricing.apiModel, promptTokens: prompt, promptBoundTokens: bound, maxOutputTokens: maxOut, priceKey: tier.priceKey, worstCaseMicros };
+  const base = { callId, round, model: pricing.apiModel, promptTokens: prompt, promptBoundTokens: bound, maxOutputTokens: maxOut, priceKey: tier.priceKey, worstCaseMicros };
   const unknown = (requestId: string | null): CallRecord => ({ ...base, usage: null, nonTokenCosts: [], exactCost: worstExact.toString(), costMicros: worstCaseMicros, providerRequestId: requestId });
   const sent: SentModelCall = { ...request, maxOutputTokens: maxOut };
   let got: { v: ModelReply } | 'aborted';
@@ -415,24 +450,37 @@ export async function gatedModelCall(budget: RunBudget, client: ModelClient, req
     return { ok: false, outcome: budget.aborted()! };
   }
 
-  // 10. record
+  // 10. record. Reading the reply can throw (a getter, a usage whose cost is past a safe integer of micros): then the
+  // sent call is recorded at its worst case and the run ends as a failure (G6), never thrown, never left unrecorded.
   release();
-  const reply = got.v;
-  const requestId = typeof reply?.requestId === 'string' && reply.requestId ? reply.requestId : null;
-  const usage = readReportedUsage(reply?.usage, pricing);
-  const nonTokenCosts = Array.isArray(reply?.nonTokenCosts) ? reply.nonTokenCosts : [];
-  if (!usage) {
+  let requestId: string | null = null;
+  let record: CallRecord;
+  let reply: ModelReply;
+  let usage: CallUsage | null;
+  let nonTokenCosts: NonTokenCost[];
+  try {
+    reply = got.v;
+    requestId = typeof reply?.requestId === 'string' && reply.requestId ? reply.requestId : null;
+    usage = readReportedUsage(reply?.usage, pricing);
+    nonTokenCosts = Array.isArray(reply?.nonTokenCosts) ? [...reply.nonTokenCosts] : [];
+    if (!usage) {
+      let shown: string;
+      try { shown = JSON.stringify(reply?.usage) ?? String(reply?.usage); } catch { shown = 'unprintable'; }
+      budget.add(unknown(requestId), charged);
+      return failure('error', `the provider's usage could not be read (${shown.slice(0, 200)}); the call is recorded at its worst case`);
+    }
+    const billedTier = tierForPrompt(pricing, promptTokensOf(usage));
+    const exact = callCostExact(usage, billedTier.prices);
+    record = {
+      ...base, priceKey: billedTier.priceKey, usage, nonTokenCosts, exactCost: exact.toString(), costMicros: ceilMicros(exact), providerRequestId: requestId,
+    };
+  } catch (e) {
     budget.add(unknown(requestId), charged);
-    let shown: string;
-    try { shown = JSON.stringify(reply?.usage) ?? String(reply?.usage); } catch { shown = String(reply?.usage); }
-    return failure('error', `the provider's usage could not be read (${shown.slice(0, 200)}); the call is recorded at its worst case`);
+    const outcome: RunOutcome = { kind: 'failure', cause: 'error', message: `the provider's reply could not be read (${message(e).slice(0, 200)}); the call is recorded at its worst case` };
+    budget.halt(outcome);
+    return { ok: false, outcome };
   }
   const billedPrompt = promptTokensOf(usage);
-  const billedTier = tierForPrompt(pricing, billedPrompt);
-  const exact = callCostExact(usage, billedTier.prices);
-  const record: CallRecord = {
-    ...base, priceKey: billedTier.priceKey, usage, nonTokenCosts, exactCost: exact.toString(), costMicros: ceilMicros(exact), providerRequestId: requestId,
-  };
   budget.add(record);
   if (billedPrompt > prompt || usage.outputTokens > maxOut || nonTokenCosts.length) {
     const outcome: RunOutcome = {

@@ -362,12 +362,32 @@ describe('REQ-TECH-45 the job record and its allowed moves', () => {
   // Phase-3 Verifier's F6: the "waiting for budget" mark was unguarded, so a never-run job could be marked
   // and discarded 'done' by hand. The database now checks the mark against the stage and the ledger.
   describe('the database guards the wait-for-budget mark (REQ-TECH-55)', () => {
-    const mark = (id: string, requested: number, shortfall = 1) =>
-      t.pool.query(
-        `update jobs set blocked_at = now(), blocked_shortfall_credits = $3, blocked_cap_credits = 0, blocked_requested_credits = $2,
-                blocked_period = date_trunc('month', now() at time zone 'UTC')::date where id = $1`,
-        [id, requested, shortfall],
-      );
+    // Phase-4 G1: a mark needs the refused reservation behind it, recorded in the same transaction
+    // (job_budget_refusals). `withRefusal: false` tries the mark alone.
+    const mark = async (id: string, requested: number, shortfall = 1, withRefusal = true) => {
+      const c = await t.connect();
+      try {
+        await c.query('begin');
+        if (withRefusal) {
+          await c.query(
+            `insert into job_budget_refusals (job_id, stage, requested_credits, period_start)
+             values ($1, (select stage from jobs where id = $1), $2, date_trunc('month', now() at time zone 'UTC')::date)`,
+            [id, requested],
+          );
+        }
+        await c.query(
+          `update jobs set blocked_at = now(), blocked_shortfall_credits = $3, blocked_cap_credits = 0, blocked_requested_credits = $2,
+                  blocked_period = date_trunc('month', now() at time zone 'UTC')::date where id = $1`,
+          [id, requested, shortfall],
+        );
+        await c.query('commit');
+      } catch (e) {
+        await c.query('rollback').catch(() => {});
+        throw e;
+      } finally {
+        await c.end();
+      }
+    };
     const discard = (id: string) =>
       t.pool.query(
         `update jobs set state = 'done', stage = null, discarded_at = now(), blocked_at = null, blocked_shortfall_credits = null,
@@ -397,6 +417,29 @@ describe('REQ-TECH-45 the job record and its allowed moves', () => {
       await expect(mark(j.id, 31, 2)).rejects.toMatchObject({ code: '23514' }); // short by 1, not 2
       await mark(j.id, 31, 1);
       expect((await readJob(t.pool, j.id))!.blocked).toMatchObject({ shortfallCredits: 1 });
+    });
+
+    // Phase-4 Verifier's G1: a mark alone (one UPDATE, no refusal behind it) is refused, and so is a mark resting on a
+    // refusal recorded in an earlier transaction; the refusal is append-only and checked against the ledger itself.
+    it('a mark with no refusal of its own transaction behind it is refused; a refusal is checked and kept', async () => {
+      const { j } = await atTimeline(30);
+      await expect(mark(j.id, 31, 1, false)).rejects.toMatchObject({ code: '23514' });
+      // a refusal of credits that fit is refused itself
+      await expect(t.pool.query(
+        `insert into job_budget_refusals (job_id, stage, requested_credits, period_start) values ($1, 'timeline', 30, date_trunc('month', now() at time zone 'UTC')::date)`,
+        [j.id],
+      )).rejects.toMatchObject({ code: '23514' });
+      // a refusal written in an earlier transaction does not carry a later mark
+      await t.pool.query(
+        `insert into job_budget_refusals (job_id, stage, requested_credits, period_start) values ($1, 'timeline', 31, date_trunc('month', now() at time zone 'UTC')::date)`,
+        [j.id],
+      );
+      await expect(mark(j.id, 31, 1, false)).rejects.toMatchObject({ code: '23514' });
+      expect((await readJob(t.pool, j.id))!.blocked).toBeNull();
+      const kept = await t.pool.query(`select cap_credits::int as cap, remaining_credits::int as left from job_budget_refusals where job_id = $1`, [j.id]);
+      expect(kept.rows).toEqual([{ cap: 30, left: 30 }]);
+      await expect(t.pool.query(`update job_budget_refusals set requested_credits = 1 where job_id = $1`, [j.id])).rejects.toMatchObject({ code: '42501' });
+      await expect(t.pool.query(`delete from job_budget_refusals where job_id = $1`, [j.id])).rejects.toMatchObject({ code: '42501' });
     });
 
     it('the shortfall is never more than what was asked for, and a stage holding a reservation is not waiting', async () => {

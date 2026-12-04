@@ -14,11 +14,15 @@ export {
   PLACEHOLDER_SWEEP_STALE_JOBS_INTERVAL_SECONDS,
   PLACEHOLDER_DELIVER_ALERTS_INTERVAL_SECONDS,
   PLACEHOLDER_TASK_TIMEOUT_SECONDS,
+  PLACEHOLDER_PROVIDER_RECONCILE_TOLERANCE_MICROS,
+  PLACEHOLDER_PROVIDER_RECONCILE_TOLERANCE_PPM,
+  PLACEHOLDER_UNCONFIRMED_CALLS_WARN_SECONDS,
 } from './config';
 export { createLogger, createEventLog, MESSAGE_MAX, type Log, type LogLevel, type LogFields, type Logger, type LoggerOptions, type Literal, type LogEvent, type EventLog } from './log';
 export { health, type HealthReport, type HealthOptions, type FailureShare, type TaskHealth } from './health';
 export { jobHistory, type JobHistory, type HistoryEvent, type HistoryEventKind } from './history';
-export { costReport, type CostReport, type CostFigures, type StageCost, type FinishedJobsSummary } from './costs';
+export { costReport, type CostReport, type CostFigures, type StageCost, type FinishedJobsSummary, type ProviderCallsLine } from './costs';
+export { reconcileProviderTotals, type ReconcileInput, type ReconcileResult } from './reconcile';
 export { deliverAlerts, alertPayload, backoffSeconds, type AlertPayload, type DeliverOptions, type DeliverResult } from './alerts';
 export {
   createScheduler,

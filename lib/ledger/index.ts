@@ -23,5 +23,18 @@ export {
   type SweepResult,
 } from './ledger';
 export { setCap, getSpendVsCap, checkStoredTotals, type SetCapResult, type CapSpend, type TotalsMismatch } from './caps';
-export { logProviderCost, raiseAlert, type CostLogInput } from './costlog';
+export { logProviderCost, insertCostLog, raiseAlert, type CostLogInput } from './costlog';
+export {
+  openProviderCall,
+  closeProviderCall,
+  uncoveredCalls,
+  logCallsOnOwnRows,
+  type OpenProviderCallInput,
+  type OpenProviderCallResult,
+  type CloseProviderCallInput,
+  type CloseProviderCallResult,
+  type CallSelector,
+  type TrackedCall,
+  type TrackedCalls,
+} from './calls';
 export { runReserved, type ProviderOutcome, type RunReservedResult } from './run';

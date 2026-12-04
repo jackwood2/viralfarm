@@ -238,7 +238,10 @@ describe('REQ-TECH-47 finishing a stage', () => {
     const clock = new FakeClock();
     const { job } = await jobAtTimeline(clock);
     await expect(t.pool.query(`update job_stages set worst_case_micros = 1 where job_id = $1 and stage = 'timeline'`, [job.id])).rejects.toMatchObject({ code: '23514' });
-    const screen = await t.pool.query(`select worst_case_micros from job_stages where job_id = $1 and stage = 'screen'`, [job.id]);
-    expect(screen.rows[0].worst_case_micros).toBeNull();
+    // Phase-4 G3: screening keeps its worst case too (the bound on a late screening cost), though it is never reserved.
+    const screen = await t.pool.query(`select worst_case_micros::text as w from job_stages where job_id = $1 and stage = 'screen'`, [job.id]);
+    expect(screen.rows[0].w).not.toBeNull();
+    const res = await t.pool.query(`select count(*)::int as n from reservations where job_id = $1 and stage = 'screen'`, [job.id]);
+    expect(res.rows[0].n).toBe(0);
   });
 });

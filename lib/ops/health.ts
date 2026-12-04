@@ -10,6 +10,11 @@
 // (default: the current UTC calendar month, the budget period of REQ-PROD-42), split by each row's
 // charged_micros and viralfarm_micros (REQ-TECH-24): a cost above its reservation is charged up to the
 // reservation and the excess counts as ViralFarm's.
+// "Provider calls" (REQ-TECH-67, proposed): calls recorded in flight that no cost-log row counts yet (open, or closed
+// and waiting for their stage's report), the oldest open one, and the calls counted unconfirmed (left open by a
+// worker that died, or closed without a readable cost: counted at their worst case) in the period, as their own
+// line; providerCost above already includes them (they are cost-log rows). Flagged when any was counted unconfirmed
+// within UNCONFIRMED_CALLS_WARN_SECONDS.
 import type pg from 'pg';
 import { creditsFromMicros, loadLedgerConfig, type LedgerConfig } from '../ledger';
 import type { JobState } from '../jobs';
@@ -84,6 +89,15 @@ export interface HealthReport {
     totalCredits: number;
     chargedToCapCredits: number;
     borneByViralfarmCredits: number;
+  };
+  providerCalls: {
+    /** Calls recorded in flight that no cost-log row counts yet: open ones at their worst case, closed at their cost. */
+    notYetCounted: { calls: number; open: number; micros: number };
+    oldestOpen: { callId: string; jobId: string | null; stage: string | null; attempt: number | null; openedAt: Date; ageSeconds: number } | null;
+    /** Counted unconfirmed by cost-log rows written in the period (at their worst case). */
+    unconfirmed: { calls: number; micros: number };
+    /** Counted unconfirmed within the last unconfirmedCallsWarnSeconds. */
+    recentUnconfirmed: { windowSeconds: number; calls: number };
   };
   scheduler: TaskHealth[];
 }
@@ -177,6 +191,30 @@ export async function health(db: pg.Pool, options: HealthOptions = {}): Promise<
     const cap = n(cost.rows[0].cap);
     const vf = n(cost.rows[0].vf);
 
+    const pend = await c.query(
+      `select count(*)::int as calls, count(*) filter (where k.call_id is null)::int as open,
+              coalesce(sum(coalesce(k.actual_micros, p.worst_case_micros)), 0)::text as micros
+         from public.provider_calls p left join public.provider_call_closes k on k.call_id = p.call_id
+        where not exists (select 1 from public.cost_log_calls l where l.call_id = p.call_id)`,
+    );
+    const oldestOpen = await c.query(
+      `select p.call_id, p.job_id, p.stage, p.attempt, p.opened_at from public.provider_calls p
+        where not exists (select 1 from public.provider_call_closes k where k.call_id = p.call_id)
+          and not exists (select 1 from public.cost_log_calls l where l.call_id = p.call_id)
+        order by p.opened_at, p.id limit 1`,
+    );
+    const unconf = await c.query(
+      `select count(*)::int as calls, coalesce(sum(l.counted_micros), 0)::text as micros
+         from public.cost_log_calls l join public.cost_log g on g.id = l.cost_log_id
+        where l.unconfirmed and g.created_at >= $1::timestamptz and g.created_at < $2::timestamptz`,
+      [period.from, period.to],
+    );
+    const recentUnconf = await c.query(
+      `select count(*)::int as calls from public.cost_log_calls l
+        where l.unconfirmed and l.covered_at > $1::timestamptz - make_interval(secs => $2) and l.covered_at <= $1::timestamptz`,
+      [now, config.unconfirmedCallsWarnSeconds],
+    );
+
     const scheduler: TaskHealth[] = [];
     for (const t of tasks) {
       const r = await c.query(
@@ -236,9 +274,21 @@ export async function health(db: pg.Pool, options: HealthOptions = {}): Promise<
         totalCredits: creditsFromMicros(total, ledgerConfig), chargedToCapCredits: creditsFromMicros(cap, ledgerConfig),
         borneByViralfarmCredits: creditsFromMicros(vf, ledgerConfig),
       },
+      providerCalls: {
+        notYetCounted: { calls: pend.rows[0].calls, open: pend.rows[0].open, micros: n(pend.rows[0].micros) },
+        oldestOpen: oldestOpen.rows.length
+          ? {
+              callId: oldestOpen.rows[0].call_id, jobId: oldestOpen.rows[0].job_id, stage: oldestOpen.rows[0].stage, attempt: oldestOpen.rows[0].attempt,
+              openedAt: oldestOpen.rows[0].opened_at, ageSeconds: ageSeconds(now, oldestOpen.rows[0].opened_at),
+            }
+          : null,
+        unconfirmed: { calls: unconf.rows[0].calls, micros: n(unconf.rows[0].micros) },
+        recentUnconfirmed: { windowSeconds: config.unconfirmedCallsWarnSeconds, calls: recentUnconf.rows[0].calls },
+      },
       scheduler,
     };
     const flags = report.flags;
+    if (report.providerCalls.recentUnconfirmed.calls) flags.push('provider_calls_unconfirmed');
     if (report.expiredLeases.count) flags.push('expired_leases');
     if (report.oldOpenReservations.count) flags.push('old_open_reservations');
     if (report.storedTotalMismatches.length) flags.push('stored_total_mismatch');

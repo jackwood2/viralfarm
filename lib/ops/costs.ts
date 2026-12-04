@@ -60,10 +60,22 @@ export interface FinishedJobsSummary {
   largestNetChargedCredits: { jobId: string; credits: number } | null;
 }
 
+/**
+ * Provider calls recorded in flight (REQ-TECH-67, proposed), as their own line. `unconfirmed`: calls the cost log
+ * counts at their worst case because their cost was never confirmed (a worker died with the call open, or the reply
+ * could not be read); they are inside the figures above. `notYetCounted`: calls no cost-log row counts yet (open, or
+ * closed and waiting for their stage's report); they are NOT inside the figures above.
+ */
+export interface ProviderCallsLine {
+  unconfirmed: { calls: number; micros: number; credits: number };
+  notYetCounted: { calls: number; open: number; micros: number; credits: number };
+}
+
 export interface CostReport {
   scope: { jobId: string } | { from: Date; to: Date };
   stages: StageCost[];
   totals: CostFigures;
+  providerCalls: ProviderCallsLine;
   /** Period reports only. Averages are rounded up to whole millionths / credits. */
   finishedJobs?: FinishedJobsSummary;
 }
@@ -141,10 +153,30 @@ export async function costReport(
   const sum: Raw = { calls: 0, total: 0, cap: 0, vf: 0, refunded: 0, spent: 0, released: 0 };
   for (const { raw } of raws) for (const k of Object.keys(sum) as (keyof Raw)[]) sum[k] += raw[k];
 
+  const whereG = byJob ? `g.job_id = $1::uuid` : `g.created_at >= $1::timestamptz and g.created_at < $2::timestamptz`;
+  const whereP = byJob ? `p.job_id = $1::uuid` : `p.opened_at >= $1::timestamptz and p.opened_at < $2::timestamptz`;
+  const un = await db.query(
+    `select count(*)::int as calls, coalesce(sum(l.counted_micros), 0)::text as micros
+       from public.cost_log_calls l join public.cost_log g on g.id = l.cost_log_id where l.unconfirmed and ${whereG}`,
+    params,
+  );
+  const nyc = await db.query(
+    `select count(*)::int as calls, count(*) filter (where k.call_id is null)::int as open,
+            coalesce(sum(coalesce(k.actual_micros, p.worst_case_micros)), 0)::text as micros
+       from public.provider_calls p left join public.provider_call_closes k on k.call_id = p.call_id
+      where ${whereP} and not exists (select 1 from public.cost_log_calls l where l.call_id = p.call_id)`,
+    params,
+  );
+  const unMicros = n(un.rows[0].micros);
+  const nycMicros = n(nyc.rows[0].micros);
   const report: CostReport = {
     scope,
     stages: raws.map(({ stage, raw }) => ({ stage, ...figures(raw, ledgerConfig) })),
     totals: figures(sum, ledgerConfig),
+    providerCalls: {
+      unconfirmed: { calls: un.rows[0].calls, micros: unMicros, credits: creditsFromMicros(unMicros, ledgerConfig) },
+      notYetCounted: { calls: nyc.rows[0].calls, open: nyc.rows[0].open, micros: nycMicros, credits: creditsFromMicros(nycMicros, ledgerConfig) },
+    },
   };
 
   if (!byJob) {

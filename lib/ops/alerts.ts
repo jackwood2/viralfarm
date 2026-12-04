@@ -24,6 +24,11 @@
 // up: it stays undelivered, is retried at most every ALERT_RETRY_MAX_SECONDS, and the health report shows
 // it (the oldest undelivered alert and its attempts). Only a set-aside alert can be overtaken.
 //
+// A batch (phase-4 Verifier, G4): a run reads the alerts not set aside first, oldest first, then the set-aside ones
+// that are due, and never reads a set-aside alert still in its back-off (the database leaves it out, and counts it as
+// passed over). So however many alerts are set aside, an alert written after them is in the next run's batch: only
+// alerts the run will actually try fill it.
+//
 // Redirects are not followed (a 3xx is a failure): an alert is never carried to an address nobody set.
 // The address is never logged or stored: a chat webhook's URL is itself a credential.
 import type pg from 'pg';
@@ -40,6 +45,10 @@ const MESSAGES: Record<string, string> = {
   late_cost_over_worst_case: 'A late worker reported a cost above its stage\'s worst case.',
   ended_job_held_budget: 'An ended job still held budget; it has now been released.',
   sweep_error: 'A sweep could not handle one job or operation; the others went on.',
+  provider_calls_unconfirmed: 'Provider calls of an attempt that ended without their replies are counted at their worst case, unconfirmed.',
+  provider_call_over_worst_case: 'A provider call cost more than the worst case recorded before it was sent.',
+  reported_cost_below_calls: 'A stage reported less provider cost than its recorded calls; the calls\' figures were kept.',
+  provider_total_mismatch: 'A provider\'s total for a period differs from the cost log by more than the tolerance.',
 };
 const FALLBACK_MESSAGE = 'An alert was raised.';
 const IDENT = /^[a-z][a-z0-9_]{0,63}$/;
@@ -174,15 +183,26 @@ export async function deliverAlerts(db: pg.Pool, options: DeliverOptions): Promi
       result.undelivered = await countUndelivered(db);
       return result;
     }
+    // A set-aside alert (failed alertBlockingAttempts times or more) still in its back-off: the wait is
+    // backoffSeconds(attempts), computed the same way in SQL.
+    const inBackoff = `s.attempts >= $3 and s.last_attempt_at
+        + make_interval(secs => least($4::numeric * power(2::numeric, least(s.attempts - 1, 30)), $5::numeric)::double precision)
+        > coalesce($2::timestamptz, now())`;
     const pending = await db.query(
       `select s.alert_id, s.kind, s.job_id, s.created_at, s.attempts, s.last_attempt_at, a.detail,
               coalesce($2::timestamptz, now()) as now
          from ops_private.alert_delivery_state s join public.alerts a on a.id = s.alert_id
-        where s.delivered_at is null
-        order by s.alert_id
+        where s.delivered_at is null and not (${inBackoff})
+        order by (s.attempts >= $3), s.alert_id
         limit $1`,
-      [config.alertDeliveryBatch, options.now ?? null],
+      [config.alertDeliveryBatch, options.now ?? null, config.alertBlockingAttempts, config.alertRetryBaseSeconds, config.alertRetryMaxSeconds],
     );
+    const passed = await db.query(
+      `select count(*)::int as n from ops_private.alert_delivery_state s
+        where s.delivered_at is null and ${inBackoff} and $1::int is not null`,
+      [config.alertDeliveryBatch, options.now ?? null, config.alertBlockingAttempts, config.alertRetryBaseSeconds, config.alertRetryMaxSeconds],
+    );
+    result.passedOver = passed.rows[0].n;
     for (const row of pending.rows) {
       const attempts: number = row.attempts;
       const setAside = attempts >= config.alertBlockingAttempts;

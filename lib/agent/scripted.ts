@@ -122,7 +122,7 @@ export class ScriptedRunner implements AgentRunner {
     const pricing = request.pricing ?? pricingForStage(request.stage, loadAgentConfig({}), request.ceilings);
     const budget = new RunBudget({
       stage: request.stage, ceilings: request.ceilings, pricing, reservationMicros: request.reservationMicros,
-      beforePaidCall: request.beforePaidCall, signal: request.signal, onCall: request.onCall,
+      beforePaidCall: request.beforePaidCall, signal: request.signal, onCall: request.onCall, onCallNotSent: request.onCallNotSent,
     });
     let played = 0;
     const end = (outcome: RunOutcome): RunEnd => ({

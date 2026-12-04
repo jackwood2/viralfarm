@@ -32,7 +32,16 @@ export type ContentBlock =
   | { type: 'text'; text: string; cache?: '5m' | '1h' }
   | { type: 'image'; source: { type: 'base64'; mediaType: ImageMediaType; data: string }; cache?: '5m' | '1h' }
   | { type: 'tool_use'; id: string; name: string; input: unknown }
-  | { type: 'tool_result'; toolUseId: string; content: string; isError?: boolean; cache?: '5m' | '1h' };
+  | { type: 'tool_result'; toolUseId: string; content: string | ToolResultBlock[]; isError?: boolean; cache?: '5m' | '1h' };
+
+/**
+ * What a tool's result may hold besides plain text (phase-4 G7): text and base64 images only, checked exactly like the
+ * same blocks in a user message (no `url` or `file` source, no document, no other field), since a tool_result is
+ * part of the prompt the count must cover.
+ */
+export type ToolResultBlock =
+  | { type: 'text'; text: string }
+  | { type: 'image'; source: { type: 'base64'; mediaType: ImageMediaType; data: string } };
 
 export interface ModelMessage {
   role: 'user' | 'assistant';
@@ -89,6 +98,25 @@ function assertImage(b: Record<string, unknown>, role: unknown, where: string): 
   if (typeof d !== 'string' || d.length === 0 || d.length % 4 !== 0 || !BASE64.test(d)) throw new TypeError(`${where}'s data is not base64`);
 }
 
+/** A tool_result's content: text, or a list of text and base64 image blocks (each checked as in a message). */
+function assertToolResultContent(content: unknown, role: unknown, where: string): void {
+  if (typeof content === 'string') return;
+  if (!Array.isArray(content)) throw new TypeError(`${where}'s content must be text or a list of text and image blocks`);
+  content.forEach((b: unknown, k: number) => {
+    const at = `${where}'s content block ${k}`;
+    const type = (b as { type?: unknown })?.type;
+    if (type === 'text') {
+      only(b, ['type', 'text'], at);
+      if (typeof b.text !== 'string') throw new TypeError(`${at}'s text must be text`);
+    } else if (type === 'image') {
+      only(b, ['type', 'source'], at);
+      assertImage(b, role, at);
+    } else {
+      throw new TypeError(`${at} has type "${String(type)}"; a tool's result may hold only text and base64 images`);
+    }
+  });
+}
+
 /** Throws unless `req` has exactly the shape above (with `sent`, also the output limit). */
 export function assertBoundableRequest(req: unknown, sent = false): asserts req is ModelCallRequest {
   only(req, sent ? SENT : TOP, 'the request');
@@ -106,6 +134,8 @@ export function assertBoundableRequest(req: unknown, sent = false): asserts req 
       if (!allowed) throw new TypeError(`message ${i} block ${j} has type "${String(type)}"; only text, image, tool_use and tool_result can be sent`);
       only(b, allowed, `message ${i} block ${j}`);
       if (type === 'image') assertImage(b, m.role, `message ${i} block ${j}`);
+      if (type === 'text' && typeof (b as { text?: unknown }).text !== 'string') throw new TypeError(`message ${i} block ${j}'s text must be text`);
+      if (type === 'tool_result') assertToolResultContent((b as { content?: unknown }).content, m.role, `message ${i} block ${j}`);
       const cache = (b as { cache?: unknown }).cache;
       if (cache !== undefined && cache !== '5m' && cache !== '1h') throw new TypeError(`message ${i} block ${j} asks for a cache of "${String(cache)}"`);
     });

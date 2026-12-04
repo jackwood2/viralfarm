@@ -30,6 +30,8 @@ import {
   logProviderCost,
   raiseAlert,
   sweepStaleReservations,
+  uncoveredCalls,
+  logCallsOnOwnRows,
   stageOperationKey,
   loadLedgerConfig,
   type Db,
@@ -400,9 +402,10 @@ export interface ClaimInput {
   /** Only this job's next stage (a worker carrying on with one job). */
   onlyJobId?: string;
   /**
-   * The stage's worst-case cost in millionths of a dollar (REQ-PROD-44, 48; REQ-TECH-53). Called
-   * inside the claim's transaction, only for a charged stage's first attempt that has no reservation
-   * yet, so it must be quick: computation from config, not a provider call.
+   * The stage's worst-case cost in millionths of a dollar (REQ-PROD-44, 48; REQ-TECH-53). Called inside the claim's
+   * transaction for every stage, screening included (its worst case is kept as the bound on a late worker's cost,
+   * REQ-TECH-47, though screening is never reserved), so it must be quick: computation from config, not a provider
+   * call. A charged stage reserves it at its first attempt; the first claim's figure is kept on the stage record.
    */
   worstCaseMicros: (job: Job, stage: WorkerStage) => number | Promise<number>;
 }
@@ -466,6 +469,12 @@ export async function claimNextStage(
         // refuses the mark: the job is then left queued, unmarked, and the next claim tries it again.
         await tx.query('savepoint mark_waiting');
         try {
+          // The refusal behind the mark, on record in the same transaction (the database refuses a mark without
+          // one, phase-4 G1); it is checked against the ledger when written.
+          await tx.query(
+            `insert into public.job_budget_refusals (job_id, stage, requested_credits, period_start) values ($1, $2, $3, ${periodOf('$4')})`,
+            [id, outcome.stage, outcome.requestedCredits, now],
+          );
           await tx.query(
             `update public.jobs set blocked_at = ${NOW('$2')}, blocked_shortfall_credits = $3, blocked_cap_credits = $4,
                     blocked_requested_credits = $5, blocked_period = ${periodOf('$2')}
@@ -499,7 +508,7 @@ export async function claimNextStage(
 type CandidateOutcome =
   | { kind: 'claimed'; claim: Claim }
   | { kind: 'skipped' }
-  | { kind: 'blocked'; shortfallCredits: number; capCredits: number; requestedCredits: number }
+  | { kind: 'blocked'; stage: WorkerStage; shortfallCredits: number; capCredits: number; requestedCredits: number }
   | { kind: 'no_worst_case'; message: string }
   | { kind: 'not_held'; state: string }
   | { kind: 'exhausted' };
@@ -531,21 +540,22 @@ async function tryCandidate(
   const attempt = prev.rows[0].n + 1;
   if (attempt > config.maxAttempts) return { kind: 'exhausted' };
 
-  let worstCase: number | null = null;
+  // Every stage's worst case, screening's included (phase-4 G3: it bounds a late worker's cost, REQ-TECH-47), is
+  // the caller's figure for this one job, asked for at each claim. If it cannot be had, or is not a whole, positive
+  // number of millionths (a stage that costs nothing is still reserved at least one credit), this job is failed,
+  // never run free (nor unbounded) and never shown as short of budget. Only a charged stage reserves it.
+  const job = await mustRead(tx, jobId);
+  let micros: number;
+  try {
+    micros = await input.worstCaseMicros(job, stage);
+  } catch (e) {
+    return { kind: 'no_worst_case', message: e instanceof Error ? e.message : String(e) };
+  }
+  if (typeof micros !== 'number' || !Number.isSafeInteger(micros) || micros < 1) {
+    return { kind: 'no_worst_case', message: `worstCaseMicros returned ${String(micros)}` };
+  }
+  const worstCase = micros;
   if (isChargedStage(stage)) {
-    const job = await mustRead(tx, jobId);
-    // The caller's figure for this one job: if it cannot be had, or is not a whole, positive number of
-    // millionths (a stage that costs nothing is still reserved at least one credit), this job is
-    // failed, never run free and never shown as short of budget.
-    let micros: number;
-    try {
-      micros = await input.worstCaseMicros(job, stage);
-    } catch (e) {
-      return { kind: 'no_worst_case', message: e instanceof Error ? e.message : String(e) };
-    }
-    if (typeof micros !== 'number' || !Number.isSafeInteger(micros) || micros < 1) {
-      return { kind: 'no_worst_case', message: `worstCaseMicros returned ${String(micros)}` };
-    }
     let r: Awaited<ReturnType<typeof reserve>>;
     try {
       r = await reserve(
@@ -562,11 +572,10 @@ async function tryCandidate(
     }
     if (!r.granted) {
       const cap = await tx.query(`select cap_credits from public.budget_caps where channel_id = $1 and kind = $2`, [row.channel_id, row.flow]);
-      return { kind: 'blocked', shortfallCredits: r.shortfallCredits, capCredits: int(cap.rows[0].cap_credits), requestedCredits: r.requestedCredits };
+      return { kind: 'blocked', stage, shortfallCredits: r.shortfallCredits, capCredits: int(cap.rows[0].cap_credits), requestedCredits: r.requestedCredits };
     }
     // A stage runs only on budget actually held for it (the ledger's rule).
     if (!r.held) return { kind: 'not_held', state: r.reservation.state };
-    worstCase = micros;
   }
 
   const fence = int(row.fence) + 1;
@@ -660,9 +669,13 @@ async function holding(
  * serialises concurrent duplicates). REQ-TECH-47 (amended): the amount logged is at no more than the
  * stage's worst-case cost, the figure its first claim reserved (job_stages.worst_case_micros); a larger
  * report is logged at that figure, with an alert carrying the reported one. A stage record from before
- * that column was kept has no figure: its reservation (whole credits) is the bound. Screening reserves
- * nothing and has no worst case, so its late cost is not bounded; there the token is the only check
- * (a gap in the row's words, reported).
+ * that column was kept has no figure: its reservation (whole credits) is the bound, and with neither (a screening
+ * record from before phase-4 G3) the bound is 0: nothing is logged beyond the alert. Screening's worst case is kept
+ * like every other stage's (G3).
+ *
+ * Provider calls (REQ-TECH-67, proposed): the attempt's calls recorded in flight and not yet counted are counted
+ * first, each on its own row (an open one at its worst case, flagged), and the late row then holds only what the
+ * bounded report adds above what the attempt's calls already count: nothing is counted twice.
  */
 async function logLateCost(
   tx: Tx,
@@ -682,25 +695,62 @@ async function logLateCost(
   const dup = await tx.query(`select 1 from public.cost_log where operation_key = $1 limit 1`, [key]);
   if (dup.rows.length) return;
   let costMicros = input.cost.costMicros;
-  if (isChargedStage(input.stage)) {
-    const res = await tx.query(
-      `select (select s.worst_case_micros from public.job_stages s where s.job_id = $2 and s.stage = $3) as worst,
-              (select r.credits from public.reservations r where r.operation_key = $1) as credits`,
-      [stageOperationKey(input.jobId, input.stage), input.jobId, input.stage],
-    );
-    const w = res.rows[0];
-    const bound = w.worst !== null ? int(w.worst) : w.credits !== null ? int(w.credits) * ledgerConfig.creditUsdMicros : 0;
-    if (costMicros > bound) {
-      await raiseAlert(tx, {
-        kind: 'late_cost_over_worst_case', jobId: input.jobId, operationKey: key,
-        detail: { reportedCostMicros: input.cost.costMicros, loggedCostMicros: bound },
-      });
-      costMicros = bound;
-    }
+  const res = await tx.query(
+    `select (select s.worst_case_micros from public.job_stages s where s.job_id = $2 and s.stage = $3) as worst,
+            (select r.credits from public.reservations r where r.operation_key = $1) as credits`,
+    [stageOperationKey(input.jobId, input.stage), input.jobId, input.stage],
+  );
+  const w = res.rows[0];
+  const bound = w.worst !== null ? int(w.worst) : w.credits !== null ? int(w.credits) * ledgerConfig.creditUsdMicros : 0;
+  if (costMicros > bound) {
+    await raiseAlert(tx, {
+      kind: 'late_cost_over_worst_case', jobId: input.jobId, operationKey: key,
+      detail: { reportedCostMicros: input.cost.costMicros, loggedCostMicros: bound },
+    });
+    costMicros = bound;
   }
+  const attempt = int(at.attempt_no);
+  await logCallsOnOwnRows(tx, { jobId: input.jobId, stage: input.stage, attempt }, { alertKind: 'provider_calls_unconfirmed', reason: 'late_report' });
+  costMicros = Math.max(0, costMicros - (await countedForAttempt(tx, input.jobId, input.stage, attempt)));
   await logProviderCost(tx, {
     ...input.cost, costMicros, jobId: input.jobId, stage: input.stage, attempt: int(at.attempt_no), operationKey: key, borneBy: 'viralfarm',
   });
+}
+
+/** What the cost log already counts for an attempt's provider calls (REQ-TECH-67, proposed). */
+async function countedForAttempt(tx: Tx, jobId: string, stage: string, attempt: number): Promise<number> {
+  const r = await tx.query(
+    `select coalesce(sum(l.counted_micros), 0)::text as s from public.cost_log_calls l join public.provider_calls p on p.call_id = l.call_id
+      where p.job_id = $1 and p.stage = $2 and p.attempt = $3`,
+    [jobId, stage, attempt],
+  );
+  return int(r.rows[0].s);
+}
+
+/**
+ * An attempt's own report (fail or refuse) with its calls (REQ-TECH-67, proposed): every call recorded in flight and
+ * not yet counted is counted on a row of its own (as ViralFarm's; an open one at its worst case, flagged); the
+ * reported cost, which includes them, is then logged only for what it adds above them. A report below what the
+ * calls count is alerted (the calls' figures stand).
+ */
+async function logAttemptCost(
+  tx: Tx,
+  input: { jobId: string; stage: WorkerStage; attempt: number; cost?: StageCost },
+): Promise<void> {
+  const calls = await logCallsOnOwnRows(tx, { jobId: input.jobId, stage: input.stage, attempt: input.attempt });
+  if (!input.cost) return;
+  const rest = input.cost.costMicros - calls.countedMicros;
+  if (rest < 0) {
+    await raiseAlert(tx, {
+      kind: 'reported_cost_below_calls', jobId: input.jobId, operationKey: stageOperationKey(input.jobId, input.stage),
+      detail: { stage: input.stage, attempt: input.attempt, reportedCostMicros: input.cost.costMicros, callsCountedMicros: calls.countedMicros },
+    });
+  }
+  if (rest > 0 || calls.calls.length === 0) {
+    await logProviderCost(tx, {
+      ...input.cost, costMicros: Math.max(0, rest), jobId: input.jobId, stage: input.stage, attempt: input.attempt, borneBy: 'viralfarm',
+    });
+  }
 }
 
 async function endAttempt(tx: Tx, jobId: string, fence: number, outcome: string, now: Date | null, error?: string): Promise<void> {
@@ -741,11 +791,24 @@ export async function finishStage(db: Db, input: FinishInput, ledgerConfig: Ledg
       await logLateCost(tx, input, ledgerConfig);
       return h;
     }
-    const costLog = { provider: input.cost.provider, unit: input.cost.unit, unitsUsed: input.cost.unitsUsed, attempt: h.attempt };
+    // REQ-TECH-67 (proposed): the attempt's provider calls recorded in flight are counted by this stage's row, so
+    // never twice. The stage's cost is at least what they count (an open one at its worst case).
+    const calls = await uncoveredCalls(tx, { jobId: input.jobId, stage: input.stage, attempt: h.attempt });
+    const costMicros = Math.max(input.cost.costMicros, calls.countedMicros);
+    if (calls.countedMicros > input.cost.costMicros) {
+      await raiseAlert(tx, {
+        kind: 'reported_cost_below_calls', jobId: input.jobId, operationKey: stageOperationKey(input.jobId, input.stage),
+        detail: { stage: input.stage, attempt: h.attempt, reportedCostMicros: input.cost.costMicros, callsCountedMicros: calls.countedMicros },
+      });
+    }
+    const costLog = {
+      provider: input.cost.provider, unit: input.cost.unit, unitsUsed: input.cost.unitsUsed, attempt: h.attempt,
+      ...(calls.callIds.length ? { coversCalls: calls.callIds } : {}),
+    };
     if (isChargedStage(input.stage)) {
       const s = await settle(
         tx,
-        { operationKey: stageOperationKey(input.jobId, input.stage), actualCostMicros: input.cost.costMicros, costLog },
+        { operationKey: stageOperationKey(input.jobId, input.stage), actualCostMicros: costMicros, costLog },
         ledgerConfig,
       );
       if (s.outcome !== 'settled') {
@@ -754,12 +817,12 @@ export async function finishStage(db: Db, input: FinishInput, ledgerConfig: Ledg
         return { ok: false, reason: 'reservation_released' };
       }
     } else {
-      await logProviderCost(tx, { ...costLog, jobId: input.jobId, stage: input.stage, costMicros: input.cost.costMicros, borneBy: 'viralfarm' });
+      await logProviderCost(tx, { ...costLog, jobId: input.jobId, stage: input.stage, costMicros, borneBy: 'viralfarm' });
     }
     await tx.query(
       `update public.job_stages set result_ref = $3, finished_attempt = $4, finished_at = ${NOW('$5')}, actual_cost_micros = $6
         where job_id = $1 and stage = $2`,
-      [input.jobId, input.stage, input.resultRef, h.attempt, now, input.cost.costMicros],
+      [input.jobId, input.stage, input.resultRef, h.attempt, now, costMicros],
     );
     await endAttempt(tx, input.jobId, input.fence, 'finished', now);
 
@@ -821,9 +884,7 @@ export async function failAttempt(
       return h;
     }
     await endAttempt(tx, input.jobId, input.fence, 'failed', now, input.error);
-    if (input.cost) {
-      await logProviderCost(tx, { ...input.cost, jobId: input.jobId, stage: input.stage, attempt: h.attempt, borneBy: 'viralfarm' });
-    }
+    await logAttemptCost(tx, { jobId: input.jobId, stage: input.stage, attempt: h.attempt, cost: input.cost });
     const jobFailed = h.attempt >= config.maxAttempts;
     if (jobFailed) {
       await failJob(tx, input.jobId, input.stage, 'attempts_exhausted', input.error, now);
@@ -861,9 +922,7 @@ export async function reportRefusal(
       return h;
     }
     await endAttempt(tx, input.jobId, input.fence, 'refused', now, reason);
-    if (input.cost) {
-      await logProviderCost(tx, { ...input.cost, jobId: input.jobId, stage: input.stage, attempt: h.attempt, borneBy: 'viralfarm' });
-    }
+    await logAttemptCost(tx, { jobId: input.jobId, stage: input.stage, attempt: h.attempt, cost: input.cost });
     await tx.query(
       `update public.jobs set state = 'refused', end_code = 'refused', end_reason = $2, lease_holder = null, lease_expires_at = null
         where id = $1`,
@@ -986,6 +1045,12 @@ export async function expireLeases(
       if (!j.rows.length) return;
       const { stage, fence } = j.rows[0];
       await endAttempt(tx, id, int(fence), 'lease_expired', now);
+      // REQ-TECH-67 (proposed): the dead attempt's provider calls reach the cost log now, each on its own row; one
+      // still open is counted at its worst case, flagged unconfirmed, with one alert for the attempt.
+      const a = await tx.query(`select attempt_no from public.job_attempts where job_id = $1 and fence = $2`, [id, int(fence)]);
+      if (a.rows.length) {
+        await logCallsOnOwnRows(tx, { jobId: id, stage, attempt: int(a.rows[0].attempt_no) }, { alertKind: 'provider_calls_unconfirmed', reason: 'lease_expired' });
+      }
       const n = await tx.query(`select count(*)::int as n from public.job_attempts where job_id = $1 and stage = $2`, [id, stage]);
       if (n.rows[0].n >= config.maxAttempts) {
         await failJob(tx, id, stage, 'attempts_exhausted', 'the third lease ran out', now);
@@ -1017,10 +1082,14 @@ export async function sweepStaleJobs(
   const onJobFailed = async (tx: Tx, jobId: string): Promise<boolean> => {
     const j = await tx.query(`select state from public.jobs where id = $1 for update`, [jobId]);
     if (!j.rows.length || ENDED.includes(j.rows[0].state)) return false;
-    await tx.query(
-      `update public.job_attempts set outcome = 'abandoned', ended_at = ${NOW('$2')} where job_id = $1 and outcome is null`,
+    const abandoned = await tx.query(
+      `update public.job_attempts set outcome = 'abandoned', ended_at = ${NOW('$2')} where job_id = $1 and outcome is null
+       returning stage, attempt_no`,
       [jobId, now],
     );
+    for (const a of abandoned.rows) {
+      await logCallsOnOwnRows(tx, { jobId, stage: a.stage, attempt: int(a.attempt_no) }, { alertKind: 'provider_calls_unconfirmed', reason: 'stuck' });
+    }
     await tx.query(
       `update public.jobs set state = 'failed', end_code = 'stuck', end_reason = $2, lease_holder = null, lease_expires_at = null,
               blocked_at = null, blocked_shortfall_credits = null, blocked_cap_credits = null, blocked_requested_credits = null, blocked_period = null
@@ -1031,7 +1100,64 @@ export async function sweepStaleJobs(
   };
   const result = await sweepStaleReservations(db, { ...(input.now ? { now: input.now } : {}), onJobFailed }, ledgerConfig);
   await releaseEndedJobsHolds(db, input, ledgerConfig);
+  await sweepProviderCalls(db, input, ledgerConfig);
   return result;
+}
+
+/**
+ * REQ-TECH-67 (proposed), the backstop for provider calls: every call recorded in flight is counted by the cost log
+ * in the end. Counts, each on its own row as ViralFarm's (an open one at its worst case, flagged unconfirmed, with
+ * one alert per attempt or operation):
+ * - a job's calls not yet counted whose attempt has ended (whatever ended it: every lib/jobs route counts them as it
+ *   ends the attempt, so these are calls written by some other route);
+ * - calls outside a job not yet counted, opened longer ago than OPERATION_TIMEOUT.
+ * Each attempt in its own transaction with the job's row locked first; one fault is alerted and does not stop the
+ * rest. Run by sweepStaleJobs; callable on its own.
+ */
+export async function sweepProviderCalls(
+  db: Db,
+  input: { now?: Date } = {},
+  ledgerConfig: LedgerConfig = loadLedgerConfig(),
+): Promise<{ attempts: number; operations: number; errors: { key: string; message: string }[] }> {
+  const errors: { key: string; message: string }[] = [];
+  const dead = await db.query(
+    `select distinct p.job_id, p.stage, p.attempt from public.provider_calls p
+       join public.job_attempts a on a.job_id = p.job_id and a.stage = p.stage and a.attempt_no = p.attempt
+      where a.outcome is not null and not exists (select 1 from public.cost_log_calls l where l.call_id = p.call_id)`,
+  );
+  let attempts = 0;
+  for (const r of dead.rows as { job_id: string; stage: string; attempt: number }[]) {
+    try {
+      await atomically(db, async (tx) => {
+        await tx.query(`select 1 from public.jobs where id = $1 for update`, [r.job_id]);
+        await logCallsOnOwnRows(tx, { jobId: r.job_id, stage: r.stage, attempt: r.attempt }, { alertKind: 'provider_calls_unconfirmed', reason: 'attempt_ended' });
+      });
+      attempts++;
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      errors.push({ key: `${r.job_id}:${r.stage}:${r.attempt}`, message });
+      await raiseAlert(db, { kind: 'sweep_error', jobId: r.job_id, detail: { message } }).catch(() => {});
+    }
+  }
+  const stray = await db.query(
+    `select p.operation_key, array_agg(p.call_id order by p.id) as ids from public.provider_calls p
+      where p.job_id is null and p.opened_at < ${NOW('$1')} - make_interval(secs => $2)
+        and not exists (select 1 from public.cost_log_calls l where l.call_id = p.call_id)
+      group by p.operation_key`,
+    [input.now ?? null, ledgerConfig.operationTimeoutSeconds],
+  );
+  let operations = 0;
+  for (const r of stray.rows as { operation_key: string; ids: string[] }[]) {
+    try {
+      await logCallsOnOwnRows(db, { callIds: r.ids }, { alertKind: 'provider_calls_unconfirmed', reason: 'operation_timeout' });
+      operations++;
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      errors.push({ key: r.operation_key, message });
+      await raiseAlert(db, { kind: 'sweep_error', operationKey: r.operation_key, detail: { message } }).catch(() => {});
+    }
+  }
+  return { attempts, operations, errors };
 }
 
 /**

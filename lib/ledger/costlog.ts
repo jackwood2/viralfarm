@@ -1,6 +1,6 @@
 // The internal cost log (REQ-TECH-24) and alerts for the team (REQ-TECH-21, 26).
 // Both are single inserts, so they work with a pool, or a client in or out of a transaction.
-import type { Db } from './db';
+import { inTransaction, type Db } from './db';
 import { assertWhole } from './money';
 
 export interface CostLogInput {
@@ -31,6 +31,12 @@ export interface CostLogInput {
    * callId every report is a new row.
    */
   callId?: string;
+  /**
+   * Provider calls (lib/ledger/calls.ts) this row's cost includes. Each is linked to the row (cost_log_calls) when
+   * the row is written, unless another row already counts it: a call is counted by one row only. The caller has
+   * made the row's cost include them (see uncoveredCalls).
+   */
+  coversCalls?: string[];
 }
 
 /**
@@ -38,6 +44,17 @@ export interface CostLogInput {
  * Returns false only when a callId was given and that call is already in the log (nothing written).
  */
 export async function logProviderCost(db: Db, e: CostLogInput): Promise<boolean> {
+  return (await insertCostLog(db, e)) !== null;
+}
+
+/** logProviderCost, returning the new row's id (null when nothing was written). */
+export async function insertCostLog(db: Db, e: CostLogInput): Promise<number | null> {
+  // The row and its links are written together (a pool, or a client inside a transaction, when coversCalls is given).
+  if (e.coversCalls?.length) return inTransaction(db, (tx) => insertCostLogNow(tx, e));
+  return insertCostLogNow(db, e);
+}
+
+async function insertCostLogNow(db: Db, e: CostLogInput): Promise<number | null> {
   assertWhole(e.unitsUsed, 'unitsUsed');
   assertWhole(e.costMicros, 'costMicros');
   const charged = e.chargedMicros ?? (e.borneBy === 'cap' ? e.costMicros : 0);
@@ -53,7 +70,15 @@ export async function logProviderCost(db: Db, e: CostLogInput): Promise<boolean>
     [e.jobId ?? null, e.stage ?? null, e.attempt ?? null, e.operationKey ?? null, e.provider, e.unit, e.unitsUsed, e.costMicros, e.borneBy, e.callId ?? null,
      charged, e.costMicros - charged],
   );
-  return r.rows.length === 1;
+  if (r.rows.length !== 1) return null;
+  const id = Number(r.rows[0].id);
+  if (e.coversCalls?.length) {
+    await db.query(
+      `insert into cost_log_calls (call_id, cost_log_id) select unnest($1::text[]), $2 on conflict (call_id) do nothing`,
+      [e.coversCalls, id],
+    );
+  }
+  return id;
 }
 
 /** An alert row. How the team is told about it (email, chat) is not decided. */

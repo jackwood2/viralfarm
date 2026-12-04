@@ -20,6 +20,7 @@ export {
   discardTimeline,
   expireLeases,
   sweepStaleJobs,
+  sweepProviderCalls,
   type Job,
   type Claim,
   type StageResult,

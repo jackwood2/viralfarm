@@ -26,6 +26,15 @@ export interface OpsConfig {
   intervals: { expire_leases: number; sweep_stale_jobs: number; deliver_alerts: number };
   /** REQ-TECH-64: a run taking longer than this is recorded as failed (the task is not restarted until it ends). */
   taskTimeoutSeconds: number;
+  /**
+   * REQ-TECH-68 (proposed): a provider's total for a period is taken to match the cost log when it is within the
+   * larger of these two of what the log can account for: a fixed amount in millionths of a dollar, and a share of
+   * the provider's total in parts per million.
+   */
+  providerReconcileToleranceMicros: number;
+  providerReconcileTolerancePpm: number;
+  /** REQ-TECH-67 (proposed): the health report flags provider calls counted unconfirmed within this many seconds. */
+  unconfirmedCallsWarnSeconds: number;
 }
 
 // PLACEHOLDERS, not decisions.
@@ -43,6 +52,12 @@ export const PLACEHOLDER_EXPIRE_LEASES_INTERVAL_SECONDS = 60;
 export const PLACEHOLDER_SWEEP_STALE_JOBS_INTERVAL_SECONDS = 120;
 export const PLACEHOLDER_DELIVER_ALERTS_INTERVAL_SECONDS = 15;
 export const PLACEHOLDER_TASK_TIMEOUT_SECONDS = 5 * 60;
+/** One cent: rounding on either side of a month of calls. */
+export const PLACEHOLDER_PROVIDER_RECONCILE_TOLERANCE_MICROS = 10_000;
+/** 1%: a provider's figures are rounded and dated by its own clock. */
+export const PLACEHOLDER_PROVIDER_RECONCILE_TOLERANCE_PPM = 10_000;
+/** A day: long enough to be seen, short enough that the flag clears once it has been looked at. */
+export const PLACEHOLDER_UNCONFIRMED_CALLS_WARN_SECONDS = 24 * 60 * 60;
 
 function wholeNumber(env: Record<string, string | undefined>, name: string, min: number): number | undefined {
   const raw = env[name];
@@ -81,5 +96,8 @@ export function loadOpsConfig(env: Record<string, string | undefined> = process.
       deliver_alerts: wholeNumber(env, 'DELIVER_ALERTS_INTERVAL_SECONDS', 1) ?? PLACEHOLDER_DELIVER_ALERTS_INTERVAL_SECONDS,
     },
     taskTimeoutSeconds: wholeNumber(env, 'OPS_TASK_TIMEOUT_SECONDS', 1) ?? PLACEHOLDER_TASK_TIMEOUT_SECONDS,
+    providerReconcileToleranceMicros: wholeNumber(env, 'PROVIDER_RECONCILE_TOLERANCE_MICROS', 0) ?? PLACEHOLDER_PROVIDER_RECONCILE_TOLERANCE_MICROS,
+    providerReconcileTolerancePpm: wholeNumber(env, 'PROVIDER_RECONCILE_TOLERANCE_PPM', 0) ?? PLACEHOLDER_PROVIDER_RECONCILE_TOLERANCE_PPM,
+    unconfirmedCallsWarnSeconds: wholeNumber(env, 'UNCONFIRMED_CALLS_WARN_SECONDS', 1) ?? PLACEHOLDER_UNCONFIRMED_CALLS_WARN_SECONDS,
   };
 }

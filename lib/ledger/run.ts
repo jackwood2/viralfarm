@@ -9,6 +9,7 @@ import { loadLedgerConfig, type LedgerConfig } from './config';
 import { inTransaction, int, type Db } from './db';
 import { reserve, release, settle, type ReserveInput } from './ledger';
 import { logProviderCost } from './costlog';
+import { uncoveredCalls } from './calls';
 
 /** What the provider call reports. A refusal is the model declining the request, not an error. */
 export type ProviderOutcome<T> =
@@ -71,12 +72,18 @@ export async function runReserved<T>(
     throw e;
   }
 
+  // Provider calls the call recorded in flight under this operation key (REQ-TECH-67, proposed) are counted by
+  // this run's row, so never twice; the cost is at least what they count.
+  const calls = await uncoveredCalls(db, { operationKey: input.operationKey });
+  const costMicros = Math.max(outcome.costMicros, calls.countedMicros);
+  const coversCalls = calls.callIds.length ? { coversCalls: calls.callIds } : {};
+
   if (outcome.status === 'refused') {
     await inTransaction(db, async (tx) => {
       await release(tx, { operationKey: input.operationKey });
       await logProviderCost(tx, {
         operationKey: input.operationKey, provider: input.provider, unit: input.unit,
-        unitsUsed: outcome.unitsUsed, costMicros: outcome.costMicros, borneBy: 'viralfarm', callId,
+        unitsUsed: outcome.unitsUsed, costMicros, borneBy: 'viralfarm', callId, ...coversCalls,
       });
     });
     return { status: 'refused', reason: outcome.reason };
@@ -86,8 +93,8 @@ export async function runReserved<T>(
     db,
     {
       operationKey: input.operationKey,
-      actualCostMicros: outcome.costMicros,
-      costLog: { provider: input.provider, unit: input.unit, unitsUsed: outcome.unitsUsed, callId },
+      actualCostMicros: costMicros,
+      costLog: { provider: input.provider, unit: input.unit, unitsUsed: outcome.unitsUsed, callId, ...coversCalls },
     },
     config,
   );

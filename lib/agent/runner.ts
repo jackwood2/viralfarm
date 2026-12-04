@@ -53,6 +53,11 @@ export interface NonTokenCost {
 
 /** One provider call, as the run recorded it. */
 export interface CallRecord {
+  /**
+   * The gate's id for this call, the same as its PaidCallIntent's (a UUID): what lib/ledger's openProviderCall and
+   * closeProviderCall record it under (REQ-TECH-67, proposed). Absent from records made before it existed.
+   */
+  callId?: string;
   /** The round it belonged to (1-based). */
   round: number;
   /** The model id sent. */
@@ -121,6 +126,11 @@ export type StageInputs =
 
 /** What the control plane is asked before every paid call. */
 export interface PaidCallIntent {
+  /**
+   * The gate's id for this call (a UUID), carried by the call's CallRecord too. The control plane records the call in
+   * flight under it before saying yes (lib/ledger openProviderCall) and closes it from the record (closeProviderCall).
+   */
+  callId: string;
   stage: AgentStage;
   model: string;
   priceKey: string;
@@ -173,6 +183,11 @@ export interface RunRequest {
   reservationMicros?: number;
   /** The control plane's check before every paid call (REQ-TECH-42's gateway); the runner must obey a no. */
   beforePaidCall?: (call: PaidCallIntent) => PaidCallDecision | Promise<PaidCallDecision>;
+  /**
+   * Called when a call the control plane said yes to is then not sent (the run was stopped or halted after the yes):
+   * it cost nothing, so a call recorded in flight can be closed at 0. Not called for a call that was sent (onCall is).
+   */
+  onCallNotSent?: (callId: string) => void;
   /** Fires when the run must stop (the worker lost its claim, the job was discarded). */
   signal?: AbortSignal;
   /** What an earlier attempt's run returned as `resume`. */
