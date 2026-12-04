@@ -1,0 +1,29 @@
+// The credit balance (v1.4-proposed: REQ-PROD-57 to 64, REQ-MON-12 to 14, REQ-TECH-77). See README.md
+// here and supabase/migrations/20261204060000_credits.sql. Independent of lib/ledger's reservations.
+export { CreditsError, type CreditsErrorCode } from './errors';
+export { readSetting, type Env, type SettingName } from './config';
+export { MICRO_CREDITS_PER_CREDIT, creditsForCost, microCreditsOf, formatCredits } from './money';
+export { atomically } from './db';
+export {
+  balance,
+  canSpend,
+  charge,
+  chargeUpfront,
+  returnCharge,
+  grantPlanCredits,
+  purchaseCredits,
+  refund,
+  rollover,
+  type EntryKind,
+  type AfterKind,
+  type UpfrontKind,
+  type CreditEntry,
+  type Written,
+  type Options,
+  type ChargeInput,
+  type UpfrontInput,
+  type UpfrontResult,
+  type PurchaseResult,
+  type RolloverResult,
+} from './credits';
+export { projectReport, creatorReport, COST_KINDS, type CostKind, type CostLine, type CostReport } from './report';

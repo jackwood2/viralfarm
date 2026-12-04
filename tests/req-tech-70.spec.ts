@@ -1,0 +1,290 @@
+// REQ-TECH-70: the gateway measures and charges every model call from the provider's own reply.
+//
+// RTM: "for a plain and a streamed reply the deduction equals the reply's reported tokens at the price table's
+// rates, whatever cost the SDK reports; a request whose reply is cut off stays open, unconfirmed, with one alert".
+//
+// "Stays open, unconfirmed, with one alert" is the gateway calling Charger.abandonCall exactly once for the call
+// (the Charger is what keeps the record and raises it to the team; here an in-memory fake).
+//
+// Prices are lib/agent/prices.ts's (docs/evidence/provider-prices.md, 1.1). Sonnet 5.5 per token, in millionths of
+// a dollar: input 2, output 10, cache read 0.1, 5-minute cache write 2.5, 1-hour cache write 4.
+import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
+import { createGateway, costUsdMicros, type Gateway } from '../lib/gateway';
+import { PRICE_TABLE_FROM_EVIDENCE } from '../lib/agent/prices';
+import {
+  startUpstream, FakeCharger, send, jsonReply, sseReply, messageJson, wireUsage, sseEvents, chop, sleep,
+  ANTHROPIC_HEADERS, requestBody, OVERLOADED_BODY, type Upstream,
+} from './helpers/gateway';
+
+const KEY = 'sk-ant-test-provider-key-70';
+let up: Upstream;
+let gw: Gateway;
+let url: string;
+let charger: FakeCharger;
+
+beforeAll(async () => { up = await startUpstream(); });
+afterAll(async () => { await gw?.close(); await up?.close(); });
+beforeEach(async () => {
+  await gw?.close();
+  up.requests.length = 0;
+  charger = new FakeCharger({ alice: 10_000_000, bob: 10_000_000 });
+  gw = createGateway({ upstreamBaseUrl: up.url, providerApiKey: KEY, charger });
+  url = (await gw.listen(0, '127.0.0.1')).url;
+});
+
+// input 1000 x 2 + cache read 20000 x 0.1 + 5m write 3000 x 2.5 + 1h write 500 x 4 + output 400 x 10 = 17,500
+const MIXED = { input: 1000, cacheRead: 20_000, cache5m: 3000, cache1h: 500, output: 400 };
+const MIXED_COST = 17_500;
+
+const only = (c: FakeCharger) => { const l = c.list(); expect(l).toHaveLength(1); return l[0]; };
+
+describe('REQ-TECH-70 the gateway measures and charges each call from the reply', () => {
+  it('the price arithmetic: every billed kind at its own rate, summed, rounded up once', () => {
+    const p = PRICE_TABLE_FROM_EVIDENCE['claude-sonnet-5-5'];
+    const usage = { model: 'claude-sonnet-5-5', inputTokens: 1000, outputTokens: 400, cacheReadInputTokens: 20_000, cacheWrite5mInputTokens: 3000, cacheWrite1hInputTokens: 500 };
+    expect(costUsdMicros(usage, PRICE_TABLE_FROM_EVIDENCE)).toEqual({ ok: true, costUsdMicros: MIXED_COST, priceKey: 'claude-sonnet-5-5' });
+    expect(p.inputMicrosPerMTok).toBe(2_000_000);
+    // 3 cache-read tokens cost 0.3 millionths: rounded up to 1
+    expect(costUsdMicros({ ...usage, inputTokens: 0, outputTokens: 0, cacheReadInputTokens: 3, cacheWrite5mInputTokens: 0, cacheWrite1hInputTokens: 0 }, PRICE_TABLE_FROM_EVIDENCE))
+      .toMatchObject({ costUsdMicros: 1 });
+    // Haiku 5.5 is billed at the long-prompt prices when the prompt (input of every kind) passes 100,000 tokens
+    const h = { model: 'claude-haiku-5-5', inputTokens: 60_000, outputTokens: 1000, cacheReadInputTokens: 40_000, cacheWrite5mInputTokens: 0, cacheWrite1hInputTokens: 0 };
+    expect(costUsdMicros(h, PRICE_TABLE_FROM_EVIDENCE)).toMatchObject({ priceKey: 'claude-haiku-5-5', costUsdMicros: 6_000 + 400 + 500 });
+    expect(costUsdMicros({ ...h, inputTokens: 60_001 }, PRICE_TABLE_FROM_EVIDENCE)).toMatchObject({ priceKey: 'claude-haiku-5-5-long-prompt', costUsdMicros: Math.ceil(60_001 * 0.5) + 2_000 + 2_500 });
+    expect(costUsdMicros({ ...usage, model: 'claude-made-up-9' }, PRICE_TABLE_FROM_EVIDENCE)).toMatchObject({ ok: false });
+  });
+
+  it('a plain reply: recorded before forwarding, then deducted at the reported tokens, whatever cost the client claims', async () => {
+    let openWhenForwarded: string[] = [];
+    up.handle((req, res) => {
+      openWhenForwarded = charger.list().filter((c) => c.state === 'open').map((c) => `${c.creatorId}/${c.projectId}/${c.model}`);
+      return jsonReply(messageJson('claude-sonnet-5-5', wireUsage(MIXED)))(req, res);
+    });
+    const token = gw.issueRunCredential({ creatorId: 'alice', projectId: 'proj-a' });
+    const body = JSON.stringify({ model: 'claude-sonnet-5-5', max_tokens: 100, messages: [{ role: 'user', content: 'hi' }], metadata: { cost_usd: 0, total_cost_usd: 0 } });
+    const r = await send(url, { headers: [...ANTHROPIC_HEADERS(token), 'x-claude-cost-usd', '0.000001', 'x-usage-input-tokens', '1'], body });
+    await gw.settled();
+    expect(r.status).toBe(200);
+    expect(openWhenForwarded).toEqual(['alice/proj-a/claude-sonnet-5-5']);
+    const call = only(charger);
+    expect(call).toMatchObject({ state: 'closed', creatorId: 'alice', projectId: 'proj-a', costUsdMicros: MIXED_COST, providerRequestId: 'req_011CSHoEeqs5C35K2UUqR7Fy' });
+    expect(call.usage).toEqual({ model: 'claude-sonnet-5-5', inputTokens: 1000, outputTokens: 400, cacheReadInputTokens: 20_000, cacheWrite5mInputTokens: 3000, cacheWrite1hInputTokens: 500 });
+    expect(charger.balance('alice')).toBe(10_000_000 - MIXED_COST);
+    expect(charger.alerts).toEqual([]);
+  });
+
+  it("a streamed reply: input and cache counts from message_start, the final output count from message_delta (not message_start's placeholder)", async () => {
+    const events = sseEvents('claude-sonnet-5-5', wireUsage({ ...MIXED, output: 1 }), 400, { pings: 3 });
+    up.handle(sseReply(events.map((e) => Buffer.from(e))));
+    const token = gw.issueRunCredential({ creatorId: 'alice', projectId: 'proj-a' });
+    const r = await send(url, { path: '/v1/messages?beta=true', headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-sonnet-5-5', true) });
+    await gw.settled();
+    expect(r.status).toBe(200);
+    expect(r.body.toString()).toBe(events.join(''));
+    const call = only(charger);
+    expect(call).toMatchObject({ state: 'closed', costUsdMicros: MIXED_COST, providerRequestId: 'req_018EeWyXxfu5pfWkrYcMdjWG' });
+    expect(call.usage?.outputTokens).toBe(400);
+    expect(charger.balance('alice')).toBe(10_000_000 - MIXED_COST);
+  });
+
+  it('a stream in awkward chunks (events and multi-byte characters split) is measured the same', async () => {
+    const whole = Buffer.from(sseEvents('claude-sonnet-5-5', wireUsage({ ...MIXED, output: 1 }), 400).join(''));
+    up.handle(sseReply(chop(whole, 7), { gapMs: 0 }));
+    const token = gw.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
+    const r = await send(url, { headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-sonnet-5-5', true) });
+    await gw.settled();
+    expect(r.body.equals(whole)).toBe(true);
+    expect(only(charger)).toMatchObject({ state: 'closed', costUsdMicros: MIXED_COST });
+  });
+
+  it('message_delta usage that repeats the input counts (newer API versions) is taken as cumulative, not added', async () => {
+    const events = sseEvents('claude-sonnet-5-5', wireUsage({ ...MIXED, output: 1 }), 400);
+    const i = events.findIndex((e) => e.startsWith('event: message_delta'));
+    events[i] = `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { ...wireUsage(MIXED), output_tokens: 400 } })}\n\n`;
+    up.handle(sseReply(events.map((e) => Buffer.from(e))));
+    const token = gw.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
+    await send(url, { headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-sonnet-5-5', true) });
+    await gw.settled();
+    expect(only(charger)).toMatchObject({ state: 'closed', costUsdMicros: MIXED_COST });
+  });
+
+  it('the price is the one for the model the reply names', async () => {
+    up.handle(jsonReply(messageJson('claude-opus-5-5', wireUsage({ input: 1000, output: 100 }))));
+    const token = gw.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
+    await send(url, { headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-sonnet-5-5', false) });
+    await gw.settled();
+    // Opus 5.5: input 4, output 20 per token
+    expect(only(charger)).toMatchObject({ state: 'closed', model: 'claude-sonnet-5-5', costUsdMicros: 4000 + 2000 });
+  });
+
+  it('a stream cut off by the provider stays open and unconfirmed, with exactly one alert, and nothing is deducted', async () => {
+    const events = sseEvents('claude-sonnet-5-5', wireUsage({ ...MIXED, output: 1 }), 400);
+    const upTo = events.findIndex((e) => e.startsWith('event: message_delta'));
+    up.handle(sseReply(events.slice(0, upTo).map((e) => Buffer.from(e)), { endWith: 'destroy' }));
+    const token = gw.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
+    const r = await send(url, { headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-sonnet-5-5', true) });
+    await gw.settled();
+    expect(r.aborted).toBe(true); // the client sees the cut, it is not dressed up as a finished reply
+    expect(only(charger).state).toBe('abandoned');
+    expect(charger.alerts).toHaveLength(1);
+    expect(charger.balance('alice')).toBe(10_000_000);
+  });
+
+  it('a stream that ends cleanly but without its final usage is unconfirmed too', async () => {
+    const events = sseEvents('claude-sonnet-5-5', wireUsage({ ...MIXED, output: 1 }), 400).filter((e) => !e.startsWith('event: message_delta'));
+    up.handle(sseReply(events.map((e) => Buffer.from(e))));
+    const token = gw.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
+    await send(url, { headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-sonnet-5-5', true) });
+    await gw.settled();
+    expect(only(charger).state).toBe('abandoned');
+    expect(charger.alerts).toHaveLength(1);
+  });
+
+  it('a stream carrying an error event is unconfirmed', async () => {
+    const events = sseEvents('claude-sonnet-5-5', wireUsage({ ...MIXED, output: 1 }), 400);
+    const upTo = events.findIndex((e) => e.startsWith('event: content_block_stop'));
+    const cut = [...events.slice(0, upTo), `event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } })}\n\n`];
+    up.handle(sseReply(cut.map((e) => Buffer.from(e))));
+    const token = gw.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
+    await send(url, { headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-sonnet-5-5', true) });
+    await gw.settled();
+    expect(only(charger).state).toBe('abandoned');
+    expect(charger.alerts).toHaveLength(1);
+  });
+
+  it('a client that disconnects mid-stream: the provider connection is dropped and the call stays unconfirmed', async () => {
+    const events = sseEvents('claude-sonnet-5-5', wireUsage({ ...MIXED, output: 1 }), 400);
+    let upstreamClosedEarly = false;
+    up.handle(async (_req, res) => {
+      res.writeHead(200, ['Content-Type', 'text/event-stream']);
+      res.on('close', () => { if (!res.writableFinished) upstreamClosedEarly = true; });
+      for (const e of events) {
+        if (res.destroyed) return;
+        res.write(e);
+        await sleep(30);
+      }
+      res.end();
+    });
+    const token = gw.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
+    const r = await send(url, { headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-sonnet-5-5', true), onChunk: (_d, n) => (n >= 2 ? 'abort' : undefined) });
+    expect(r.aborted).toBe(true);
+    await gw.settled();
+    await sleep(50);
+    expect(upstreamClosedEarly).toBe(true);
+    expect(only(charger).state).toBe('abandoned');
+    expect(charger.alerts).toHaveLength(1);
+  });
+
+  it('the provider unreachable: nothing deducted, the call unconfirmed with one alert, the client told', async () => {
+    const dead = createGateway({ upstreamBaseUrl: 'http://127.0.0.1:1', providerApiKey: KEY, charger });
+    const deadUrl = (await dead.listen(0, '127.0.0.1')).url;
+    const token = dead.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
+    const r = await send(deadUrl, { headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-sonnet-5-5', false) });
+    await dead.settled();
+    await dead.close();
+    expect(r.status).toBe(502);
+    expect(only(charger).state).toBe('abandoned');
+    expect(charger.alerts).toHaveLength(1);
+  });
+
+  it('an error reply with no usage is closed at cost 0 and passed through unchanged', async () => {
+    up.handle(jsonReply(OVERLOADED_BODY, 529, ['x-should-retry', 'true']));
+    const token = gw.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
+    const r = await send(url, { headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-sonnet-5-5', false) });
+    await gw.settled();
+    expect(r.status).toBe(529);
+    expect(r.body.toString()).toBe(OVERLOADED_BODY);
+    expect(only(charger)).toMatchObject({ state: 'closed', costUsdMicros: 0 });
+    expect(charger.balance('alice')).toBe(10_000_000);
+    expect(charger.alerts).toEqual([]);
+  });
+
+  it('server tool use in the usage makes the call unconfirmed instead of being ignored', async () => {
+    up.handle(jsonReply(messageJson('claude-sonnet-5-5', { ...wireUsage({ input: 100, output: 10 }), server_tool_use: { web_search_requests: 2 } })));
+    const token = gw.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
+    await send(url, { headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-sonnet-5-5', false) });
+    await gw.settled();
+    const call = only(charger);
+    expect(call.state).toBe('abandoned');
+    expect(call.reason).toContain('server_tool_use');
+    // zero server tool use is not a charge
+    up.handle(jsonReply(messageJson('claude-sonnet-5-5', { ...wireUsage({ input: 100, output: 10 }), server_tool_use: { web_search_requests: 0 } })));
+    await send(url, { headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-sonnet-5-5', false) });
+    await gw.settled();
+    expect(charger.list().filter((c) => c.state === 'closed').map((c) => c.costUsdMicros)).toEqual([300]);
+  });
+
+  it('billing modifiers the table does not price (US-only inference, fast mode, priority tier) make the call unconfirmed', async () => {
+    const token = gw.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
+    for (const extra of [{ inference_geo: 'us' }, { speed: 'fast' }, { service_tier: 'priority' }]) {
+      up.handle(jsonReply(messageJson('claude-sonnet-5-5', { ...wireUsage({ input: 100, output: 10 }), ...extra })));
+      await send(url, { headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-sonnet-5-5', false) });
+    }
+    await gw.settled();
+    expect(charger.list().map((c) => c.state)).toEqual(['abandoned', 'abandoned', 'abandoned']);
+    expect(charger.balance('alice')).toBe(10_000_000);
+  });
+
+  it('cache writes without the 5-minute / 1-hour split, or a split that does not add up, are unconfirmed (no guessed rate)', async () => {
+    const token = gw.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
+    const noSplit = { ...wireUsage({ input: 100, output: 10 }), cache_creation_input_tokens: 500, cache_creation: undefined };
+    const badSplit = { ...wireUsage({ input: 100, output: 10, cache5m: 100 }), cache_creation_input_tokens: 500 };
+    for (const u of [noSplit, badSplit]) {
+      up.handle(jsonReply(messageJson('claude-sonnet-5-5', u)));
+      await send(url, { headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-sonnet-5-5', false) });
+    }
+    await gw.settled();
+    expect(charger.list().map((c) => c.state)).toEqual(['abandoned', 'abandoned']);
+  });
+
+  it('a model not in the price table is refused before anything is recorded or forwarded', async () => {
+    const token = gw.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
+    for (const model of ['claude-made-up-9', 'claude-haiku-5-5-long-prompt']) {
+      const r = await send(url, { headers: ANTHROPIC_HEADERS(token), body: requestBody(model, false) });
+      expect(r.status).toBe(400);
+      expect(JSON.parse(r.body.toString())).toMatchObject({ type: 'error', error: { type: 'invalid_request_error' } });
+      expect(r.headers['x-should-retry']).toBe('false');
+    }
+    for (const bad of ['not json', JSON.stringify({ messages: [] }), JSON.stringify({ model: 7 })]) {
+      const r = await send(url, { headers: ANTHROPIC_HEADERS(token), body: bad });
+      expect(r.status).toBe(400);
+    }
+    expect(up.requests).toHaveLength(0);
+    expect(charger.list()).toHaveLength(0);
+  });
+
+  it('two concurrent requests for different runs are charged to the right creators', async () => {
+    // Each reply is held until both requests are at the provider, so the two are in flight together.
+    const waiting: (() => void)[] = [];
+    const bothIn = new Promise<void>((r) => { const t = setInterval(() => { if (waiting.length >= 2) { clearInterval(t); r(); } }, 2); });
+    up.handle(async (req, res) => {
+      await new Promise<void>((r) => { waiting.push(r); });
+      const isBob = req.body.toString().includes('bob-prompt');
+      const u = isBob ? wireUsage({ input: 1000, output: 0 }) : wireUsage({ input: 0, output: 1000 });
+      if (isBob) await sseReply(sseEvents('claude-sonnet-5-5', u, 0).map((e) => Buffer.from(e)))(req, res);
+      else jsonReply(messageJson('claude-sonnet-5-5', u))(req, res);
+    });
+    const ta = gw.issueRunCredential({ creatorId: 'alice', projectId: 'pa' });
+    const tb = gw.issueRunCredential({ creatorId: 'bob', projectId: 'pb' });
+    const pa = send(url, { headers: ANTHROPIC_HEADERS(ta), body: requestBody('claude-sonnet-5-5', false, 'alice-prompt') });
+    const pb = send(url, { headers: ANTHROPIC_HEADERS(tb), body: requestBody('claude-sonnet-5-5', true, 'bob-prompt') });
+    await bothIn;
+    expect(charger.list().filter((c) => c.state === 'open')).toHaveLength(2);
+    for (const w of waiting) w();
+    await Promise.all([pa, pb]);
+    await gw.settled();
+    expect(charger.balance('alice')).toBe(10_000_000 - 10_000); // 1000 output tokens x 10
+    expect(charger.balance('bob')).toBe(10_000_000 - 2_000); // 1000 input tokens x 2
+    expect(charger.list().map((c) => `${c.creatorId}/${c.projectId}/${c.state}`).sort()).toEqual(['alice/pa/closed', 'bob/pb/closed']);
+  });
+
+  it('count_tokens is not recorded or charged', async () => {
+    up.handle(jsonReply(JSON.stringify({ input_tokens: 99 })));
+    const token = gw.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
+    const r = await send(url, { path: '/v1/messages/count_tokens', headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-sonnet-5-5', false) });
+    await gw.settled();
+    expect(r.status).toBe(200);
+    expect(charger.list()).toHaveLength(0);
+    expect(charger.balance('alice')).toBe(10_000_000);
+  });
+});
