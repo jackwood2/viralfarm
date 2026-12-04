@@ -5,9 +5,10 @@
 // its own transaction that runs the ledger's endJob(failed) FIRST and the jobs hook (which looks at
 // the job's state) LAST. Between the list and a job's own transaction the job can move on.
 //
-// FAULT (fails now): a job that finishes its last stage in that window ends `done`, and the sweep
-// then refunds every stage it was charged for: the creator gets the video free, and an alert says a
-// stuck job was failed although the job is done.
+// Phase 1 FAULT: a job that finished its last stage in that window ended `done`, and the sweep then
+// refunded every stage it was charged for. Phase 2 (2026-12-04): fixed (the hook runs first, under the
+// job's row lock, and the ledger re-checks under lock); the first two tests now pass and stay as
+// coverage; the three deadlock tests at the end were rewritten for the fixed lock order.
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import type pg from 'pg';
 import { createLedgerTestDb, makeCreator, ledgerTestConfig, type LedgerTestDb } from './helpers/ledger-db';
@@ -126,15 +127,18 @@ describe('jobs verify: the backstop sweep racing finishes', () => {
   });
 
   /**
-   * Crosses the locks so the sweep and a finish deadlock: the sweep takes job B's reservation, then
-   * waits for the cap's period row (held by a blocker); the finish takes B's job row, then waits for
-   * the reservation; the blocker lets go; the sweep goes on to B's job row: a deadlock. Postgres checks
-   * for one deadlock_timeout (1 s) after a session starts waiting. Measured here: releasing the blocker
-   * after 1.5 s usually makes the finish the victim, releasing it at once usually the sweep; under load
-   * either can happen, so each test repeats until the victim it is about was the victim.
-   * Job A is stuck on another cap and is failed (and committed) by the sweep before the deadlock.
+   * Phase 2 (2026-12-04). Phase 1 crossed the locks so that the sweep and a finish deadlocked: the sweep
+   * then took a job's reservation and period counter before its row, the finish the other way round.
+   * The fix makes the sweep's hook take the job's row first, as every jobs function does, so the
+   * same set-up must now give NO deadlock, whichever side reaches job B first:
+   *  - 'sweep-first': the sweep holds B's row and waits for B's period counter (held by a blocker);
+   *    the finish then waits for B's row. The sweep fails B; the finish is refused as stale.
+   *  - 'finish-first': the finish holds B's row and waits for the counter; the sweep's hook then waits
+   *    for B's row. The finish commits; the sweep finds B no longer stale and leaves it alone.
+   * Job A is stuck on another cap and is failed by the same sweep in both. If the sweep went back to
+   * refunding before it locks the job, 'sweep-first' deadlocks again and these tests fail.
    */
-  async function crossed(holdMs: number) {
+  async function crossed(order: 'sweep-first' | 'finish-first') {
     const clock = new FakeClock();
     const a = await jobClaimedAt('timeline', clock, 'stuckA');
     clock.advance(1);
@@ -147,22 +151,36 @@ describe('jobs verify: the backstop sweep racing finishes', () => {
     try {
       await blocker.query('begin');
       await blocker.query(`select 1 from cap_periods where cap_id = $1 and period_start = $2 for update`, [capRow.rows[0].cap_id, capRow.rows[0].period_start]);
-      const sweep = sweepStaleJobs(t.pool, { now: new Date(clock.now().getTime() + 3600_000) }, ledger);
-      await waitForLockWaiters(1);
-      const fin = finishStage(finisher, {
+      const startSweep = () => sweepStaleJobs(t.pool, { now: new Date(clock.now().getTime() + 3600_000) }, ledger);
+      const startFinish = () => finishStage(finisher, {
         jobId: b.claim.jobId, fence: b.claim.fence, stage: 'render', resultRef: 'jobs/b/render/attempt-1', cost: cost(10), now: clock.now(),
       });
+      let sweep: ReturnType<typeof startSweep>;
+      let fin: ReturnType<typeof startFinish>;
+      if (order === 'sweep-first') {
+        sweep = startSweep();
+        await waitForLockWaiters(1);
+        fin = startFinish();
+      } else {
+        fin = startFinish();
+        await waitForLockWaiters(1);
+        sweep = startSweep();
+      }
       await waitForLockWaiters(2);
-      if (holdMs) await new Promise((r) => setTimeout(r, holdMs));
+      // Longer than deadlock_timeout (1 s), so Postgres would have found a cycle if there were one.
+      await new Promise((r) => setTimeout(r, 1500));
       await blocker.query('rollback');
       const [s, f] = await Promise.all([sweep, fin]);
       const jb = (await readJob(t.pool, b.claim.jobId))!;
       const spendsB = await t.pool.query(`select stage from ledger_entries where job_id = $1 and kind = 'spend'`, [b.claim.jobId]);
       const openB = await t.pool.query(`select count(*)::int as n from reservations where job_id = $1 and state = 'open'`, [b.claim.jobId]);
+      const name = (id?: string) => (id === a.claim.jobId ? 'A' : id === b.claim.jobId ? 'B' : 'other');
       return {
         a, b, s, f, jb, recordedB: await jobRecordedCredits(t.pool, b.claim.jobId), spendStagesB: spendsB.rows.map((r) => r.stage),
         openB: openB.rows[0].n, aState: (await readJob(t.pool, a.claim.jobId))!.state, newDeadlocks: (await deadlocks()) - before,
-        returned: s.failedJobs.map((id) => (id === a.claim.jobId ? 'A' : id === b.claim.jobId ? 'B' : 'other')),
+        returned: s.failedJobs.map(name),
+        skipped: s.skippedJobs.map((x) => `${name(x.jobId)}:${x.reason}`),
+        errors: s.errors.map((x) => name(x.jobId)),
       };
     } finally {
       await blocker.end();
@@ -170,13 +188,12 @@ describe('jobs verify: the backstop sweep racing finishes', () => {
     }
   }
 
-  it('a forced deadlock, finish as victim: it is retried and refused; B failed and refunded; nothing lost or doubled', async () => {
-    let r = await crossed(1500);
-    for (let k = 0; k < 10 && r.f.ok; k++) r = await crossed(1500);
-    console.log('[jobs-verify] finish-victim round:', JSON.stringify({ deadlocks: r.newDeadlocks, finish: r.f, B: r.jb.state, recordedB: r.recordedB, returned: r.returned }));
-    expect(r.newDeadlocks).toBe(1);
+  it('the old forced deadlock, sweep first: no deadlock; the sweep fails B and the finish is refused as stale; nothing lost or doubled', async () => {
+    const r = await crossed('sweep-first');
+    console.log('[jobs-verify2] sweep-first:', JSON.stringify({ deadlocks: r.newDeadlocks, finish: r.f, B: r.jb.state, recordedB: r.recordedB, returned: r.returned, skipped: r.skipped }));
+    expect(r.newDeadlocks).toBe(0);
     expect(r.f).toMatchObject({ ok: false, reason: 'not_current' });
-    expect(r.jb.state).toBe('failed');
+    expect(r.jb).toMatchObject({ state: 'failed', endCode: 'stuck' });
     expect(r.recordedB).toBe(0);
     expect(r.openB).toBe(0);
     expect(new Set(r.spendStagesB).size).toBe(r.spendStagesB.length); // never two spends for one stage
@@ -185,28 +202,26 @@ describe('jobs verify: the backstop sweep racing finishes', () => {
     expect(await checkStoredTotals(t.pool)).toEqual([]);
   });
 
-  it('a forced deadlock, sweep as victim: money stays consistent, nothing doubled (B may still be failed by the retried sweep)', async () => {
-    let r = await crossed(0);
-    for (let k = 0; k < 10 && !r.f.ok; k++) r = await crossed(0);
-    console.log('[jobs-verify] sweep-victim round:', JSON.stringify({ deadlocks: r.newDeadlocks, finish: r.f.ok, B: r.jb.state, stage: r.jb.stage, recordedB: r.recordedB, returned: r.returned }));
-    expect(r.newDeadlocks).toBe(1);
-    expect(r.f).toMatchObject({ ok: true }); // the finish committed
+  it('the old forced deadlock, finish first: no deadlock; the finish commits and keeps its charge; the sweep leaves B alone', async () => {
+    const r = await crossed('finish-first');
+    console.log('[jobs-verify2] finish-first:', JSON.stringify({ deadlocks: r.newDeadlocks, finish: r.f.ok, B: r.jb.state, stage: r.jb.stage, recordedB: r.recordedB, returned: r.returned, skipped: r.skipped }));
+    expect(r.newDeadlocks).toBe(0);
+    expect(r.f).toMatchObject({ ok: true });
+    expect({ state: r.jb.state, stage: r.jb.stage, recordedB: r.recordedB, openB: r.openB }).toEqual({ state: 'queued', stage: 'check', recordedB: 40, openB: 0 });
     expect(new Set(r.spendStagesB).size).toBe(r.spendStagesB.length);
-    expect(r.openB).toBe(0);
-    // Either B carries on charged for four stages, or the retried sweep (whose list was read before the
-    // finish committed) failed it and refunded everything. Both are consistent; nothing is lost.
-    if (r.jb.state === 'failed') expect(r.recordedB).toBe(0);
-    else expect({ state: r.jb.state, stage: r.jb.stage, recordedB: r.recordedB }).toEqual({ state: 'queued', stage: 'check', recordedB: 40 });
     expect(r.aState).toBe('failed');
+    expect(r.returned).toEqual(['A']);
+    expect(r.skipped).toEqual(['B:no_longer_stale']);
     expect(await checkStoredTotals(t.pool)).toEqual([]);
   });
 
-  it('FAULT (minor): after the sweep is retried on a deadlock, it does not report job A, which it had failed before the deadlock', async () => {
-    let r = await crossed(0);
-    for (let k = 0; k < 10 && !r.f.ok; k++) r = await crossed(0);
-    expect(r.f).toMatchObject({ ok: true }); // the sweep was the victim and was retried
-    expect(r.newDeadlocks).toBe(1);
-    expect(r.aState).toBe('failed');
-    expect(r.returned, 'job A was failed by this sweepStaleJobs call').toContain('A');
+  it('the sweep reports every job it listed exactly once, and job A (failed before B was reached) in both orders', async () => {
+    for (const order of ['sweep-first', 'finish-first'] as const) {
+      const r = await crossed(order);
+      const named = [...r.returned, ...r.skipped.map((x) => x.split(':')[0]), ...r.errors];
+      expect(named.filter((x) => x !== 'other').sort(), order).toEqual(['A', 'B']);
+      expect(r.returned, order).toContain('A');
+      expect(r.errors, order).toEqual([]);
+    }
   });
 });

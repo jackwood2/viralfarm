@@ -96,8 +96,10 @@ describe('jobs verify: stale writes', () => {
       for (const stage of WORKER_STAGES) {
         for (const res of await allHolderWrites(jobId, claim!.fence, stage, clock.now())) expect(res).toMatchObject({ ok: false, reason: 'not_current' });
       }
-      expect(await approveTimeline(t.pool, { jobId, approvedTimelineRef: 'x' })).toMatchObject({ ok: false });
-      expect(await discardTimeline(t.pool, { jobId })).toMatchObject({ ok: false });
+      // Phase 2: approve and discard now require the signed-in creator. The owner's own approval and
+      // discard of an ended job must still be refused (a stranger's is refused for ownership anyway).
+      expect(await approveTimeline(t.pool, { jobId, approvedTimelineRef: 'x', creatorId: C.creatorId })).toMatchObject({ ok: false, reason: 'not_waiting_approval' });
+      expect(await discardTimeline(t.pool, { jobId, creatorId: C.creatorId })).toMatchObject({ ok: false, reason: 'not_waiting_approval' });
       expect(await claimNextStage(t.pool, { workerId: 'z', now: clock.now(), worstCaseMicros: flatWorstCase(), onlyJobId: jobId }, config)).toBeNull();
       await expireLeases(t.pool, { now: new Date(clock.now().getTime() + 86_400_000) }, config);
       await sweepStaleJobs(t.pool, { now: new Date(clock.now().getTime() + 86_400_000) }, ledgerTestConfig({ reservationMaxAgeSeconds: 600 }));

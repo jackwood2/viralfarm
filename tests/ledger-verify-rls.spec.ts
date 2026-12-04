@@ -6,8 +6,9 @@
 // own comment relies on this for anon and authenticated). This file applies the same migrations after
 // setting those default privileges, then tries every table, sequence, view and function with each role.
 //
-// What Supabase's defaults are is a third-party fact with no file in docs/evidence/ yet; the
-// statements below are how Supabase's initial schema is commonly described, used here as a stand-in.
+// Supabase's default privileges are now in docs/evidence/supabase.md (3.1 to 3.12); the statements
+// below are the legacy set (3.1). Phase 2 (2026-12-04) rewrote three tests that showed an attack
+// succeeding so that they assert it is refused; each fails again if the grant comes back.
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import pg from 'pg';
@@ -104,13 +105,29 @@ describe('verify: roles against the ledger, with Supabase-style default privileg
     }
   });
 
-  it('no function in public is SECURITY DEFINER, and the trigger functions cannot be called directly', async () => {
-    const { rows } = await pool.query(`select p.proname from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'public' and p.prosecdef`);
+  it('no ledger function is SECURITY DEFINER or callable by an API role; the trigger functions are in ledger_private, which the API roles cannot use', async () => {
+    // Phase 2 (2026-12-04): the trigger functions moved out of public. The test now checks every
+    // function of public and ledger_private, whichever schema it is in, so moving one back fails it.
+    const { rows } = await pool.query(
+      `select n.nspname, p.proname from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+        where n.nspname in ('public', 'ledger_private') and p.prosecdef`,
+    );
     expect(rows).toEqual([]);
-    const fns = await pool.query(`select p.proname from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'public'`);
-    expect(fns.rows.length).toBeGreaterThan(0);
-    for (const { proname } of fns.rows) {
-      await expect(as('authenticated', A.userId, (c) => c.query(`select public.${proname}()`)), proname).rejects.toMatchObject({ code: '0A000' });
+    const fns = await pool.query(
+      `select n.nspname, p.proname from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname in ('public', 'ledger_private')`,
+    );
+    expect(fns.rows.map((r) => r.proname)).toContain('ledger_entries_refuse_change');
+    for (const { nspname, proname } of fns.rows) {
+      expect(nspname, `${proname} must not be in the API's schema`).toBe('ledger_private');
+      for (const role of ['anon', 'authenticated', 'service_role']) {
+        const { rows: priv } = await pool.query(
+          `select has_function_privilege($1, p.oid, 'EXECUTE') as fn, has_schema_privilege($1, 'ledger_private', 'USAGE') as schema
+             from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = $2 and p.proname = $3`,
+          [role, nspname, proname],
+        );
+        expect(priv[0], `${role} on ${nspname}.${proname}`).toEqual({ fn: false, schema: false });
+      }
+      await expect(as('authenticated', A.userId, (c) => c.query(`select ${nspname}.${proname}()`)), proname).rejects.toMatchObject({ code: '42501' });
     }
   });
 
@@ -136,16 +153,16 @@ describe('verify: roles against the ledger, with Supabase-style default privileg
     expect(extra.join(' ')).toBe('');
   });
 
-  it('what that extra privilege allows: service_role can erase the cost log and delete an open reservation behind the counters', async () => {
-    const out = await as('service_role', null, async (c) => {
-      const del = await c.query(`delete from cost_log`);
-      const res = await c.query(`delete from reservations where state = 'open'`);
-      const mismatches = (await c.query(`select count(*)::int as n from cap_period_total_mismatches`)).rows[0].n;
-      return { costLogRowsDeleted: del.rowCount, openReservationsDeleted: res.rowCount, mismatches };
-    });
-    console.log('service_role damage', JSON.stringify(out));
-    expect(JSON.stringify(out)).toBe(JSON.stringify({ costLogRowsDeleted: 0, openReservationsDeleted: 0, mismatches: 0 }));
-    expect(await checkStoredTotals(pool)).toEqual([]); // rolled back
+  it('service_role cannot erase the cost log or the alerts, or delete an open reservation behind the counters', async () => {
+    // Phase 1 showed all three succeeding under Supabase's default privileges. Each must now be refused.
+    for (const stmt of ['delete from cost_log', 'truncate cost_log', 'update cost_log set cost_micros = 0', 'delete from alerts',
+      'truncate alerts', `delete from reservations where state = 'open'`, 'truncate reservations cascade', 'truncate cap_periods cascade']) {
+      await expect(as('service_role', null, (c) => c.query(stmt)), stmt).rejects.toMatchObject({ code: '42501' });
+    }
+    const left = await pool.query(`select (select count(*) from cost_log)::int as cost, (select count(*) from alerts)::int as alerts,
+                                          (select count(*) from reservations where state = 'open')::int as open`);
+    expect(left.rows[0]).toEqual({ cost: 2, alerts: 2, open: 2 });
+    expect(await checkStoredTotals(pool)).toEqual([]);
   });
 
   it('a creator session holds no privilege on the ledger sequences (it could otherwise reset them and block every ledger write)', async () => {
@@ -162,11 +179,16 @@ describe('verify: roles against the ledger, with Supabase-style default privileg
     expect(held.join(' ')).toBe('');
   });
 
-  it('and what that allows: a creator-role connection resets the ledger sequence (not undone by rollback), and the next charge fails', async () => {
-    await as('authenticated', A.userId, (c) => c.query(`select setval('public.ledger_entries_id_seq', 1, false)`));
+  it('a creator-role connection cannot reset the ledger sequence, and the next charge goes through', async () => {
+    // Phase 1: setval succeeded and the next settle collided with entry 1. It must now be refused.
+    for (const role of ['anon', 'authenticated']) {
+      for (const seq of SEQUENCES) {
+        await expect(as(role, A.userId, (c) => c.query(`select setval('public.${seq}', 1, false)`)), `${role} ${seq}`).rejects.toMatchObject({ code: '42501' });
+        await expect(as(role, A.userId, (c) => c.query(`select nextval('public.${seq}')`)), `${role} ${seq}`).rejects.toMatchObject({ code: '42501' });
+      }
+    }
     const key = 'op-' + randomUUID();
     await reserve(pool, { channelId: A.channelIds[0], capKind: 'manual', worstCaseCostMicros: usd(1), operationKey: key });
-    // Expected: the server's charge goes through. With the sequence reset it collides with entry 1.
     await expect(settle(pool, { operationKey: key, actualCostMicros: usd(1) })).resolves.toMatchObject({ outcome: 'settled' });
   });
 });
