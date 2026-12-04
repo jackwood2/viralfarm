@@ -18,7 +18,7 @@ the contract the render pipeline and the tests rely on.
 | `src/post.js` | The finishing pass: depth layers drawn apart, near and far blurred, glow from lights only, grade, vignette, grain. `LAYER`, `setLayer`, `GRADE`. |
 | `src/mat.js` | Materials: `flat` (two tones), `two`, `edge` (the dark outline), `plain`, `glow`; the shared `KEY` light. |
 | `src/figure.js` | The stick figure: `figure`, `pose`, `mixPose`, `POSES`, `runPose`, `walkPose`, `standOn`. |
-| `src/world.js` | `skyDome`, `ground`, `road`, shape makers, `withEdges`, `canvasTex`. |
+| `src/world.js` | `skyDome`, `ground` (cut into squares of at most `GROUND_CELL`, 50 m: see below), `road`, shape makers, `withEdges`, `canvasTex`. |
 | `src/city.js` | `buildings` (thousands in one draw, windows in the shader), `instPlain`, `car`, `palm`. |
 | `src/letters.js` | Lettering: `hook`, `caption`, `readout`, `tag`, `txt`; `resetCanvas`. |
 | `src/words.js` | The voice's clock from word timings: `at(phrase)`, `atEnd(phrase)`, `current(t)`. |
@@ -121,7 +121,13 @@ top-left corner. Everything a film sees stays in 1080 × 1920 units
 (`E.W`, `E.H`, `SAFE`, the things' and letters' boxes, `E.project`), blur sizes are fractions of the frame,
 and lettering is drawn through a scaled transform with its shadows scaled to match, so the composition is
 the same at any scale. Drafts use it (`REQ-TECH-39`). Grain and one-pixel lines are per pixel, so they are
-relatively coarser in a smaller drawing.
+relatively coarser in a smaller drawing. Two engine faults made the sample's draft differ from its full-size
+picture, both fixed on 2026-12-04 (found on an x86 Linux machine; `tests/req-tech-39.spec.ts` › "the sample's last
+shot"): the ground was two triangles kilometres across, whose depth, once cut by the camera's near plane, came out
+too coarse in SwiftShader for the road 2 cm above it, so the road vanished in patches that changed with the drawing
+size (the ground is now cut into squares of at most 50 m; a film's own large flat surface just under another should
+be cut up the same way); and the buildings' window seed was an interpolated value fed to a sine hash, so lit
+windows scattered differently at each size (now a `flat` value, the same over the whole building).
 
 **The fence** (`REQ-TECH-38`, on by default in `openPage`). The local server serves only `/engine/`,
 `/node_modules/three/` and the film's own folder (the folder of its URL path), resolving links to their real
@@ -157,7 +163,11 @@ npm test -- tests/engine-contract.spec.ts        # the contract tests
 `ENGINE_BROWSER` picks the browser for both:
 
 - `chrome` (default): system Chrome through Playwright's `channel: 'chrome'`, on the graphics card if
-  there is one (Metal on a Mac). For a developer's machine.
+  there is one (Metal on a Mac; ANGLE on OpenGL ES through EGL on Linux). For a developer's machine. On Linux,
+  Chrome's own default fell back to SwiftShader even with a graphics card (2026-12-04, an NVIDIA RTX 2060, Chrome
+  158), and ANGLE on Vulkan lost the page's WebGL context whenever two browsers drew at once; hence EGL.
+  `window.engineRenderer` says which renderer a page got. A page whose WebGL context is lost refuses to draw from
+  then on (`renderAt` throws, saying so) instead of drawing blank frames.
 - `swiftshader`: Playwright's bundled Chromium drawing in software, flags `--use-angle=swiftshader
   --enable-unsafe-swiftshader --ignore-gpu-blocklist --no-sandbox`. For the Linux image
   `mcr.microsoft.com/playwright:v1.63.0-noble`.

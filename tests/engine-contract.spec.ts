@@ -164,4 +164,18 @@ describe('engine frame contract', () => {
     await expect(openPage({ film: '/engine/films/no-such-film/film.js', timeout: 60_000 })).rejects.toThrow(/no-such-film/);
     expect(Date.now() - t0).toBeLessThan(20_000);
   });
+
+  // Found 2026-12-04 on an x86 Linux machine: two Chromes at once on an NVIDIA card (ANGLE on Vulkan) lost the
+  // page's WebGL context; the page went on "drawing" blank frames without a word, and only the time check's
+  // comparison happened to refuse them. A page that has lost its context must refuse to draw, saying why.
+  it('a page whose WebGL context is lost refuses to draw, with the reason', async () => {
+    const p = await openPage({ film: SAMPLE });
+    try {
+      await render(p, 0.5);
+      await p.page.evaluate(() => { const gl = (document.getElementById('c') as HTMLCanvasElement).getContext('webgl2')!; gl.getExtension('WEBGL_lose_context')!.loseContext(); });
+      await new Promise((r) => setTimeout(r, 200));
+      await expect(render(p, 0.6)).rejects.toThrow(/WebGL context .*lost/);
+      await expect(render(p, 0.6, true)).rejects.toThrow(/WebGL context .*lost/);
+    } finally { await p.close(); }
+  });
 });

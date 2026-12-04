@@ -77,6 +77,10 @@ export function launchOptions(mode = process.env.ENGINE_BROWSER || 'chrome') {
   if (mode === 'chrome') {
     const args = ['--enable-gpu', '--ignore-gpu-blocklist'];
     if (process.platform === 'darwin') args.push('--use-angle=metal');
+    // on Linux, Chrome's default (headless) falls back to SwiftShader even with a graphics card (measured 2026-12-04
+    // on an NVIDIA RTX 2060, Chrome 158). ANGLE on OpenGL ES (EGL) reaches the card. ANGLE on Vulkan reaches it too,
+    // but with two browsers at once (renderFilm's concurrency) their WebGL contexts were lost, every time
+    if (process.platform === 'linux') args.push('--use-gl=angle', '--use-angle=gl-egl');
     return { channel: 'chrome', headless: true, args };
   }
   throw new Error(`ENGINE_BROWSER must be "chrome" or "swiftshader", not "${mode}"`);

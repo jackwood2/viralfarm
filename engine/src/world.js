@@ -74,10 +74,17 @@ export function skyDome(stops, radius = 5000) {
   return m;
 }
 
-/** Flat ground of `size` metres square at y = 0, on the middle layer. */
+/**
+ * Flat ground of `size` metres square at y = 0, on the middle layer. It is cut into squares of at most
+ * GROUND_CELL metres (at most 256 a side): two triangles kilometres across, cut by the camera's near plane, got
+ * depth too coarse in the software renderer (SwiftShader) for a road 2 cm above them, which then vanished in
+ * patches that changed with the drawing size (found 2026-12-04: worker/README.md, the draft comparison).
+ */
+export const GROUND_CELL = 50;
 export function ground(size = 2000, lit = '#a9b2bc', shade = '#8f98a3') {
   need(isPos(size) && isColour(lit) && isColour(shade), 'E.ground(size, lit, shade)', `size in metres above 0 and two colours, not ${show([size, lit, shade])}`);
-  const g = new THREE.Mesh(new THREE.PlaneGeometry(size, size).rotateX(-Math.PI / 2), flat(lit, shade));
+  const n = Math.min(256, Math.max(1, Math.ceil(size / GROUND_CELL)));
+  const g = new THREE.Mesh(new THREE.PlaneGeometry(size, size, n, n).rotateX(-Math.PI / 2), flat(lit, shade));
   return setLayer(g, LAYER.MID);
 }
 

@@ -327,9 +327,27 @@ class DockerJobContainer implements JobContainer {
     }
   }
 
-  async destroy(): Promise<void> {
+  private removal: Promise<void> | null = null;
+
+  /**
+   * Removes the container. Calls made while a removal is under way wait for that same removal: Docker answers a
+   * second `rm -f` at once ("removal ... already in progress") while the first is still removing, so a second call
+   * of its own returned with the container still there (found 2026-12-04: the check stage destroys the agent's
+   * container on abort and again in its clean-up, at once). Returns once Docker no longer knows the container, or
+   * after about 60 s of trying (best effort; --rm and the time limit remain).
+   */
+  destroy(): Promise<void> {
     this.destroyed = true;
-    try { await docker(['rm', '-f', '-v', this.name], { timeoutMs: 60_000 }); } catch { /* best effort; --rm and the time limit remain */ }
+    this.removal ??= (async () => {
+      const deadline = Date.now() + 60_000;
+      for (;;) {
+        try { await docker(['rm', '-f', '-v', this.name], { timeoutMs: 60_000 }); } catch { /* best effort */ }
+        const r = await docker(['inspect', '-f', '{{.Id}}', this.name], { timeoutMs: 30_000 }).catch(() => null);
+        if (!r || r.code !== 0 || Date.now() > deadline) return;
+        await new Promise((res) => setTimeout(res, 200));
+      }
+    })();
+    return this.removal;
   }
 }
 

@@ -207,17 +207,30 @@ the mean). Both limits are at a scale of 0.5 and grow as 0.5 / scale below it. O
 |---|---|---|---|
 | Developer Mac, graphics card | 0.5 | 1.90 [1.49] (3) | 17.1 [14.7] (30) |
 | Developer Mac, graphics card | 0.25 | 3.89 [2.95] (6) | 32.5 [24.0] (60) |
-| Worker image, SwiftShader, 4 cores | 0.5 | 12.8 [11.2] (3) | 160.3 [141.8] (30) |
-| Worker image, SwiftShader, 4 cores | 0.25 | 13.5 [11.7] (6) | 160.4 [141.9] (60) |
+| Worker image, SwiftShader, 4 cores, Mac (before the fix below) | 0.5 | 12.8 [11.2] (3) | 160.3 [141.8] (30) |
+| Worker image, SwiftShader, 4 cores, Mac (before the fix below) | 0.25 | 13.5 [11.7] (6) | 160.4 [141.9] (60) |
+| Worker image, SwiftShader, 4 cores, x86-64 Linux (after) | 0.5 | 1.79 (3) | 22.6 (30) |
+| Worker image, SwiftShader, 4 cores, x86-64 Linux (after) | 0.25 | 4.69 (6) | 34.3 (60) |
+| x86-64 Linux, system Chrome 158, NVIDIA RTX 2060 (after) | 0.5 | 1.83 (3) | 16.3 (30) |
+| x86-64 Linux, system Chrome 158, NVIDIA RTX 2060 (after) | 0.25 | 3.41 (6) | 32.9 (60) |
 
-**Open, found 2026-12-04 and not fixed (it is in the engine or the sample film, not the check):** in SwiftShader
-the sample film's frames from about 5.4 s on (15 fps frames 81, 90 to 92, 98, 100, 102, 104) are drawn
-**without the road** at a drawing scale of 0.5 or 0.25 (the ground shows through where the asphalt is at full
-size); the other frames match as on a graphics card (local at most 22). Under brightness only, the same frames
-were over the limit too, so the colour measure did not cause it. A draft of the sample in the image is refused
-with `draft-mismatch` when a pick lands on one of them (two of two renders of frames 90 to 104). A road or any
-thin layer laid just above the ground is likely to do the same in other films: the cause (depth precision or
-draw order of coplanar layers in SwiftShader at a smaller buffer) needs a look in the engine.
+**Found 2026-12-04, fixed the same day (in the engine, not the check).** Two engine faults made honest drafts of
+the sample differ from its full size, and a real draft be refused with `draft-mismatch`:
+- **The road vanished in software.** In SwiftShader (the image, and Chrome on a Linux machine before the change in
+  `engine/tools/page.mjs`) frames of the last shot were drawn without the road at 0.5 or 0.25 (on the Mac: 15 fps frames 81, 90 to
+  92, 98, 100, 102, 104; on x86 also 76, 78, 79, 84, 87, 89, 93 to 97, 99 and others, up to local 160 and mean
+  13.5), and full-size frame 90 had lost part of it too. Cause, measured: `E.ground` was two triangles 3 km across;
+  cut by the camera's near plane, their depth came out too coarse for the road 2 cm above, in patches that change
+  with the buffer's size. Cutting only the ground into 50 m squares brought frames 78 to 104 from local 160 to at
+  most 31 at 0.5 and 20 at 0.25; cutting only the road changed nothing (160). The ground is now cut so.
+- **Lit windows scattered differently at each size.** The buildings' seed for which windows are lit was an
+  interpolated value fed to a sine hash, so it differed by a hair from pixel to pixel and lit pixels scattered over
+  a pane: up to local 195 on an NVIDIA card (frame 78), 31 in SwiftShader (frame 80). The seed is now `flat`.
+
+`tests/req-tech-39.spec.ts` › "the sample's last shot" draws every 15 fps frame of the last shot at both sizes in
+the machine's browser and in the image and holds each to the limits (before the fix: local 195.2 on the card,
+160.2 in the image). On a Linux machine `ENGINE_BROWSER=chrome` now really uses the graphics card
+(`engine/README.md`); before, it fell back to SwiftShader there.
 
 Earlier: a film that draws differently by its drawing buffer's size, mean 11.9; a 0.35 m box moved between the
 draft and full size, local 113. What is caught every time: a difference over the whole frame or in any 60 × 60 px

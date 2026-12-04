@@ -44,6 +44,11 @@ async function start() {
   const stage = document.getElementById('stage');
   stage.style.width = `${PW}px`; stage.style.height = `${PH}px`;
   for (const c of [canvas, oc]) { c.width = PW; c.height = PH; c.style.width = `${PW}px`; c.style.height = `${PH}px`; }
+  // a lost WebGL context draws nothing, silently: from then on the page refuses to draw (renderAt throws), so the
+  // render fails saying why instead of delivering blank frames (found 2026-12-04: two Chromes at once on an NVIDIA
+  // card under ANGLE on Vulkan)
+  let lost = null;
+  canvas.addEventListener('webglcontextlost', () => { lost = 'the page\'s WebGL context was lost (the graphics driver or browser dropped it); nothing can be drawn in this page'; console.error(`[engine] ${lost}`); });
   const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, preserveDrawingBuffer: true });
   renderer.setSize(PW, PH, false); renderer.outputColorSpace = THREE.LinearSRGBColorSpace; renderer.autoClear = false;
   { const gl = renderer.getContext(), ext = gl.getExtension('WEBGL_debug_renderer_info'); window.engineRenderer = ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER); }
@@ -99,6 +104,7 @@ async function start() {
 
   window.renderAt = ({ t = 0, noDraw = false } = {}) => {
     need(isNum(t), 'renderAt', `needs { t: seconds }, not t = ${t}`);
+    if (lost) throw new Error(lost);
     let r = poseAt(t);
     if (!noDraw) {
       resetCanvas(o); o.setTransform(S, 0, 0, S, 0, 0); L.boxes.length = 0;

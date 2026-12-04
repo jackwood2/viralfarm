@@ -295,4 +295,18 @@ describe.skipIf(!!skip)('REQ-TECH-41 a job container starts empty; files move on
     expect(inspect(c.name)).toBeNull();
     await expectHostError(c.run(['true'], { timeoutMs: 5000 }), 'gone');
   });
+
+  // Found 2026-12-04 on an x86 Linux machine (tests/pipeline-verify2-resume.spec.ts, "agent fix"): the check stage
+  // destroys the agent's container on abort and again in its own clean-up, at once. Docker answers the second
+  // `rm -f` at once ("removal ... already in progress"), so that call returned while the container still existed.
+  it('destroy called twice at once (an abort and a clean-up): whichever returns first, the container is gone', async () => {
+    for (let i = 0; i < 3; i++) {
+      const c = await t.start(`destroy2-${i}`);
+      await shIn(c, 'echo x > f');
+      const seen: (string | null)[] = [];
+      const one = () => c.destroy().then(() => { seen.push(inspect(c.name) ? 'still there' : null); });
+      await Promise.all([one(), one()]);
+      expect(seen).toEqual([null, null]);
+    }
+  });
 });

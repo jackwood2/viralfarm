@@ -9,7 +9,9 @@
 import { describe, it, expect, afterAll } from 'vitest';
 import { renderFilm, render, filmInfo, filmFrames, config, blocks, change, draftMatchFrames, localChange, draftDifference } from '../worker/index.mjs';
 import { openPage, still, diffPngs } from '../engine/tools/page.mjs';
-import { SAMPLE, SAMPLE_BEATS, sampleWords, tempDir, makeTone, probeJson, fixtureFilm } from './helpers/worker-media';
+import { spawnSync } from 'node:child_process';
+import { SAMPLE, SAMPLE_BEATS, sampleWords, tempDir, makeTone, probeJson, fixtureFilm, repoRoot, dockerRunning } from './helpers/worker-media';
+import { TEST_IMAGE } from './helpers/host-docker';
 
 const tmp = tempDir('tech39');
 afterAll(() => tmp.remove());
@@ -132,6 +134,51 @@ describe('REQ-TECH-39 the draft render', () => {
       expect(c.change).toBeGreaterThan(3);
     } finally { await p.close(); await q.close(); }
   });
+
+  // Found 2026-12-04 on an x86 Linux machine: the sample's last shot drawn at 0.5 or 0.25 lost the road in software
+  // (SwiftShader: the ground's two kilometre-wide triangles got depth too coarse for a road 2 cm above them; local
+  // up to 160), and on an NVIDIA card its lit windows scattered differently at each size (the buildings' seed was
+  // interpolated; local up to 195). So a real draft was refused as draft-mismatch. Every 15 fps frame of that shot,
+  // at both sizes, must stay inside the draft check's own limits: in this machine's browser, and in the worker image.
+  const LAST_SHOT = [75, 104];
+  const measureScript = (base: string) => `
+    const { openPage, still } = await import(${JSON.stringify(`${base}/engine/tools/page.mjs`)});
+    const { draftDifference } = await import(${JSON.stringify(`${base}/worker/render.mjs`)});
+    const full = await openPage({ film: ${JSON.stringify(SAMPLE)} }), out = { renderer: full.renderer, rows: [] };
+    try {
+      const small = []; for (const s of [0.5, 0.25]) small.push({ s, p: await full.fresh({ scale: s }) });
+      for (let n = ${LAST_SHOT[0]}; n <= ${LAST_SHOT[1]}; n++) {
+        await full.page.evaluate((t) => window.renderAt({ t }), n / 15); const a = await still(full.page);
+        for (const { s, p } of small) { await p.page.evaluate((t) => window.renderAt({ t }), n / 15); const d = await draftDifference(full.page, await still(p.page), a); out.rows.push({ n, s, change: d.change, local: d.local }); }
+      }
+    } finally { await full.close(); }
+    console.log(JSON.stringify(out));`;
+  const holds = (label: string, out: { renderer: string; rows: { n: number; s: number; change: number; local: number }[] }) => {
+    const { DRAFT_MATCH_MAX, DRAFT_MATCH_LOCAL_MAX } = config();
+    for (const s of [0.5, 0.25]) {
+      const rows = out.rows.filter((r) => r.s === s), grow = Math.max(1, 0.5 / s);
+      const worst = (k: 'change' | 'local') => rows.reduce((w, r) => (r[k] > w[k] ? r : w), rows[0]);
+      console.log(`REQ-TECH-39 last shot, ${label} (${out.renderer}), scale ${s}: worst mean ${worst('change').change.toFixed(2)} (frame ${worst('change').n}), worst local ${worst('local').local.toFixed(1)} (frame ${worst('local').n})`);
+      expect(rows).toHaveLength(LAST_SHOT[1] - LAST_SHOT[0] + 1);
+      expect(rows.filter((r) => r.change > DRAFT_MATCH_MAX * grow || r.local > DRAFT_MATCH_LOCAL_MAX * grow).map((r) => `${r.n}: ${r.change.toFixed(2)} / ${r.local.toFixed(1)}`)).toEqual([]);
+    }
+  };
+  const runNode = (args: string[], input: string, env = process.env) => {
+    const r = spawnSync(args[0], args.slice(1), { input, encoding: 'utf8', env, timeout: 900_000, maxBuffer: 1 << 24 });
+    if (r.status !== 0) throw new Error(`${args[0]} exited ${r.status}: ${r.stderr.slice(-2000)}`);
+    return JSON.parse(r.stdout.trim().split('\n').pop()!);
+  };
+
+  it('the sample\'s last shot, every 15 fps frame at 0.5 and 0.25, is the full-size picture within the draft check\'s limits (this machine\'s browser)', () => {
+    holds('this machine', runNode([process.execPath, '--input-type=module', '-'], measureScript(repoRoot)));
+  }, 900_000);
+
+  it.skipIf(!dockerRunning() || spawnSync('docker', ['image', 'inspect', TEST_IMAGE]).status !== 0)('the same in the worker image (SwiftShader)', () => {
+    const name = `vf-test-draft39-${process.pid}`;
+    try {
+      holds('worker image', runNode(['docker', 'run', '--rm', '-i', '--init', '--cpus=4', '--memory=7g', '--shm-size=2g', '--network', 'none', '--name', name, TEST_IMAGE, 'node', '--input-type=module', '-'], measureScript('/app')));
+    } finally { spawnSync('docker', ['rm', '-f', name]); }
+  }, 900_000);
 
   it('DRAFT_SCALE and DRAFT_FPS are read from the environment', () => {
     const old = { ...process.env };

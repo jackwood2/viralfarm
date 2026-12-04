@@ -11,7 +11,12 @@ import { need, isNum, isPos, isColour, show } from './check.js';
 const V = (x, y, z) => new THREE.Vector3(x, y, z);
 const KEYDIR = V(0.5, 0.45, -0.75).normalize();
 
-const IVS = `attribute float aKind; varying vec3 vP; varying vec3 vN; varying vec3 vS; varying vec3 vC; varying float vSeed; varying float vKind; varying vec3 vW; varying vec3 vNW;
+// vSeed, one building's seed for its lit windows, is `flat` (taken from one vertex, not interpolated): interpolated,
+// it came out a hair different from pixel to pixel, and the window hash (sin(...) * 43758) turned that into lit
+// and unlit pixels scattered over a pane, a different scatter at every drawing size (found 2026-12-04: on an NVIDIA
+// card a draft's windows differed from the full-size picture's by up to 195 of 255 over 60 x 60 px; in SwiftShader
+// by up to 31)
+const IVS = `attribute float aKind; varying vec3 vP; varying vec3 vN; varying vec3 vS; varying vec3 vC; flat varying float vSeed; varying float vKind; varying vec3 vW; varying vec3 vNW;
   void main(){ vec3 sz = vec3(length(instanceMatrix[0].xyz), length(instanceMatrix[1].xyz), length(instanceMatrix[2].xyz)); vS = sz; vP = position * sz;
     vN = normalize(mat3(instanceMatrix) * normal); vNW = normalize(mat3(modelMatrix) * mat3(instanceMatrix) * normal); vC = instanceColor; vKind = aKind;
     vSeed = fract(sin(dot(instanceMatrix[3].xz, vec2(12.9898, 78.233))) * 43758.5453); vec4 wp = modelMatrix * instanceMatrix * vec4(position, 1.0); vW = wp.xyz; gl_Position = projectionMatrix * viewMatrix * wp; }`;
@@ -22,7 +27,7 @@ const IVS = `attribute float aKind; varying vec3 vP; varying vec3 vN; varying ve
  */
 export function buildingMaterial({ fog = null } = {}) {
   return new THREE.ShaderMaterial({ uniforms: { fogCol: { value: new THREE.Color(fog ? fog.col : '#c9e6ef') }, fogNear: { value: fog ? fog.near : 1e9 }, fogFar: { value: fog ? fog.far : 2e9 }, keyDir: { value: KEYDIR }, tint: { value: new THREE.Color(1, 1, 1) }, tintAmt: { value: 0 } },
-    vertexShader: IVS, fragmentShader: `uniform vec3 fogCol, keyDir, tint; uniform float fogNear, fogFar, tintAmt; varying vec3 vP; varying vec3 vN; varying vec3 vS; varying vec3 vC; varying float vSeed; varying float vKind; varying vec3 vW; varying vec3 vNW;
+    vertexShader: IVS, fragmentShader: `uniform vec3 fogCol, keyDir, tint; uniform float fogNear, fogFar, tintAmt; varying vec3 vP; varying vec3 vN; varying vec3 vS; varying vec3 vC; flat varying float vSeed; varying float vKind; varying vec3 vW; varying vec3 vNW;
   float h2(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7)) + vSeed * 91.7) * 43758.5453); }
   void main(){ vec3 n = normalize(vN), col; float kind = floor(vKind + 0.5);
     float litF = dot(normalize(vNW), keyDir) > 0.0 ? 1.0 : 0.74;
