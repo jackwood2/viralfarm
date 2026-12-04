@@ -85,12 +85,15 @@ describe('request targets and bodies (Verifier)', () => {
     expect(charger.list()).toHaveLength(0);
   });
 
-  it('a JSON body naming the model twice: the gateway checks the last (as JSON.parse does); the charge is from the reply\'s model either way', async () => {
+  it('a JSON body naming the model twice is refused with a 400 and nothing is forwarded or recorded (rewritten in the third pass: c503753 refuses duplicate keys on purpose)', async () => {
     const body = '{"model":"claude-made-up-9","max_tokens":5,"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"x"}]}';
+    const before = up.requests.length;
+    const n = charger.list().length;
     const r = await send(url, { headers: ANTHROPIC_HEADERS(token), body });
     await gw.settled();
-    expect(r.status).toBe(200);
-    expect(charger.list()[0]).toMatchObject({ state: 'closed', model: 'claude-sonnet-5-5' });
+    expect(r.status).toBe(400);
+    expect(up.requests.length).toBe(before);
+    expect(charger.list().length).toBe(n);
   });
 
   it('count_tokens is forwarded only to /v1/messages/count_tokens, whatever its body says, and nothing comes back from it but the provider\'s reply', async () => {

@@ -1,6 +1,6 @@
 // Verifier (docs/ORCHESTRATION.md, role 3), second pass, 2026-12-04: lib/credits after 68af603 (the cover check
 // by a counter update, the gateway's Charger and its model-call records, the month's turn run late). Report:
-// docs/verification/credits-gateway-2-2026-12-04.md.
+// docs/verification/credits-gateway-2-2026-12-04.md. Re-judged after c503753 in docs/verification/credits-gateway-3-2026-12-04.md.
 //
 // FAULT tests fail now and show a row's words broken. RISK tests pass and record behaviour that breaks no row's
 // words. The rest pass and record attacks that were refused.
@@ -11,7 +11,7 @@ import { createLedgerTestDb, allAtOnce, newCreator, project, key, env, CREDIT, s
 import { asRole, codeAs, opsTestConfig } from './helpers/ops-db';
 import { startUpstream, send, jsonReply, messageJson, wireUsage, ANTHROPIC_HEADERS, requestBody, type Upstream } from './helpers/gateway';
 import { createGateway, type Charger } from '../lib/gateway';
-import { balance, charge, grantPlanCredits, purchaseCredits, rollover, CreditsCharger, modelCall, unsettledModelCalls } from '../lib/credits';
+import { balance, charge, grantPlanCredits, purchaseCredits, rollover, startBillingMonth, CreditsCharger, modelCall, unsettledModelCalls } from '../lib/credits';
 import { health } from '../lib/ops';
 
 let t: LedgerTestDb;
@@ -41,7 +41,7 @@ async function outcomes(creatorId: string): Promise<Record<string, number>> {
 }
 
 describe('credits second pass: the cover check by a counter update (C1) at each isolation level', () => {
-  it('FAULT (low): at SERIALIZABLE or REPEATABLE READ, model calls of one creator answered at once lose their deduction to serialization failures: the gateway gives up and abandons them, so the provider is paid and the creator is not charged', async () => {
+  it('F4, closed in c503753: at SERIALIZABLE or REPEATABLE READ session defaults, model calls of one creator answered at once are all deducted (lib/credits begins its own transactions at READ COMMITTED)', async () => {
     // A model charge is never refused (README, REQ-PROD-61); REQ-PROD-58: "ViralFarm absorbs no provider cost". At
     // READ COMMITTED (the default) all 200 are charged. At the stricter levels each deduction updates the creator's
     // lock row, every writer whose snapshot predates another's commit gets 40001, lib/credits retries 8 times and the
@@ -72,7 +72,7 @@ describe('credits second pass: the cover check by a counter update (C1) at each 
     expect(lost).toEqual({ serializable: 0, 'repeatable read': 0 });
   });
 
-  it('RISK: lib/credits charge() through a pool at REPEATABLE READ, 40 at once for one creator: some throw 40001 after SERIALIZATION_TRIES, write nothing, and nothing is charged twice', async () => {
+  it('lib/credits charge() through a pool at REPEATABLE READ, 40 at once for one creator: all charged once each (READ COMMITTED forced since c503753; the earlier RISK of 40001 thrown is gone)', async () => {
     const pool = poolAt('repeatable read', 40);
     try {
       const { creatorId } = await newCreator(t.pool);
@@ -82,8 +82,9 @@ describe('credits second pass: the cover check by a counter update (C1) at each 
         return charge(pool, { creatorId, projectId: project(), kind: 'model', providerCostUsdMicros: 500, idempotencyKey: key() }, { env: env() }).then(() => 'ok', (e) => e.code);
       });
       const ok = rs.filter((r) => r === 'ok').length;
-      expect(rs.every((r) => r === 'ok' || r === '40001')).toBe(true);
+      expect(rs.every((r) => r === 'ok')).toBe(true);
       expect(await balance(t.pool, creatorId)).toBe(100 * CREDIT - ok * CREDIT);
+      expect(ok).toBe(40);
     } finally {
       await pool.end();
     }
@@ -252,7 +253,7 @@ describe('credits second pass: the model-call records (charger.ts)', () => {
     }
   });
 
-  it('FAULT (low): a call left open by a crash between the reply and the deduction is not raised to the team: no alert, and the health report\'s open calls do not count it (REQ-TECH-70 "raised to the team (REQ-TECH-67, 68)")', async () => {
+  it('F5, closed in c503753: a call left open by a crash between the reply and the deduction is counted by the health report (raiseOpenModelCalls raises it once; neither is on a timer yet)', async () => {
     const charger = new CreditsCharger(t.pool, { env: env() });
     const dying: Charger = Object.create(charger);
     dying.closeCall = async () => { throw new Error('the process died'); };
@@ -283,19 +284,27 @@ describe('credits second pass: the model-call records (charger.ts)', () => {
     expect(rec).toMatchObject({ outcome: 'open', costUsdMicros: null, usage: null, providerRequestId: null });
   });
 
-  it('RISK: service_role can settle an open call as charged with the entry of another call, creator or amount: nothing ties entry_id to the call', async () => {
+  it('service_role cannot settle an open call with the entry of another call, another creator or another amount: the guard ties the entry to the call (risk e of the second report, closed in c503753)', async () => {
     const A = await newCreator(t.pool);
     const B = await newCreator(t.pool);
     await buy(A.creatorId, 10 * CREDIT);
     const other = await charge(t.pool, { creatorId: B.creatorId, projectId: project(), kind: 'model', providerCostUsdMicros: 1, idempotencyKey: key() }, { env: env() });
     const callId = randomUUID();
-    await new CreditsCharger(t.pool, { env: env() }).openCall({ callId, creatorId: A.creatorId, projectId: project(), runId: 'r', model: 'claude-sonnet-5-5' });
-    const code = await asRole(t, 'service_role', async (c) => {
-      await c.query(`update credit_model_calls set outcome = 'charged', cost_usd_micros = 999999, entry_id = $2, usage = '{}'::jsonb where call_id = $1`, [callId, other.entry.id]);
-      return (await c.query(`select outcome from credit_model_calls where call_id = $1`, [callId])).rows[0].outcome;
-    });
-    expect(code).toBe('charged');
-    expect(await balance(t.pool, A.creatorId)).toBe(10 * CREDIT);
+    const projectId = project();
+    await new CreditsCharger(t.pool, { env: env() }).openCall({ callId, creatorId: A.creatorId, projectId, runId: 'r', model: 'claude-sonnet-5-5' });
+    // A's own entry under the call's key but at another cost, and an entry of A's under another key
+    const own = await charge(t.pool, { creatorId: A.creatorId, projectId, kind: 'model', providerCostUsdMicros: 7, idempotencyKey: `model_call:${callId}` }, { env: env() });
+    const unrelated = await charge(t.pool, { creatorId: A.creatorId, projectId, kind: 'model', providerCostUsdMicros: 999_999, idempotencyKey: key() }, { env: env() });
+    for (const [entryId, cost] of [[other.entry.id, 1], [unrelated.entry.id, 999_999], [own.entry.id, 8]] as const) {
+      const code = await asRole(t, 'service_role', async (c) =>
+        c.query(`update credit_model_calls set outcome = 'charged', cost_usd_micros = $3, entry_id = $2, usage = '{}'::jsonb where call_id = $1`, [callId, entryId, cost]).then(() => 'ok', (e) => e.code));
+      expect(code, `entry ${entryId}`).toBe('23514');
+    }
+    expect((await modelCall(t.pool, callId))!.outcome).toBe('open');
+    // the call's own charge at its cost is accepted
+    const ok = await asRole(t, 'service_role', async (c) =>
+      c.query(`update credit_model_calls set outcome = 'charged', cost_usd_micros = 7, entry_id = $2, usage = '{}'::jsonb where call_id = $1`, [callId, own.entry.id]).then(() => 'ok', (e) => e.code));
+    expect(ok).toBe('ok');
   });
 
   it('a creator reads no model-call record and no alert: the provider cost is not reachable through either; service_role cannot delete or rewrite a settled record', async () => {
@@ -323,46 +332,49 @@ describe('credits second pass: the month\'s turn run late (REQ-MON-14)', () => {
   const grant = (creatorId: string, m: string) => grantPlanCredits(t.pool, { creatorId, billingMonth: m, hasPaidPlan: true }, { env: env() });
   const turn = (creatorId: string, m: string) => rollover(t.pool, { creatorId, billingMonth: m, hasPaidPlan: true }, { env: env() });
 
-  it('FAULT (medium): two months turned late expire a month\'s excess twice: the second turn\'s cut-off leaves out the first turn\'s expiry, written after it', async () => {
-    // On time: Oct 20,000 -> 5,000 kept; + Nov 20,000 = 25,000 -> 5,000 kept; + Dec 20,000 = 25,000.
+  // Re-judged in docs/verification/credits-gateway-3-2026-12-04.md against REQ-MON-14 as amended by DECISIONS-PENDING
+  // 84: the cap is applied to the plan credits as they stand when a billing month starts (startBillingMonth: the turn
+  // of the month before, then the grant, as one operation); nothing is computed as of a past month's end.
+  const start = (creatorId: string, m: string) => startBillingMonth(t.pool, { creatorId, billingMonth: m, hasPaidPlan: true }, { env: env() });
+
+  it('F2, closed in c503753: three billing months started late, in order or out of order, leave what starts on time leave (25,000): no excess is expired twice', async () => {
     const onTime = await newCreator(t.pool);
-    await grant(onTime.creatorId, '2026-10'); await turn(onTime.creatorId, '2026-10');
-    await grant(onTime.creatorId, '2026-11'); await turn(onTime.creatorId, '2026-11');
-    await grant(onTime.creatorId, '2026-12');
+    for (const m of ['2026-10', '2026-11', '2026-12']) await start(onTime.creatorId, m);
     expect(await balance(t.pool, onTime.creatorId)).toBe(25_000 * CREDIT);
-    // Late: the three grants, then both turns (in order, and in reverse order). Observed: 10,000 either way.
-    const results: number[] = [];
-    for (const order of [['2026-10', '2026-11'], ['2026-11', '2026-10']]) {
+    for (const order of [['2026-10', '2026-11', '2026-12'], ['2026-12', '2026-10', '2026-11'], ['2026-11', '2026-12', '2026-10']]) {
       const late = await newCreator(t.pool);
-      await grant(late.creatorId, '2026-10');
-      await grant(late.creatorId, '2026-11');
-      await grant(late.creatorId, '2026-12');
-      for (const m of order) await turn(late.creatorId, m);
-      results.push(await balance(t.pool, late.creatorId));
+      for (const m of order) await start(late.creatorId, m);
+      for (const m of order) await start(late.creatorId, m); // replays
+      expect(await balance(t.pool, late.creatorId), order.join(',')).toBe(25_000 * CREDIT);
+      const { rows } = await t.pool.query(`select kind, count(*)::int as n from credit_entries where creator_id = $1 group by 1 order by 1`, [late.creatorId]);
+      expect(rows).toEqual([{ kind: 'plan_grant', n: 3 }, { kind: 'rollover_expiry', n: 3 }]);
     }
-    expect(results).toEqual([25_000 * CREDIT, 25_000 * CREDIT]);
   });
 
-  it('FAULT (medium): a month turned late after the next month was turned on time expires the same excess again', async () => {
-    // October's turn is missed; November's runs on time and caps everything at 5,000; October's then runs late.
+  it('F2, closed in c503753: a month turned late after the next one was turned expires nothing more (the excess is gone already)', async () => {
     const { creatorId } = await newCreator(t.pool);
     await grant(creatorId, '2026-10');
     await grant(creatorId, '2026-11');
     await turn(creatorId, '2026-11'); // 40,000 -> 5,000
     await grant(creatorId, '2026-12'); // 25,000
-    const r = await turn(creatorId, '2026-10'); // October ended at 20,000: 15,000 expire, though they are gone already
-    expect({ expired: r.expiredMicroCredits, balance: await balance(t.pool, creatorId) }).toEqual({ expired: 0, balance: 25_000 * CREDIT });
+    const r = await turn(creatorId, '2026-10'); // as it stands: 25,000 -> 5,000 (December's grant is trimmed: see the RISK in credits-verify-months)
+    expect({ expired: r.expiredMicroCredits, balance: await balance(t.pool, creatorId) }).toEqual({ expired: 20_000 * CREDIT, balance: 5_000 * CREDIT });
+    // through startBillingMonth the same months give the on-time result
+    const other = await newCreator(t.pool);
+    await start(other.creatorId, '2026-10');
+    await start(other.creatorId, '2026-12');
+    await start(other.creatorId, '2026-11');
+    expect(await balance(t.pool, other.creatorId)).toBe(25_000 * CREDIT);
   });
 
-  it('a turn run twice is a replay; a charge between the month\'s end and a late turn is not counted against the cap', async () => {
+  it('a start run twice is a replay; a charge between the month\'s end and a late start is counted, since the cap applies to the balance as it stands', async () => {
     const { creatorId } = await newCreator(t.pool);
-    await grant(creatorId, '2026-12');
-    await grant(creatorId, '2027-01');
-    await charge(t.pool, { creatorId, projectId: project(), kind: 'model', providerCostUsdMicros: 5_000_000, idempotencyKey: key() }, { env: env() }); // 10,000 in January
-    const r1 = await turn(creatorId, '2026-12');
-    const r2 = await turn(creatorId, '2026-12');
-    expect(r1.expiredMicroCredits).toBe(15_000 * CREDIT);
-    expect(r2.duplicate).toBe(true);
-    expect(await balance(t.pool, creatorId)).toBe(15_000 * CREDIT); // 5,000 + 20,000 - 10,000
+    await start(creatorId, '2026-12');
+    await charge(t.pool, { creatorId, projectId: project(), kind: 'model', providerCostUsdMicros: 5_000_000, idempotencyKey: key() }, { env: env() }); // 10,000
+    const r1 = await start(creatorId, '2027-01'); // 10,000 held -> 5,000, then 20,000
+    const r2 = await start(creatorId, '2027-01');
+    expect(r1.turn?.expiredMicroCredits).toBe(5_000 * CREDIT);
+    expect(r2).toMatchObject({ duplicate: true, turn: null });
+    expect(await balance(t.pool, creatorId)).toBe(25_000 * CREDIT);
   });
 });

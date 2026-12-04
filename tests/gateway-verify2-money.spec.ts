@@ -51,7 +51,7 @@ function slowClient(gurl: string, token: string, reqBody: string, pauseMs: numbe
 }
 
 describe('gateway second pass: the deadlines and a client that leaves or stalls', () => {
-  it('FAULT (medium): a client that stops reading for providerStallMs makes the gateway abandon a call whose whole reply the provider sent: the stall is the gateway\'s own back-pressure, blamed on the provider, and nothing is deducted', async () => {
+  it('F1, closed in c503753 (was FAULT (medium)): a client that stops reading longer than providerStallMs while the provider sends a 32 MB reply: the reply is read to its end and the call charged in full', async () => {
     // REQ-TECH-70: when the reply has been read, compute the cost and deduct it; REQ-PROD-58: ViralFarm absorbs no
     // provider cost. The agent's process holds the run credential and controls how fast it reads: a client that
     // pauses longer than providerStallMs (10 minutes by default; 400 ms here) gets every such call for nothing.
@@ -95,7 +95,7 @@ describe('gateway second pass: the deadlines and a client that leaves or stalls'
     expect(charger.balance('tiny')).toBe(1 - 300 * 3000);
   });
 
-  it('RISK: closing the gateway (a deploy, a restart) abandons every call still being read: the provider is paid, nothing is deducted, each is raised', async () => {
+  it('closing the gateway (a deploy) lets every call in flight finish and charges it; a call still running past the grace is cut, abandoned and raised (rewritten in the third pass: c503753 changed this on purpose; right under REQ-PROD-58)', async () => {
     up.handle(async (_req, res) => {
       res.writeHead(200, ['content-type', 'text/event-stream']);
       const events = sseEvents('claude-sonnet-5-5', wireUsage({ input: 1000, output: 1 }), 100);
@@ -107,8 +107,24 @@ describe('gateway second pass: the deadlines and a client that leaves or stalls'
     await sleep(250);
     await gw.close();
     await Promise.all(replies);
-    expect(charger.list().map((x) => x.state)).toEqual(Array(5).fill('abandoned'));
-    expect(charger.alerts.every((a) => /shut down/.test(a.reason))).toBe(true);
+    expect(charger.list().map((x) => x.state)).toEqual(Array(5).fill('closed'));
+    expect(charger.list().every((x) => x.costUsdMicros === 3000)).toBe(true);
+    expect(charger.alerts).toHaveLength(0);
+    // Past the grace: a provider that never ends is cut, abandoned and raised.
+    const c = new FakeCharger({ alice: 1e12 });
+    const g = createGateway({ upstreamBaseUrl: up.url, providerApiKey: KEY, charger: c, closeGraceMs: 300 });
+    const gurl = (await g.listen(0, '127.0.0.1')).url;
+    up.handle(async (_req, res) => { res.writeHead(200, ['content-type', 'text/event-stream']); res.write(sseEvents('claude-sonnet-5-5', wireUsage({ input: 1000, output: 1 }), 100)[0]); });
+    const t2 = g.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
+    const r = send(gurl, { headers: ANTHROPIC_HEADERS(t2), body: requestBody('claude-sonnet-5-5', true) }).catch(() => null);
+    await sleep(150);
+    const t0 = Date.now();
+    await g.close();
+    await r;
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(250);
+    expect(c.list().map((x) => x.state)).toEqual(['abandoned']);
+    expect(c.alerts.every((a) => /shut down/.test(a.reason))).toBe(true);
+    expect(c.alerts).toHaveLength(1);
   });
 });
 
@@ -152,10 +168,7 @@ describe('gateway second pass: what a request may ask for', () => {
     expect(up.requests).toHaveLength(allowed.length);
   });
 
-  it('RISK: the request check reads the parsed body, the provider the raw bytes: a duplicated key whose last value is allowed, a differently cased key, and fields the check does not read (container, context_management, a beta header) are forwarded as sent', async () => {
-    // JSON.parse keeps the LAST of two equal keys. If the provider's parser keeps the first, the first request below
-    // runs in fast mode; then the reply's usage says so and the call is charged as a floor (at the standard price,
-    // half of evidence 1.3's fast-mode price for Opus 5.5) and raised. Which key the provider keeps is not in evidence.
+  it('refused before forwarding (rewritten in the third pass: c503753 closed this risk on purpose): a key given twice, a differently cased key the check reads, a container, a compaction edit; nothing recorded or forwarded', async () => {
     up.handle(jsonReply(messageJson('claude-opus-5-5', wireUsage({ input: 10, output: 1 }))));
     const token = gw.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
     const raw = [
@@ -167,10 +180,11 @@ describe('gateway second pass: what a request may ask for', () => {
     ];
     for (const b of raw) {
       const r = await send(url, { headers: [...ANTHROPIC_HEADERS(token), 'anthropic-beta', 'fast-mode-2026-02-01,compact-2026-01-12'], body: b });
-      expect(r.status).toBe(200);
+      expect(r.status, b).toBe(400);
     }
     await gw.settled();
-    expect(up.requests.map((r) => r.body.toString())).toEqual(raw);
+    expect(up.requests).toHaveLength(0);
+    expect(charger.list()).toHaveLength(0);
   });
 
   it('paths other than /v1/messages and its count_tokens are refused, nothing forwarded: batches, files, models, the old completions, case and slash variants', async () => {
@@ -235,7 +249,7 @@ describe('gateway second pass: floors', () => {
     expect(charger.balance('tiny')).toBe(1);
   });
 
-  it('RISK: a floor is the standard price, below the true cost by a factor the gateway does not know: fast mode (evidence 1.3: twice the Opus 5.5 rates) deducts half; iterations that add up to more than the totals (a compaction or advisor step) deduct the totals only', async () => {
+  it('a floor counts what the reply reports (rewritten in the third pass: c503753 changed this on purpose): fast mode at evidence 1.3\'s Opus 5.5 fast prices, iterations that add up to more than the totals at their sums; both raised', async () => {
     const token = gw.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
     up.handle(jsonReply(messageJson('claude-opus-5-5', { ...wireUsage({ input: 100_000, output: 10_000 }), speed: 'fast' })));
     await send(url, { headers: ANTHROPIC_HEADERS(token), body: body({}) });
@@ -245,8 +259,8 @@ describe('gateway second pass: floors', () => {
     await send(url, { headers: ANTHROPIC_HEADERS(token), body: body({}) });
     await gw.settled();
     const [fast, compacted] = charger.list();
-    expect(fast).toMatchObject({ confirmed: false, costUsdMicros: 100_000 * 4 + 10_000 * 20 }); // fast mode: 100,000 x 8 + 10,000 x 40 = 1,200,000
-    expect(compacted).toMatchObject({ confirmed: false, costUsdMicros: 2_000 * 4 + 500 * 20 }); // the iterations: 152,000 in, 3,500 out = 678,000
+    expect(fast).toMatchObject({ confirmed: false, costUsdMicros: 100_000 * 8 + 10_000 * 40 }); // evidence 1.3: Opus 5.5 fast $8 / $40
+    expect(compacted).toMatchObject({ confirmed: false, costUsdMicros: 152_000 * 4 + 3_500 * 20 }); // the iterations' sums
     expect(charger.floors).toHaveLength(2);
   });
 });

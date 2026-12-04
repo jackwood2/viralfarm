@@ -3,12 +3,13 @@
 //
 // FAULT tests fail now and show a row's current words broken. RISK tests pass: each records behaviour that breaks
 // no row's current words but that a reader of the row (or of the evidence it cites) would not expect. The rest pass
-// and record attacks that were refused. Re-judged after 68af603 in docs/verification/credits-gateway-2-2026-12-04.md.
+// and record attacks that were refused. Re-judged after 68af603 in docs/verification/credits-gateway-2-2026-12-04.md
+// and after c503753 in docs/verification/credits-gateway-3-2026-12-04.md.
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { createLedgerTestDb, newCreator, project, key, env, CREDIT, sumOfEntries, entryCount, type LedgerTestDb } from './helpers/credits-db';
 import {
   balance, canSpend, charge, chargeUpfront, creditsForCost, formatCredits, grantPlanCredits, purchaseCredits, refund, rollover,
-  creatorReport, readSetting,
+  creatorReport, readSetting, startBillingMonth,
 } from '../lib/credits';
 
 let t: LedgerTestDb;
@@ -22,7 +23,7 @@ const buy = (creatorId: string, microCredits: number, idempotencyKey = key()) =>
   purchaseCredits(t.pool, { creatorId, microCredits, hasPaidPlan: true, verified: true, idempotencyKey });
 
 describe('credits: the month\'s turn (REQ-MON-14)', () => {
-  it('FAULT (medium): bought credits are counted against ROLLOVER_CAP_CREDITS and expire at the very next turn; REQ-MON-14 (amended, DECISIONS-PENDING 82) keeps them outside the cap for BOUGHT_CREDITS_MONTHS', async () => {
+  it('F3, closed in c503753: bought credits are not counted against ROLLOVER_CAP_CREDITS and do not expire at the turn (REQ-MON-14 amended, DECISIONS-PENDING 82)', async () => {
     // REQ-MON-14 now: "Bought credits (REQ-MON-13) are outside this: they are not counted against the cap and do
     // not expire at the month's turn". The code was written to the earlier words, which counted them.
     const { creatorId } = await newCreator(t.pool);
@@ -34,7 +35,7 @@ describe('credits: the month\'s turn (REQ-MON-14)', () => {
     expect(await balance(t.pool, creatorId)).toBe(15_000 * CREDIT);
   });
 
-  it('FAULT (medium): a creator whose plan lapses loses every bought credit at the turn; under REQ-MON-14 (amended) only the refund expires', async () => {
+  it('F3, closed in c503753: a creator whose plan lapses keeps bought credits at the turn; only the refund (plan credits) expires', async () => {
     const { creatorId } = await newCreator(t.pool);
     await buy(creatorId, 700 * CREDIT);
     await refund(t.pool, { creatorId, microCredits: 50 * CREDIT, givenBy: 'team', reason: 'a crash cost you a render', idempotencyKey: key() });
@@ -43,21 +44,28 @@ describe('credits: the month\'s turn (REQ-MON-14)', () => {
     expect(await balance(t.pool, creatorId)).toBe(700 * CREDIT);
   });
 
-  it('a turn run after the next month\'s grant applies the cap to the balance before that grant and leaves the grant whole', async () => {
+  it('RISK: rollover and grantPlanCredits are still separate exports: called in the old order (next month\'s grant, then the turn), the turn trims the new grant too, as the balance stands (DECISIONS-PENDING 84); startBillingMonth, which the payment side must call, turns first and grants after', async () => {
+    // Re-judged in docs/verification/credits-gateway-3-2026-12-04.md: the earlier expectation (the cap applied to the
+    // balance before the next grant) was the old rule; the owner's rule is "as it stands", done by startBillingMonth.
     const { creatorId } = await newCreator(t.pool);
     await grantPlanCredits(t.pool, { creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env() });
     await grantPlanCredits(t.pool, { creatorId, billingMonth: '2027-01', hasPaidPlan: true }, { env: env() });
     const r = await rollover(t.pool, { creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env() });
-    expect(r.expiredMicroCredits).toBe(15_000 * CREDIT); // December's 20,000 less the cap of 5,000
-    expect(await balance(t.pool, creatorId)).toBe(25_000 * CREDIT); // 5,000 carried and January's 20,000
+    expect(r.expiredMicroCredits).toBe(35_000 * CREDIT); // 40,000 held now, 5,000 kept: January's grant is trimmed
+    expect(await balance(t.pool, creatorId)).toBe(5_000 * CREDIT);
+    const other = await newCreator(t.pool);
+    await startBillingMonth(t.pool, { creatorId: other.creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env() });
+    await startBillingMonth(t.pool, { creatorId: other.creatorId, billingMonth: '2027-01', hasPaidPlan: true }, { env: env() });
+    expect(await balance(t.pool, other.creatorId)).toBe(25_000 * CREDIT); // 5,000 carried and January's 20,000
   });
 
-  it('with a grant two months on already given, turning the month does not expire that grant', async () => {
+  it('a turn trims plan credits as they stand, whichever month granted them: a grant two months on is counted (DECISIONS-PENDING 84)', async () => {
     const { creatorId } = await newCreator(t.pool);
     await grantPlanCredits(t.pool, { creatorId, billingMonth: '2027-02', hasPaidPlan: true }, { env: env() });
     const r = await rollover(t.pool, { creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env() });
-    expect(r.expiredMicroCredits).toBe(0);
-    expect(await balance(t.pool, creatorId)).toBe(20_000 * CREDIT);
+    expect(r.expiredMicroCredits).toBe(15_000 * CREDIT);
+    expect(await balance(t.pool, creatorId)).toBe(5_000 * CREDIT);
+    expect((await rollover(t.pool, { creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env() })).duplicate).toBe(true);
   });
 
   it('RISK: rollover trusts any entry under its key: a purchase keyed "rollover:<creator>:<month>" is returned as the turn, with a negative expiry, and nothing expires', async () => {
@@ -99,16 +107,20 @@ describe('credits: the month\'s turn (REQ-MON-14)', () => {
     expect(await balance(t.pool, c.creatorId)).toBe(0);
   });
 
-  it('December turns into January: a January grant marks December\'s end, a December grant counts in December', async () => {
+  it('December turns into January: starting January turns December (rollover:<creator>:2026-12) and grants January, once', async () => {
     const { creatorId } = await newCreator(t.pool);
-    await grantPlanCredits(t.pool, { creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env() });
-    const r = await rollover(t.pool, { creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env() });
-    expect(r.duplicate).toBe(false);
-    expect(r.expiredMicroCredits).toBe(15_000 * CREDIT);
+    await startBillingMonth(t.pool, { creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env() });
+    const jan = await startBillingMonth(t.pool, { creatorId, billingMonth: '2027-01', hasPaidPlan: true }, { env: env() });
+    expect(jan.turn?.entry).toMatchObject({ kind: 'rollover_expiry', billingMonth: '2026-12', idempotencyKey: `rollover:${creatorId}:2026-12` });
+    expect(jan.turn?.expiredMicroCredits).toBe(15_000 * CREDIT);
+    expect(jan.grant.entry).toMatchObject({ kind: 'plan_grant', billingMonth: '2027-01' });
+    expect(await balance(t.pool, creatorId)).toBe(25_000 * CREDIT);
+    expect((await startBillingMonth(t.pool, { creatorId, billingMonth: '2027-01', hasPaidPlan: true }, { env: env() })).duplicate).toBe(true);
+    expect(await balance(t.pool, creatorId)).toBe(25_000 * CREDIT);
+    // a first January (nothing held before): turning December finds nothing
     const other = await newCreator(t.pool);
-    await grantPlanCredits(t.pool, { creatorId: other.creatorId, billingMonth: '2027-01', hasPaidPlan: true }, { env: env() });
-    const late = await rollover(t.pool, { creatorId: other.creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env() });
-    expect(late.expiredMicroCredits).toBe(0); // nothing was held before January's grant
+    const first = await startBillingMonth(t.pool, { creatorId: other.creatorId, billingMonth: '2027-01', hasPaidPlan: true }, { env: env() });
+    expect(first.turn?.expiredMicroCredits).toBe(0);
     expect(await balance(t.pool, other.creatorId)).toBe(20_000 * CREDIT);
   });
 });
