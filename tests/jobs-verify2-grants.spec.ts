@@ -152,7 +152,7 @@ describe('verify2: what those privileges allow', () => {
       expect({ attack, claim }).toEqual({ attack: 'refused 42501', claim: 'claimed' });
     });
 
-    it(`FAULT [${setup}]: service_role can empty the jobs tables, leaving their reservations open for ever (the backstop declines a job it cannot find)`, async () => {
+    it(`[${setup}] (N1 fixed) service_role cannot empty the jobs tables; the stuck job keeps its record and the backstop fails it and releases its reservation`, async () => {
       const db = dbs[setup];
       const C = await makeCreator(db.pool, { autopilotCap: 1000 });
       const clock = new FakeClock();
@@ -168,7 +168,13 @@ describe('verify2: what those privileges allow', () => {
       }
       const open = await db.pool.query(`select count(*)::int as n from reservations where job_id = $1 and state = 'open'`, [j.id]);
       console.log(`[jobs-verify2] ${setup} truncate attack:`, attack, JSON.stringify({ sweeps, open: open.rows[0].n }));
-      expect({ attack, open: open.rows[0].n }).toEqual({ attack: 'refused 42501', open: 1 });
+      // Phase 3: the expected `open: 1` was this test's own mistake, never reached while the attack
+      // succeeded. With the attack refused the job is still there, stuck at its timeline with its
+      // reservation open, and the sweeps run a day and more later: REQ-TECH-26 says that reservation is
+      // released and its job failed. So: refused, nothing left open, the job failed as stuck.
+      const after = await readJob(db.pool, j.id);
+      expect({ attack, open: open.rows[0].n, state: after?.state, endCode: after?.endCode, firstSweep: sweeps[0] })
+        .toEqual({ attack: 'refused 42501', open: 0, state: 'failed', endCode: 'stuck', firstSweep: '' });
     });
   }
 

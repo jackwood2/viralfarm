@@ -86,14 +86,27 @@ describe('verify2: what the owner (not a superuser) can still do', () => {
     for (const [t, r] of Object.entries(out)) expect(r, t).toBe('refused 42501');
   });
 
-  it('the owner CAN empty or delete from the jobs tables: no trigger guards them against DELETE or TRUNCATE', async () => {
+  // Phase 3: this test recorded fault N1 as it was (the owner could empty the jobs tables). The fix
+  // (commit d4fa331) added DELETE and TRUNCATE triggers on all three tables, which is what REQ-TECH-45
+  // and 48 need, so the test now asserts the refusal. The attempt deleted is a real row: a DELETE that
+  // matches no row fires no row trigger and would pass whatever the guard.
+  it('the owner can no longer empty or delete from the jobs tables, a real attempt row included (N1 fixed)', async () => {
+    const seedAttempt = `update public.jobs set state = 'running', fence = 1, lease_holder = 'lease-1', lease_expires_at = now() + interval '1 minute';
+      insert into public.job_stages (job_id, stage, first_claimed_at) select id, 'screen', now() from public.jobs;
+      insert into public.job_attempts (job_id, stage, attempt_no, fence, worker, claimed_at) select id, 'screen', 1, 1, 'w', now() from public.jobs;`;
     const out = {
       truncateJobs: await asOwner(`truncate public.jobs cascade`),
-      deleteAttempts: await asOwner(`delete from public.job_attempts`),
+      truncateAttempts: await asOwner(`${seedAttempt} truncate public.job_attempts`),
+      deleteAttempts: await asOwner(`${seedAttempt} delete from public.job_attempts`),
+      deleteStages: await asOwner(`${seedAttempt} delete from public.job_stages`),
       deleteJobs: await asOwner(`delete from public.jobs`),
+      seedItself: await asOwner(seedAttempt),
     };
     console.log('[jobs-verify2] owner on jobs:', JSON.stringify(out));
-    expect(out).toEqual({ truncateJobs: 'accepted', deleteAttempts: 'accepted', deleteJobs: 'accepted' });
+    expect(out).toEqual({
+      truncateJobs: 'refused 42501', truncateAttempts: 'refused 42501', deleteAttempts: 'refused 42501',
+      deleteStages: 'refused 42501', deleteJobs: 'refused 42501', seedItself: 'accepted',
+    });
   });
 
   it('the owner can disable a guard trigger or drop a guarded table (stated in the ledger migration\'s comment)', async () => {

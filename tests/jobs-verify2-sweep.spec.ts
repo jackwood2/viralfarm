@@ -143,7 +143,14 @@ describe('verify2: late-cost logging', () => {
     expect(after.rows[0].n - before.rows[0].n).toBe(1);
   });
 
-  it('RISK, recorded as it is: the job id and a fence are the only credential, and fences count 1, 2, 3 per job, so a caller naming another creator\'s job and its expired attempt\'s fence logs a cost of any size against it, borne by ViralFarm', async () => {
+  // Phase 3: this RISK test recorded the behaviour before commit d4fa331, which bounds a late cost at the
+  // stage's reserved worst case and adds a claim token. It now records the new behaviour. The risk is
+  // smaller, not gone: the token is optional (a write without one is still checked by fence alone), so a
+  // caller naming another creator's job and its expired attempt's fence still logs a cost against it, up
+  // to that stage's worst case. And the bound is not in REQ-TECH-47 / 24's words ("the provider cost it
+  // reports is still written to the cost log"): above the bound the cost log holds the bound, and the
+  // reported figure is only in the alert. Recorded in the phase-3 report as a row to settle, not a fault.
+  it('RISK, recorded as it is (after d4fa331): without a token, a caller naming another creator\'s job and its expired attempt\'s fence still logs a cost against it, bounded by the stage\'s worst case, with an alert carrying the reported figure', async () => {
     const clock = new FakeClock();
     const { claim: victim } = await claimedAt('timeline', clock);
     clock.advance(61);
@@ -151,8 +158,19 @@ describe('verify2: late-cost logging', () => {
     const r = await finishStage(t.pool, { jobId: victim.jobId, fence: victim.fence, stage: 'timeline', resultRef: 'x', cost: cost(1_000_000), now: clock.now() });
     expect(r).toMatchObject({ ok: false, reason: 'not_current' });
     const rows = await t.pool.query(`select cost_micros::bigint::text as c from cost_log where job_id = $1 and operation_key like '%:late'`, [victim.jobId]);
-    expect(rows.rows).toEqual([{ c: String(usd(1_000_000)) }]);
+    // claimedAt reserves 30 credits for the stage: the logged cost is bounded there.
+    expect(rows.rows).toEqual([{ c: String(usd(30)) }]);
+    const alert = await t.pool.query(`select detail from alerts where job_id = $1 and kind = 'late_cost_over_worst_case'`, [victim.jobId]);
+    expect(alert.rows.map((a) => a.detail)).toEqual([{ reportedCostMicros: usd(1_000_000), loggedCostMicros: usd(30) }]);
     expect(await jobRecordedCredits(t.pool, victim.jobId)).toBe(0); // the creator's cap is untouched
+    // With a wrong token the same late write logs nothing.
+    const clock2 = new FakeClock();
+    const { claim: v2 } = await claimedAt('timeline', clock2);
+    clock2.advance(61);
+    await expireLeases(t.pool, { now: clock2.now() }, config);
+    await finishStage(t.pool, { jobId: v2.jobId, fence: v2.fence, token: '00000000-0000-4000-8000-000000000000', stage: 'timeline', resultRef: 'x', cost: cost(5), now: clock2.now() });
+    const rows2 = await t.pool.query(`select count(*)::int as n from cost_log where job_id = $1 and operation_key like '%:late'`, [v2.jobId]);
+    expect(rows2.rows[0].n).toBe(0);
   });
 
   it('OPEN QUESTION, recorded as it is: a worker that finished, lost the answer, ran the stage again and reports again with the same fence has the second run\'s cost logged nowhere', async () => {
