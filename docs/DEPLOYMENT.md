@@ -42,6 +42,16 @@ Filled in as parts are built. None may be committed; `.env` is ignored by git.
 |---|---|---|
 | `DATABASE_URL` | tests, the web app's server side, migrations | Postgres connection string |
 
+## Before the day: things that take lead time
+
+From `docs/evidence/supabase.md` (Supabase's own documentation, read 2026-12-04; nothing was tried on a live project):
+
+- **Sign-in email will not reach the customer with Supabase's built-in mail.** It sends only to members of the Supabase project's team (anyone else gets "Email address not authorized") and at most 2 emails an hour for the whole project. **A custom SMTP sender must be set up before the customer can sign in** (`REQ-PROD-38`); it is allowed on the free plan.
+- A magic link works once and expires after 1 hour; a user can ask for one every 60 seconds.
+- Free plan: a project pauses after a week without activity; a stored file can be at most 50 MB; no branches for trying a migration. The first paid plan is from $25 a month.
+- A connection string connects as `postgres`, which bypasses row-level security and owns the tables. So the server's own code is limited by the database's triggers, not by grants; and the choice between the direct connection and the pooler matters for a Vercel function (see the evidence file, section 6).
+- Whether the project has Supabase's old or new default grants must be read from the real project (the documentation and an announcement disagree); the migrations are being changed to be safe under either.
+
 ## What blocks the next step
 
 - `A4`: no worker host chosen. Candidates and their limits: `docs/evidence/` (worker hosts).
