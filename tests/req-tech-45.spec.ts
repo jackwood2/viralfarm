@@ -57,12 +57,30 @@ describe('REQ-TECH-45 the job record and its allowed moves', () => {
     expect(after).toMatchObject({ state: 'queued', stage: 'timeline', attemptsAtStage: 0, leaseHolder: null });
     expect(after!.results.screen).toMatchObject({ resultRef: 'jobs/x/screen/attempt-1', attempt: 1 });
 
-    // A revision is a new job on the same project, and says which job it revises.
-    const rev = await createJob(t.pool, { channelId: A.channelIds[0], projectId, flow: 'autopilot', kind: 'revision', revisionOf: job.id });
-    expect(rev).toMatchObject({ kind: 'revision', revisionOf: job.id, flow: 'autopilot', capKind: 'autopilot' });
-    await expect(createJob(t.pool, { channelId: A.channelIds[0], projectId: randomUUID(), flow: 'manual', kind: 'revision', revisionOf: job.id }))
-      .rejects.toBeInstanceOf(JobsError);
-    await expect(createJob(t.pool, { channelId: A.channelIds[0], projectId, flow: 'manual', kind: 'revision' })).rejects.toBeInstanceOf(JobsError);
+    // A revision (REQ-PROD-54): a new job on the same project, of the creator's own finished video,
+    // starting from its saved results. Not of an unfinished job, another project, or someone else's.
+    const rv = (over: Record<string, unknown>) =>
+      createJob(t.pool, { channelId: A.channelIds[0], projectId, flow: 'autopilot', kind: 'revision', revisionOf: job.id, creatorId: A.creatorId, ...over } as never);
+    await expect(rv({})).rejects.toMatchObject({ code: 'invalid' }); // job is not done yet
+    await expect(rv({ kind: 'revision', revisionOf: undefined })).rejects.toBeInstanceOf(JobsError);
+    await runToEnd(t.pool, job.id, clock, config);
+    const j = await readJob(t.pool, job.id);
+    if (j!.state === 'waiting_approval') {
+      await approveTimeline(t.pool, { jobId: job.id, approvedTimelineRef: 'jobs/x/approved.json', creatorId: A.creatorId });
+      await runToEnd(t.pool, job.id, clock, config);
+    }
+    expect((await readJob(t.pool, job.id))!.state).toBe('done');
+    await expect(rv({ projectId: randomUUID() })).rejects.toBeInstanceOf(JobsError);
+    await expect(rv({ creatorId: B.creatorId })).rejects.toMatchObject({ code: 'not_found' });
+    const rev = await rv({});
+    expect(rev).toMatchObject({ kind: 'revision', revisionOf: job.id, flow: 'autopilot', capKind: 'autopilot', stage: 'screen' });
+    expect(rev.revisionBase).toMatchObject({ jobId: job.id, approvedTimelineRef: 'jobs/x/approved.json' });
+    expect(Object.keys(rev.revisionBase!.results).sort()).toEqual(['check', 'render', 'scene_code', 'screen', 'timeline', 'voice']);
+    // A revision screens its text, then re-runs scene code, voice, render and check: no new timeline, no wait.
+    const log = { ran: [] as { jobId: string; stage: string; attempt: number }[] };
+    await runToEnd(t.pool, rev.id, clock, config, log as never);
+    expect(log.ran.map((r) => r.stage)).toEqual(['screen', 'scene_code', 'voice', 'render', 'check']);
+    expect((await readJob(t.pool, rev.id))!.state).toBe('done');
   });
 
   it('each allowed move succeeds', async () => {
@@ -75,7 +93,7 @@ describe('REQ-TECH-45 the job record and its allowed moves', () => {
       seen.push((await stateOf(m.id)).state);
     }
     expect(seen).toEqual(['queued', 'queued', 'waiting_approval']);
-    expect((await approveTimeline(t.pool, { jobId: m.id, approvedTimelineRef: 'jobs/m/approved.json' })).ok).toBe(true);
+    expect((await approveTimeline(t.pool, { jobId: m.id, approvedTimelineRef: 'jobs/m/approved.json', creatorId: A.creatorId })).ok).toBe(true);
     expect(await stateOf(m.id)).toEqual({ state: 'queued', stage: 'scene_code' });
     await runToEnd(t.pool, m.id, clock, config);
     expect(await stateOf(m.id)).toEqual({ state: 'done', stage: null });
@@ -84,7 +102,7 @@ describe('REQ-TECH-45 the job record and its allowed moves', () => {
     const d = await newJob(t.pool, ch, clock, { flow: 'manual' });
     await runToEnd(t.pool, d.id, clock, config);
     expect((await stateOf(d.id)).state).toBe('waiting_approval');
-    expect((await discardTimeline(t.pool, { jobId: d.id })).ok).toBe(true);
+    expect((await discardTimeline(t.pool, { jobId: d.id, creatorId: A.creatorId })).ok).toBe(true);
     expect((await stateOf(d.id)).state).toBe('done');
 
     // running -> refused
@@ -119,11 +137,11 @@ describe('REQ-TECH-45 the job record and its allowed moves', () => {
     // done -> running: no claim takes it
     expect(await claimNextStage(t.pool, { workerId: 'w', now: clock.now(), worstCaseMicros: flatWorstCase(), onlyJobId: done.id }, config)).toBeNull();
     // done -> queued (approve), done -> done (discard): refused
-    expect(await approveTimeline(t.pool, { jobId: done.id, approvedTimelineRef: 'x' })).toMatchObject({ ok: false, reason: 'not_waiting_approval' });
-    expect(await discardTimeline(t.pool, { jobId: done.id })).toMatchObject({ ok: false, reason: 'not_waiting_approval' });
+    expect(await approveTimeline(t.pool, { jobId: done.id, approvedTimelineRef: 'x', creatorId: A.creatorId })).toMatchObject({ ok: false, reason: 'not_waiting_approval' });
+    expect(await discardTimeline(t.pool, { jobId: done.id, creatorId: A.creatorId })).toMatchObject({ ok: false, reason: 'not_waiting_approval' });
     // queued -> waiting_approval / refused by a worker with no claim: refused
     const q = await newJob(t.pool, ch, clock);
-    expect(await approveTimeline(t.pool, { jobId: q.id, approvedTimelineRef: 'x' })).toMatchObject({ ok: false });
+    expect(await approveTimeline(t.pool, { jobId: q.id, approvedTimelineRef: 'x', creatorId: A.creatorId })).toMatchObject({ ok: false });
     expect(await reportRefusal(t.pool, { jobId: q.id, fence: 0, stage: 'screen', reason: 'x', now: clock.now() })).toMatchObject({ ok: false, reason: 'not_current' });
     expect((await stateOf(q.id)).state).toBe('queued');
   });
@@ -159,6 +177,33 @@ describe('REQ-TECH-45 the job record and its allowed moves', () => {
       .rejects.toMatchObject({ code: '23514' });
     expect(await stateOf(done.id)).toEqual({ state: 'done', stage: null });
     expect(await stateOf(q.id)).toEqual({ state: 'queued', stage: 'screen' });
+  });
+
+  it('the database refuses direct SQL that skips a stage or the approval, ends without results, or forges a result', async () => {
+    const ch = A.channelIds[0];
+    const refused = (sql: string, params: unknown[]) => t.pool.query(sql, params).then(() => 'accepted', (e) => e.code);
+    // A manual job running its timeline, with the timeline finished as finishStage would record it.
+    const m = await newJob(t.pool, ch, clock, { flow: 'manual' });
+    await workerStep(t.pool, { workerId: 'w', clock, config, onlyJobId: m.id, behaviour: finishAll });
+    const c = await claimNextStage(t.pool, { workerId: 'w', now: clock.now(), worstCaseMicros: flatWorstCase(), onlyJobId: m.id }, config);
+    // Moving on before the timeline's result is saved:
+    expect(await refused(`update jobs set state = 'waiting_approval', stage = 'approval', lease_holder = null, lease_expires_at = null where id = $1`, [m.id])).toBe('23514');
+    await t.pool.query(`update job_stages set result_ref = 'r', finished_attempt = 1, finished_at = now(), actual_cost_micros = 0 where job_id = $1 and stage = 'timeline'`, [m.id]);
+    // Skipping the approval:
+    expect(await refused(`update jobs set state = 'queued', stage = 'scene_code', lease_holder = null, lease_expires_at = null where id = $1`, [m.id])).toBe('23514');
+    // The right move is accepted; leaving the approval needs the approved timeline.
+    expect(await refused(`update jobs set state = 'waiting_approval', stage = 'approval', lease_holder = null, lease_expires_at = null where id = $1`, [m.id])).toBe('accepted');
+    expect(await refused(`update jobs set state = 'queued', stage = 'scene_code' where id = $1`, [m.id])).toBe('23514');
+    void c;
+    // Jumping stages, ending done without the check's result, forging a finished result:
+    const j = await newJob(t.pool, ch, clock);
+    expect(await refused(`update jobs set stage = 'render' where id = $1`, [j.id])).toBe('23514');
+    await claimNextStage(t.pool, { workerId: 'w', now: clock.now(), worstCaseMicros: flatWorstCase(), onlyJobId: j.id }, config);
+    expect(await refused(`update jobs set state = 'done', stage = null, lease_holder = null, lease_expires_at = null where id = $1`, [j.id])).toBe('23514');
+    expect(await refused(`insert into job_stages (job_id, stage, first_claimed_at, result_ref, finished_attempt, finished_at, actual_cost_micros) values ($1, 'render', now(), 'forged', 1, now(), 0)`, [j.id])).toBe('23514');
+    expect(await refused(`insert into job_stages (job_id, stage, first_claimed_at) values ($1, 'render', now())`, [j.id])).toBe('23514');
+    // A failure's text for the creator is one of the fixed sentences.
+    expect(await refused(`update jobs set state = 'failed', end_code = 'attempts_exhausted', end_reason = 'ENOENT /srv/x', lease_holder = null, lease_expires_at = null where id = $1`, [j.id])).toBe('23514');
   });
 
   it('a creator session reads only its own jobs and stage records, and writes none', async () => {

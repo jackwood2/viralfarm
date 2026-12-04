@@ -31,7 +31,7 @@ describe('REQ-PROD-49 a job resumes after a worker dies', () => {
       for (let i = 0; i < 10 && !died; i++) {
         const j = await readJob(t.pool, job.id);
         if (j!.state === 'waiting_approval') {
-          await approveTimeline(t.pool, { jobId: job.id, approvedTimelineRef: 'approved.json' });
+          await approveTimeline(t.pool, { jobId: job.id, approvedTimelineRef: 'approved.json', creatorId: C.creatorId });
           continue;
         }
         const { claim } = await workerStep(conn1, {
@@ -53,7 +53,7 @@ describe('REQ-PROD-49 a job resumes after a worker dies', () => {
       for (let i = 0; i < 10; i++) {
         const j = await readJob(t.pool, job.id);
         if (j!.state === 'waiting_approval') {
-          await approveTimeline(t.pool, { jobId: job.id, approvedTimelineRef: 'approved.json' });
+          await approveTimeline(t.pool, { jobId: job.id, approvedTimelineRef: 'approved.json', creatorId: C.creatorId });
           continue;
         }
         const { claim } = await workerStep(t.pool, {

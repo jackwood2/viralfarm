@@ -6,7 +6,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { createLedgerTestDb, makeCreator, type LedgerTestDb } from './helpers/ledger-db';
 import { FakeClock, jobsTestConfig, newJob, flatWorstCase, workerStep, usd, jobRecordedCredits, openReservedCredits } from './helpers/jobs-db';
-import { claimNextStage, failAttempt, expireLeases, readJob, unblockJobs } from '../lib/jobs';
+import { claimNextStage, failAttempt, expireLeases, readJob, unblockJobs, FAILURE_REASONS } from '../lib/jobs';
 import { getSpendVsCap } from '../lib/ledger';
 
 let t: LedgerTestDb;
@@ -66,13 +66,17 @@ describe('REQ-TECH-48 attempts and the hard maximum of three', () => {
 
       const j = await readJob(t.pool, job.id);
       expect(j).toMatchObject({ state: 'failed', stage: 'scene_code', attemptsAtStage: 3, leaseHolder: null });
-      expect(j!.endReason).toMatch(/scene_code/);
+      // The creator reads a fixed sentence, never the worker's error text (REQ-TECH-45).
+    expect(j).toMatchObject({ endCode: 'attempts_exhausted', endReason: FAILURE_REASONS.attempts_exhausted });
+    expect(j!.endReason).not.toMatch(/broke/);
       // REQ-TECH-25: nothing of the job stays against the cap; history kept.
       expect(await jobRecordedCredits(t.pool, job.id)).toBe(0);
       expect(await openReservedCredits(t.pool, job.id)).toBe(0);
       expect((await getSpendVsCap(t.pool, { channelId })).autopilot).toMatchObject({ spentCredits: 0, reservedCredits: 0 });
       const alerts = await t.pool.query(`select kind from alerts where job_id = $1`, [job.id]);
       expect(alerts.rows).toEqual([{ kind: 'job_failed' }]);
+      const detail = await t.pool.query(`select detail from alerts where job_id = $1`, [job.id]);
+      expect(detail.rows[0].detail).toMatchObject({ stage: 'scene_code', code: 'attempts_exhausted' });
       // Failed attempts' provider costs are ViralFarm's: in the cost log, not the ledger.
       const fails = ends.filter((e) => e === 'fail').length;
       const log = await t.pool.query(`select count(*)::int as n from cost_log where job_id = $1 and stage = 'scene_code' and borne_by = 'viralfarm'`, [job.id]);

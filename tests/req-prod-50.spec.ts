@@ -4,7 +4,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { createLedgerTestDb, makeCreator, type LedgerTestDb } from './helpers/ledger-db';
 import { FakeClock, jobsTestConfig, newJob, workerStep, type WorkerLog, jobRecordedCredits } from './helpers/jobs-db';
-import { readJob, loadJobsConfig } from '../lib/jobs';
+import { readJob, loadJobsConfig, FAILURE_REASONS } from '../lib/jobs';
 import { getSpendVsCap } from '../lib/ledger';
 
 let t: LedgerTestDb;
@@ -38,7 +38,7 @@ describe('REQ-PROD-50 at most three attempts per stage', () => {
     expect(log.ran.some((r) => r.stage === 'check')).toBe(false);
     const j = await readJob(t.pool, job.id);
     expect(j).toMatchObject({ state: 'failed', stage: 'render', attemptsAtStage: 3 });
-    expect(j!.endReason).toMatch(/render/);
+    expect(j!.endReason).toBe(FAILURE_REASONS.attempts_exhausted);
     // timeline, scene_code and voice had been charged 12 each; all taken back, history kept.
     expect(await jobRecordedCredits(t.pool, job.id)).toBe(0);
     const kinds = await t.pool.query(`select kind, count(*)::int as n from ledger_entries where job_id = $1 group by kind order by kind`, [job.id]);

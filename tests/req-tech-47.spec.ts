@@ -5,7 +5,8 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import type pg from 'pg';
 import { createLedgerTestDb, makeCreator, allAtOnce, type LedgerTestDb } from './helpers/ledger-db';
 import { FakeClock, jobsTestConfig, newJob, flatWorstCase, workerStep, usd, jobRecordedCredits, openReservedCredits } from './helpers/jobs-db';
-import { claimNextStage, finishStage, expireLeases, readJob } from '../lib/jobs';
+import { claimNextStage, finishStage, failAttempt, expireLeases, readJob, FAILURE_REASONS } from '../lib/jobs';
+import { endJob } from '../lib/ledger';
 
 let t: LedgerTestDb;
 beforeAll(async () => (t = await createLedgerTestDb('tech47')));
@@ -155,9 +156,45 @@ describe('REQ-TECH-47 finishing a stage', () => {
       const leaseEnd = claim.leaseExpiresAt.getTime();
       expect(await finishStage(t.pool, { jobId: job.id, fence: claim.fence, stage: 'timeline', resultRef: 'r', cost: cost(5), now: new Date(leaseEnd - 1000) })).toMatchObject({ ok: true });
       const before = await snapshot(job.id);
-      expect(await expireLeases(t.pool, { now: new Date(leaseEnd + 1000) }, config)).toEqual({ requeued: [], failed: [] });
+      expect(await expireLeases(t.pool, { now: new Date(leaseEnd + 1000) }, config)).toMatchObject({ requeued: [], failed: [] });
       expect(await snapshot(job.id)).toEqual(before);
     }
+  });
+
+  it('a refused late write still logs its provider cost as ViralFarm\'s, once, against its own attempt', async () => {
+    const clock = new FakeClock();
+    const { job, claim: a } = await jobAtTimeline(clock);
+    clock.advance(61);
+    const b = await claimNextStage(t.pool, { workerId: 'B', now: clock.now(), worstCaseMicros: flatWorstCase(30), onlyJobId: job.id }, config);
+    const before = await snapshot(job.id);
+    expect(await finishStage(t.pool, { jobId: job.id, fence: a.fence, stage: 'timeline', resultRef: 'late', cost: cost(9), now: clock.now() })).toMatchObject({ ok: false, reason: 'not_current' });
+    // The same late worker reports again (a retry of its own call): not logged twice.
+    expect(await failAttempt(t.pool, { jobId: job.id, fence: a.fence, stage: 'timeline', error: 'x', cost: cost(9), now: clock.now() })).toMatchObject({ ok: false });
+    expect(await snapshot(job.id)).toEqual(before); // nothing about the job or the cap
+    const rows = await t.pool.query(`select attempt, borne_by, cost_micros::int from cost_log where job_id = $1 and stage = 'timeline' order by id`, [job.id]);
+    expect(rows.rows).toEqual([{ attempt: 1, borne_by: 'viralfarm', cost_micros: usd(9) }]);
+    // A write naming the wrong stage, or a fence that is no attempt, is not a late worker: nothing logged.
+    await finishStage(t.pool, { jobId: job.id, fence: a.fence, stage: 'render', resultRef: 'x', cost: cost(5), now: clock.now() });
+    await finishStage(t.pool, { jobId: job.id, fence: 99, stage: 'timeline', resultRef: 'x', cost: cost(5), now: clock.now() });
+    expect((await t.pool.query(`select count(*)::int as n from cost_log where job_id = $1 and stage <> 'screen'`, [job.id])).rows[0].n).toBe(1);
+    expect(await finishStage(t.pool, { jobId: job.id, fence: b!.fence, stage: 'timeline', resultRef: 'from-B', cost: cost(4), now: clock.now() })).toMatchObject({ ok: true });
+  });
+
+  it('a finish that finds its reservation released (by something other than the jobs code) keeps the cost record and alert, and fails the job', async () => {
+    const clock = new FakeClock();
+    const { job, claim } = await jobAtTimeline(clock);
+    await endJob(t.pool, { jobId: job.id, endState: 'failed' }); // the ledger alone: the job row is untouched
+    const fin = await finishStage(t.pool, { jobId: job.id, fence: claim.fence, stage: 'timeline', resultRef: 'r', cost: cost(7), now: clock.now() });
+    expect(fin).toEqual({ ok: false, reason: 'reservation_released' });
+    const s = await snapshot(job.id);
+    expect(s.job).toMatchObject({ state: 'failed', stage: 'timeline' });
+    expect(s.stages).toContainEqual({ stage: 'timeline', result_ref: null }); // the result is not kept
+    expect(s.entries.filter((e: { kind: string }) => e.kind === 'spend').map((e: { stage: string }) => e.stage)).not.toContain('timeline');
+    expect(await readJob(t.pool, job.id)).toMatchObject({ endCode: 'internal', endReason: FAILURE_REASONS.internal });
+    const log = await t.pool.query(`select attempt, borne_by, cost_micros::int from cost_log where job_id = $1 and stage = 'timeline'`, [job.id]);
+    expect(log.rows).toEqual([{ attempt: 1, borne_by: 'viralfarm', cost_micros: usd(7) }]);
+    const alerts = await t.pool.query(`select kind from alerts where job_id = $1 order by id`, [job.id]);
+    expect(alerts.rows.map((r) => r.kind)).toEqual(['settle_after_release', 'job_failed']);
   });
 
   it('a finish with the wrong stage name is refused', async () => {

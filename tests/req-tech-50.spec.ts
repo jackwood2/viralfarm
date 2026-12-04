@@ -39,20 +39,22 @@ describe('REQ-TECH-50 the wait for the creator\'s approval', () => {
 
   it('approval with the edited timeline makes the next stage claimable', async () => {
     const clock = new FakeClock();
-    const { job } = await manualJobAtApproval(clock);
-    const r = await approveTimeline(t.pool, { jobId: job.id, approvedTimelineRef: `jobs/${job.id}/timeline/approved.json` });
+    const { job, C } = await manualJobAtApproval(clock);
+    const r = await approveTimeline(t.pool, { jobId: job.id, approvedTimelineRef: `jobs/${job.id}/timeline/approved.json`, creatorId: C.creatorId });
     expect(r).toMatchObject({ ok: true, job: { state: 'queued', stage: 'scene_code', approvedTimelineRef: `jobs/${job.id}/timeline/approved.json` } });
     const c = await claimNextStage(t.pool, { workerId: 'x', now: clock.now(), worstCaseMicros: flatWorstCase(), onlyJobId: job.id }, config);
     expect(c).toMatchObject({ stage: 'scene_code', attempt: 1 });
     // Approving again is refused.
-    expect(await approveTimeline(t.pool, { jobId: job.id, approvedTimelineRef: 'again' })).toMatchObject({ ok: false, reason: 'not_waiting_approval' });
+    expect(await approveTimeline(t.pool, { jobId: job.id, approvedTimelineRef: 'again', creatorId: C.creatorId })).toMatchObject({ ok: false, reason: 'not_waiting_approval' });
   });
 
-  it('approval by another creator is refused', async () => {
+  it('approval or discard without the creator, or by another creator, is refused', async () => {
     const clock = new FakeClock();
     const { job } = await manualJobAtApproval(clock);
     const other = await makeCreator(t.pool, {});
     expect(await approveTimeline(t.pool, { jobId: job.id, approvedTimelineRef: 'x', creatorId: other.creatorId })).toMatchObject({ ok: false, reason: 'not_found' });
+    expect(await approveTimeline(t.pool, { jobId: job.id, approvedTimelineRef: 'x' } as never)).toMatchObject({ ok: false, reason: 'not_found' });
+    expect(await discardTimeline(t.pool, { jobId: job.id } as never)).toMatchObject({ ok: false, reason: 'not_found' });
     expect(await discardTimeline(t.pool, { jobId: job.id, creatorId: other.creatorId })).toMatchObject({ ok: false, reason: 'not_found' });
     expect((await readJob(t.pool, job.id))!.state).toBe('waiting_approval');
   });
@@ -72,14 +74,14 @@ describe('REQ-TECH-50 the wait for the creator\'s approval', () => {
   it('approval racing discard on two connections: exactly one wins', async () => {
     for (let i = 0; i < 8; i++) {
       const clock = new FakeClock();
-      const { job } = await manualJobAtApproval(clock);
+      const { job, C } = await manualJobAtApproval(clock);
       const conns: pg.Client[] = [await t.connect(), await t.connect()];
       try {
         const [a, d] = await allAtOnce(2, async (k, ready) => {
           await ready;
           return k === 0
-            ? approveTimeline(conns[0], { jobId: job.id, approvedTimelineRef: 'edited' })
-            : discardTimeline(conns[1], { jobId: job.id });
+            ? approveTimeline(conns[0], { jobId: job.id, approvedTimelineRef: 'edited', creatorId: C.creatorId })
+            : discardTimeline(conns[1], { jobId: job.id, creatorId: C.creatorId });
         });
         expect([a.ok, d.ok].filter(Boolean)).toHaveLength(1);
         const j = await readJob(t.pool, job.id);
