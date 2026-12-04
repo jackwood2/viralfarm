@@ -123,4 +123,14 @@ table's Status column until you've seen it pass yourself.
 | `REQ-TECH-42` | `tests/req-tech-42.spec.*` — inside a job's container no environment variable or file holds a database, storage or provider credential | planned |
 | `REQ-TECH-43` | `tests/req-tech-43.spec.*` — from inside the container a request to an address off the allow-list fails, the process is not root, and a run over the time limit is stopped | planned |
 | `REQ-TECH-44` | `tests/req-tech-44.spec.*` — the image file pins every version (no floating tags); two containers from the image draw an identical frame | planned |
+| `REQ-TECH-45` | `tests/req-tech-45.spec.*` — a job record carries every listed field; each allowed move succeeds and a disallowed one (for example `done` to `running`) is refused by the code and by the database | planned |
+| `REQ-TECH-46` | `tests/req-tech-46.spec.*` — two workers claiming at once: one gets the job; after the holder stops renewing, the lease runs out and another worker can claim | planned |
+| `REQ-TECH-47` | `tests/req-tech-47.spec.*` — finishing a stage records the result, settles the reservation and advances the job together; a finish from a worker whose lease ran out is refused and changes nothing | planned |
+| `REQ-TECH-48` | `tests/req-tech-48.spec.*` — three attempts ended by failure or lease expiry make the job `failed`, release its budget and write an alert; a fourth claim is impossible | planned |
+| `REQ-TECH-49` | `tests/req-tech-49.spec.*` — with the limit at 1, a creator's second job stays queued until the first ends, then is claimed; another creator's job is not held back; oldest is served first | planned |
+| `REQ-TECH-50` | `tests/req-tech-50.spec.*` — a manual job waits after the timeline with no lease held; approval makes the next stage claimable; discard ends it with only the timeline's spend; an autopilot job does not wait | planned |
+| `REQ-TECH-51` | `tests/req-tech-51.spec.*` — a refusal ends the job as `refused` on the first attempt, with its reason stored and nothing left against the cap | planned |
+| `REQ-TECH-52` | `tests/req-tech-52.spec.*` — the scripted stand-in satisfies the runner interface: it reports usage, and can end in each of result, failure, refusal and `ceiling_reached` | planned |
+| `REQ-TECH-53` | `tests/req-tech-53.spec.*` — the reservation for an agent stage equals the worst case computed from its ceilings and the price constants; a run reaching either ceiling stops there | planned |
+| `REQ-TECH-54` | `tests/req-tech-54.spec.*` — valid timelines pass; a timeline with no hook, two hooks, no cta, no body, a wrong beat type or a total length out of bounds is rejected | planned |
 | `REQ-EVID-01` | Checked by hand, not a script — every third-party claim in `REQUIREMENTS.md` has a matching file in `docs/evidence/` | n/a |

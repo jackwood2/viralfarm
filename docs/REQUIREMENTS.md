@@ -296,6 +296,26 @@ with the alternatives and why they lost. Additive only: no existing row's wordin
 | `REQ-TECH-43` | The container runs with a limit on processor, memory, disk and total time (config constants), as a user without administrator rights, and cannot reach any network address outside an allow-list. | `REQ-TECH-13` | Derived, 2026-12-04 |
 | `REQ-TECH-44` | The worker image is built from one file in the repo with every version pinned (the browser, ffmpeg, the engine, fonts), so that every container draws the same pixels. | `REQ-TECH-36` | Derived, 2026-12-04 |
 
+#### Jobs (`REQ-PROD-49`, `50`, `56`)
+
+| ID | Requirement | Refines | Source |
+|---|---|---|---|
+| `REQ-TECH-45` | A job record holds: its creator, channel and project; whether it is a first generation or a revision; whether it runs in the manual or the autopilot flow (which decides the cap it draws on); its current stage; its state (`queued`, `running`, `waiting_approval`, `done`, `failed`, `refused`); the attempts made at the current stage; who holds it and until when; and, for each finished stage, where its saved result is. A state can change only along a defined set of moves; any other change is refused by the code and by the database. | `REQ-PROD-49` | Proposed overnight, 2026-12-04 — pending Yesh/Jack |
+| `REQ-TECH-46` | A worker **claims** a job's next stage and holds it on a lease of `LEASE_SECONDS`, which it renews while it works. A lease that is not renewed runs out and the stage can be claimed again. Two workers can never hold the same job at once. | `REQ-PROD-49` | Derived, 2026-12-04 — how "if a worker dies, the job is handed to a fresh worker" is detected |
+| `REQ-TECH-47` | Finishing a stage is one transaction: the stage's result is recorded, its reservation settled (`REQ-TECH-21`), and the job moved to its next stage. A worker whose lease has run out cannot finish the stage: its late result is refused and changes nothing. | `REQ-PROD-49` | Derived, 2026-12-04 — otherwise a slow worker and its replacement could both finish, and finished stages would be redone or charged twice |
+| `REQ-TECH-48` | An attempt is counted when a stage is claimed. A reported failure and a lease that runs out both end the attempt. When the third attempt at a stage ends without finishing it, the job becomes `failed`, `REQ-TECH-25` runs, and an alert record is written. No fourth claim is possible. | `REQ-PROD-50` | Derived, 2026-12-04. How the team is told about the alert record (email, chat) is not decided |
+| `REQ-TECH-49` | A queued job can be claimed only while its creator has fewer than `MAX_CONCURRENT_JOBS` jobs `running`. Jobs over the limit stay `queued` and are served oldest first. A job in `waiting_approval` does not count as running. | `REQ-PROD-56` | Derived, 2026-12-04 |
+| `REQ-TECH-50` | In the manual flow a job stops in `waiting_approval` after the timeline stage and holds no worker and no lease. The creator's approval (with the edited timeline) makes the next stage claimable; a discard ends the job with only the timeline's spend recorded (`REQ-PROD-20`). In the autopilot flow the job passes straight through. | `REQ-PROD-19` | Derived, 2026-12-04 |
+| `REQ-TECH-51` | A model's **refusal** is told apart from a failure: it is not retried, the job becomes `refused`, `REQ-TECH-25` runs, and the reason is stored for the creator to read. | `REQ-PROD-52` | Derived, 2026-12-04 |
+
+#### Agent and model calls (`REQ-TECH-02`, `14`)
+
+| ID | Requirement | Refines | Source |
+|---|---|---|---|
+| `REQ-TECH-52` | The agent is reached through one **runner interface**: given the stage, the job's work folder, the style's guide and the stage's ceilings, it reports usage as it goes and ends with a result, a failure, a refusal or `ceiling_reached`. The real Claude runner and a scripted stand-in (for tests, which must not call a provider) are two implementations of it. | `REQ-TECH-14` | Proposed overnight, 2026-12-04 — pending Yesh/Jack. Keeps tests free and repeatable, and keeps the choice of how the agent is hosted (see `docs/research/agent-runtime-options.md`) out of the rest of the code |
+| `REQ-TECH-53` | Each stage that uses the agent has two config ceilings: a maximum number of look-and-fix rounds and a maximum number of tokens. The stage's worst-case cost is computed from those ceilings and the price constants **before** it starts and is what is reserved (`REQ-PROD-44`). The runner stops when either ceiling is reached. | `REQ-PROD-48` | Derived, 2026-12-04. The ceiling values are not set; they wait on one measured job |
+| `REQ-TECH-54` | A timeline is a list of beats, each with a type (`hook`, `body`, `cta`), its narration text and a length in seconds. A valid timeline starts with exactly one `hook`, ends with exactly one `cta`, has at least one `body` beat, and its total length is within `MIN_VIDEO_SECONDS` and `MAX_VIDEO_SECONDS`. Model output that is not a valid timeline is rejected and never shown to the creator or passed to generation. | `REQ-TECH-02` | Proposed overnight, 2026-12-04 — pending Yesh/Jack. `HANDOFF.md` asked for "the timeline's output schema (beat type, text, duration), validation" |
+
 ---
 
 ## 6. Build and delivery constraints

@@ -20,6 +20,10 @@ final. To reverse one: edit its row in `REQUIREMENTS.md` first, then the code an
 | 12 | `REQ-TECH-40` | "In sync" means within `SYNC_TOLERANCE_MS`, 100 until measured | — | proposed |
 | 13 | `REQ-TECH-41` | The control plane copies a job's files in and out; the container gets no storage key | A storage key limited to the job | proposed |
 | 14 | — | Build choices: TypeScript, vitest, tests named `tests/req-<area>-<nn>.spec.ts`; tests run against plain Postgres 17 in Docker, with the SQL kept in `supabase/migrations/` | A local Supabase stack (heavier to run; nothing tonight needs Auth or Storage) | proposed |
+| 15 | `REQ-TECH-45` | The job record's fields and states (`queued`, `running`, `waiting_approval`, `done`, `failed`, `refused`) | — | proposed |
+| 16 | `REQ-TECH-48` | A failed job writes an alert record; how the team is told (email, chat) is left open | — | **open** |
+| 17 | `REQ-TECH-52` | One runner interface for the agent, with a scripted stand-in for tests | Calling the provider from tests (costs money, not repeatable) | proposed |
+| 18 | `REQ-TECH-54` | The timeline's shape and what makes one valid | — (asked for in `HANDOFF.md`) | proposed |
 
 Config constants still without a value, and what each waits on: `PLAN_MONTHLY_CREDITS`,
 `FREE_TIER_CREDITS`, `MAX_CONCURRENT_JOBS` (one real job's measured cost, `REQ-MON-11`);
