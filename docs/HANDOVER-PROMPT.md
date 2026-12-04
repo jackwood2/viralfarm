@@ -40,6 +40,11 @@ not write product code yourself.
 - **One agent at a time may use Docker job containers**, and that agent runs one test file per
   invocation. Running render tests in parallel exhausted memory on the last machine and killed
   two runs. Check the new machine's memory before relaxing this.
+- Yesh designs the back end and the product. A product decision he states is a decision: record
+  it as his in `docs/DECISIONS-PENDING.md` and build on it. Raise a concrete technical risk once
+  if there is one; do not send him to anyone for a second opinion.
+- Everything a later session needs goes in this repository (these documents), not in an
+  agent's private memory.
 - When talking to Yesh: one idea at a time, plain words, say what was and was not checked, give
   a recommendation with every choice, and report weaknesses plainly.
 
