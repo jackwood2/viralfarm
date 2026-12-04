@@ -24,7 +24,7 @@ beforeAll(async () => {
 afterAll(async () => { await gw?.close(); await up?.close(); process.off('unhandledRejection', onUnhandled); });
 
 describe('a reply the meter throws on (Verifier)', () => {
-  it('FAULT (low): a 200 reply whose usage.server_tool_use is nested 200,000 deep makes the meter throw (stack overflow in anyPositive): an unhandled rejection, and the call is neither closed nor abandoned', async () => {
+  it('W3, closed in 68af603: a 200 reply whose usage.server_tool_use is nested 200,000 deep does not make the meter throw: no unhandled rejection, and the call is abandoned', async () => {
     const N = 200_000;
     const deep = '{"a":'.repeat(N) + '1' + '}'.repeat(N);
     const body = `{"id":"msg_x","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[],"usage":{"input_tokens":1000,"output_tokens":100,"server_tool_use":${deep}}}`;

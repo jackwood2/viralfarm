@@ -38,7 +38,7 @@ function poolAt(isolation: 'repeatable read' | 'serializable' | 'read committed'
 const outcome = (r: Promise<UpfrontResult>) => r.then((x) => (x.ok ? 'ok' : 'refused'), (e: { code?: string; message?: string }) => e.code ?? e.message ?? 'error');
 
 describe('credits: the cover check of an upfront charge under each isolation level', () => {
-  it('FAULT (medium): with sessions at REPEATABLE READ, two upfront charges that together exceed the balance both pass (lib/credits through a pool)', async () => {
+  it('C1, closed in 68af603: with sessions at REPEATABLE READ, two upfront charges that together exceed the balance never both pass (lib/credits through a pool)', async () => {
     // Postgres and Supabase default to READ COMMITTED; a database, role or session setting changes it. The
     // README's "Atomic" and the migration's "holds for every writer" carry no such condition.
     const rr = poolAt('repeatable read');
@@ -63,7 +63,7 @@ describe('credits: the cover check of an upfront charge under each isolation lev
     expect(overdrawn).toEqual([]);
   });
 
-  it('FAULT (medium): a caller\'s REPEATABLE READ transaction (the README: "a client inside the caller\'s transaction") lets a second upfront charge pass a balance already spent', async () => {
+  it('C1, closed in 68af603: in a caller\'s REPEATABLE READ transaction a second upfront charge does not pass a balance already spent', async () => {
     const { creatorId } = await newCreator(t.pool);
     await buy(t.pool, creatorId, 10 * CREDIT);
     const c1 = await t.connect();
@@ -89,7 +89,7 @@ describe('credits: the cover check of an upfront charge under each isolation lev
     }
   });
 
-  it('FAULT (medium): the trigger\'s own re-check does not hold for a direct writer at REPEATABLE READ either', async () => {
+  it('C1, closed in 68af603: the trigger\'s own re-check holds for a direct writer at REPEATABLE READ', async () => {
     const { creatorId } = await newCreator(t.pool);
     await buy(t.pool, creatorId, 10 * CREDIT);
     const ins = () =>

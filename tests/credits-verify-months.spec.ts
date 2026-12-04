@@ -1,8 +1,9 @@
 // Verifier (docs/ORCHESTRATION.md, role 3), 2026-12-04: the month's turn, idempotency keys and arithmetic
 // at the edges of lib/credits. Report: docs/verification/credits-gateway-2026-12-04.md.
 //
-// RISK tests pass: each records behaviour that breaks no row's current words but that a reader of the row
-// (or of the evidence it cites) would not expect. The rest pass and record attacks that were refused.
+// FAULT tests fail now and show a row's current words broken. RISK tests pass: each records behaviour that breaks
+// no row's current words but that a reader of the row (or of the evidence it cites) would not expect. The rest pass
+// and record attacks that were refused. Re-judged after 68af603 in docs/verification/credits-gateway-2-2026-12-04.md.
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { createLedgerTestDb, newCreator, project, key, env, CREDIT, sumOfEntries, entryCount, type LedgerTestDb } from './helpers/credits-db';
 import {
@@ -14,45 +15,49 @@ let t: LedgerTestDb;
 beforeAll(async () => (t = await createLedgerTestDb('cverifymonths')));
 afterAll(async () => t?.drop());
 
+const give = (creatorId: string, microCredits: number) =>
+  refund(t.pool, { creatorId, microCredits, givenBy: 'team', reason: 'test credits', idempotencyKey: key() });
+
 const buy = (creatorId: string, microCredits: number, idempotencyKey = key()) =>
   purchaseCredits(t.pool, { creatorId, microCredits, hasPaidPlan: true, verified: true, idempotencyKey });
 
 describe('credits: the month\'s turn (REQ-MON-14)', () => {
-  it('RISK: bought credits above ROLLOVER_CAP_CREDITS expire at the very next turn (the cited evidence says ElevenLabs keeps bought credits 12 months)', async () => {
-    // REQ-MON-14 says "credits a creator has not used", which includes bought ones, so the code follows the
-    // row. docs/evidence/elevenlabs-credits.md section 6: "PAYG credits expire 12 months after purchase."
+  it('FAULT (medium): bought credits are counted against ROLLOVER_CAP_CREDITS and expire at the very next turn; REQ-MON-14 (amended, DECISIONS-PENDING 82) keeps them outside the cap for BOUGHT_CREDITS_MONTHS', async () => {
+    // REQ-MON-14 now: "Bought credits (REQ-MON-13) are outside this: they are not counted against the cap and do
+    // not expire at the month's turn". The code was written to the earlier words, which counted them.
     const { creatorId } = await newCreator(t.pool);
     await grantPlanCredits(t.pool, { creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env() });
     await buy(creatorId, 10_000 * CREDIT); // bought on the last day of the month
     const r = await rollover(t.pool, { creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env() });
-    expect(r.expiredMicroCredits).toBe(25_000 * CREDIT); // 30,000 held, 5,000 kept: 10,000 just paid for are gone
-    expect(await balance(t.pool, creatorId)).toBe(5_000 * CREDIT);
+    // 20,000 plan credits unused: 15,000 above the cap of 5,000 expire; the 10,000 bought stay
+    expect(r.expiredMicroCredits).toBe(15_000 * CREDIT);
+    expect(await balance(t.pool, creatorId)).toBe(15_000 * CREDIT);
   });
 
-  it('RISK: a creator whose plan lapses loses every bought credit and every team refund at the turn', async () => {
+  it('FAULT (medium): a creator whose plan lapses loses every bought credit at the turn; under REQ-MON-14 (amended) only the refund expires', async () => {
     const { creatorId } = await newCreator(t.pool);
     await buy(creatorId, 700 * CREDIT);
     await refund(t.pool, { creatorId, microCredits: 50 * CREDIT, givenBy: 'team', reason: 'a crash cost you a render', idempotencyKey: key() });
     const r = await rollover(t.pool, { creatorId, billingMonth: '2026-12', hasPaidPlan: false }, { env: env() });
-    expect(r.expiredMicroCredits).toBe(750 * CREDIT);
-    expect(await balance(t.pool, creatorId)).toBe(0);
+    expect(r.expiredMicroCredits).toBe(50 * CREDIT);
+    expect(await balance(t.pool, creatorId)).toBe(700 * CREDIT);
   });
 
-  it('RISK: if the next month\'s grant is given before the turn, the turn is refused for good and the cap is never applied to that month', async () => {
-    // README: "call at the end of the billing month, before the next month's grant". Nothing makes the two
-    // one operation, so a scheduler that grants first leaves every credit above the cap carried over.
+  it('a turn run after the next month\'s grant applies the cap to the balance before that grant and leaves the grant whole', async () => {
     const { creatorId } = await newCreator(t.pool);
     await grantPlanCredits(t.pool, { creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env() });
     await grantPlanCredits(t.pool, { creatorId, billingMonth: '2027-01', hasPaidPlan: true }, { env: env() });
-    await expect(rollover(t.pool, { creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env() })).rejects.toMatchObject({ code: 'out_of_order' });
-    expect(await balance(t.pool, creatorId)).toBe(40_000 * CREDIT); // 15,000 above what REQ-MON-14 lets carry over
+    const r = await rollover(t.pool, { creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env() });
+    expect(r.expiredMicroCredits).toBe(15_000 * CREDIT); // December's 20,000 less the cap of 5,000
+    expect(await balance(t.pool, creatorId)).toBe(25_000 * CREDIT); // 5,000 carried and January's 20,000
   });
 
-  it('RISK: the turn checks only the next month\'s grant: with a grant two months on already given, turning the month expires that grant', async () => {
+  it('with a grant two months on already given, turning the month does not expire that grant', async () => {
     const { creatorId } = await newCreator(t.pool);
     await grantPlanCredits(t.pool, { creatorId, billingMonth: '2027-02', hasPaidPlan: true }, { env: env() });
     const r = await rollover(t.pool, { creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env() });
-    expect(r.expiredMicroCredits).toBe(15_000 * CREDIT);
+    expect(r.expiredMicroCredits).toBe(0);
+    expect(await balance(t.pool, creatorId)).toBe(20_000 * CREDIT);
   });
 
   it('RISK: rollover trusts any entry under its key: a purchase keyed "rollover:<creator>:<month>" is returned as the turn, with a negative expiry, and nothing expires', async () => {
@@ -81,27 +86,30 @@ describe('credits: the month\'s turn (REQ-MON-14)', () => {
     expect(await balance(t.pool, creatorId)).toBe(296 * CREDIT);
   });
 
-  it('a turn at exactly the cap, one millionth over it, and with ROLLOVER_CAP_CREDITS 0', async () => {
+  it('a turn at exactly the cap, one millionth over it, and with ROLLOVER_CAP_CREDITS 0 (credits from team refunds, which the cap counts)', async () => {
     const a = await newCreator(t.pool);
-    await buy(a.creatorId, 5_000 * CREDIT);
+    await give(a.creatorId, 5_000 * CREDIT);
     expect((await rollover(t.pool, { creatorId: a.creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env() })).expiredMicroCredits).toBe(0);
     const b = await newCreator(t.pool);
-    await buy(b.creatorId, 5_000 * CREDIT + 1);
+    await give(b.creatorId, 5_000 * CREDIT + 1);
     expect((await rollover(t.pool, { creatorId: b.creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env() })).expiredMicroCredits).toBe(1);
     const c = await newCreator(t.pool);
-    await buy(c.creatorId, 1);
+    await give(c.creatorId, 1);
     expect((await rollover(t.pool, { creatorId: c.creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env({ ROLLOVER_CAP_CREDITS: '0' }) })).expiredMicroCredits).toBe(1);
     expect(await balance(t.pool, c.creatorId)).toBe(0);
   });
 
-  it('December turns into January: a January grant blocks December\'s turn, a December grant does not', async () => {
+  it('December turns into January: a January grant marks December\'s end, a December grant counts in December', async () => {
     const { creatorId } = await newCreator(t.pool);
     await grantPlanCredits(t.pool, { creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env() });
     const r = await rollover(t.pool, { creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env() });
     expect(r.duplicate).toBe(false);
+    expect(r.expiredMicroCredits).toBe(15_000 * CREDIT);
     const other = await newCreator(t.pool);
     await grantPlanCredits(t.pool, { creatorId: other.creatorId, billingMonth: '2027-01', hasPaidPlan: true }, { env: env() });
-    await expect(rollover(t.pool, { creatorId: other.creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env() })).rejects.toMatchObject({ code: 'out_of_order' });
+    const late = await rollover(t.pool, { creatorId: other.creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env() });
+    expect(late.expiredMicroCredits).toBe(0); // nothing was held before January's grant
+    expect(await balance(t.pool, other.creatorId)).toBe(20_000 * CREDIT);
   });
 });
 
@@ -114,15 +122,16 @@ describe('credits: idempotency keys', () => {
     const k = key();
     await charge(t.pool, { creatorId: A.creatorId, projectId: p, kind: 'model', providerCostUsdMicros: 1_000, idempotencyKey: k }, { env: env() });
     const tries = [
-      charge(t.pool, { creatorId: A.creatorId, projectId: p, kind: 'screening', providerCostUsdMicros: 1_000, idempotencyKey: k }, { env: env() }),
-      chargeUpfront(t.pool, { creatorId: A.creatorId, projectId: p, kind: 'voice', providerCostUsdMicros: 1_000, idempotencyKey: k }, { env: env() }),
-      purchaseCredits(t.pool, { creatorId: A.creatorId, microCredits: 2 * CREDIT, hasPaidPlan: true, verified: true, idempotencyKey: k }),
-      refund(t.pool, { creatorId: A.creatorId, projectId: p, microCredits: 2 * CREDIT, givenBy: 'x', reason: 'y', idempotencyKey: k }),
-      charge(t.pool, { creatorId: B.creatorId, projectId: p, kind: 'model', providerCostUsdMicros: 1_000, idempotencyKey: k }, { env: env() }),
-      charge(t.pool, { creatorId: A.creatorId, projectId: project(), kind: 'model', providerCostUsdMicros: 1_000, idempotencyKey: k }, { env: env() }),
-      chargeUpfront(t.pool, { creatorId: A.creatorId, projectId: p, kind: 'renderer', providerCostUsdMicros: 999, idempotencyKey: k }, { env: env() }),
+      () => charge(t.pool, { creatorId: A.creatorId, projectId: p, kind: 'screening', providerCostUsdMicros: 1_000, idempotencyKey: k }, { env: env() }),
+      () => chargeUpfront(t.pool, { creatorId: A.creatorId, projectId: p, kind: 'voice', providerCostUsdMicros: 1_000, idempotencyKey: k }, { env: env() }),
+      () => purchaseCredits(t.pool, { creatorId: A.creatorId, microCredits: 2 * CREDIT, hasPaidPlan: true, verified: true, idempotencyKey: k }),
+      () => refund(t.pool, { creatorId: A.creatorId, projectId: p, microCredits: 2 * CREDIT, givenBy: 'x', reason: 'y', idempotencyKey: k }),
+      () => charge(t.pool, { creatorId: B.creatorId, projectId: p, kind: 'model', providerCostUsdMicros: 1_000, idempotencyKey: k }, { env: env() }),
+      () => charge(t.pool, { creatorId: A.creatorId, projectId: project(), kind: 'model', providerCostUsdMicros: 1_000, idempotencyKey: k }, { env: env() }),
+      () => chargeUpfront(t.pool, { creatorId: A.creatorId, projectId: p, kind: 'renderer', providerCostUsdMicros: 999, idempotencyKey: k }, { env: env() }),
     ];
-    for (const p2 of tries) await expect(p2).rejects.toMatchObject({ code: 'key_reused' });
+    // one at a time: a rejection started before its expect() is attached is reported as unhandled
+    for (const attempt of tries) await expect(attempt()).rejects.toMatchObject({ code: 'key_reused' });
     expect(await balance(t.pool, A.creatorId)).toBe(98 * CREDIT);
     expect(await balance(t.pool, B.creatorId)).toBe(0);
   });

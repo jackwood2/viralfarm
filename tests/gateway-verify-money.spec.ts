@@ -1,7 +1,8 @@
 // Verifier's attacks on lib/gateway: the money paths (REQ-TECH-70, 71; REQ-PROD-58, 62 as the gateway serves them).
 //
 // FAULT tests fail now and show a row's words broken; RISK tests pass and record behaviour that breaks no row's
-// words. See docs/verification/credits-gateway-2026-12-04.md.
+// words. See docs/verification/credits-gateway-2026-12-04.md; re-judged after 68af603 in
+// docs/verification/credits-gateway-2-2026-12-04.md.
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import { createGateway, type Gateway, type GatewayLogEntry, type ReportedUsage } from '../lib/gateway';
 import {
@@ -28,7 +29,7 @@ beforeEach(async () => {
 });
 
 describe('gateway money paths (Verifier)', () => {
-  it('FAULT (medium): a call the agent asks to run in fast mode, US-only or with a server tool is read to its end, never deducted, and never stops the work: a creator at 1 millionth makes 20 such calls', async () => {
+  it('W1, closed in 68af603: a call the agent asks to run in fast mode is not forwarded undeducted: a creator at 1 millionth cannot make 20 such calls for nothing', async () => {
     // The agent's process controls the request body; the gateway forwards it as it is. The provider's reply reports
     // the usage (its tokens are known), the gateway declines to price it and abandons the call, so the balance never
     // moves and the zero-balance refusal (REQ-TECH-71, REQ-PROD-62) is never reached. REQ-TECH-70: "when the reply has
@@ -55,7 +56,7 @@ describe('gateway money paths (Verifier)', () => {
     expect({ forwarded, ok: statuses.filter((s) => s === 200).length, deducted }).toEqual({ forwarded, ok: statuses.filter((s) => s === 200).length, deducted: Math.max(deducted, forwarded * 360_000) });
   });
 
-  it('FAULT (low): a closeCall that fails is not retried and not raised (no abandonCall): the measured cost is only in an error log line, and the call stays open with no alert', async () => {
+  it('W2, closed in 68af603: a closeCall that fails once is retried, or the call is raised to the team', async () => {
     // REQ-TECH-70 "computes the call's cost and deducts it"; the Charger contract makes abandonCall the way a call
     // is "raised to the team". A transient failure of the balance's database at the moment of closing loses the charge.
     up.handle(jsonReply(messageJson('claude-sonnet-5-5', wireUsage({ input: 1000, output: 100 }))));
@@ -125,7 +126,7 @@ describe('gateway money paths (Verifier)', () => {
     expect((await send(url, { headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-sonnet-5-5', true) })).status).toBe(401);
   });
 
-  it('RISK: a client that drops the connection after the last content but before message_delta gets the work unmeasured: the gateway cuts the provider off rather than reading the reply to its end (REQ-TECH-70 allows "a dropped connection"; REQ-PROD-58 wants no cost absorbed)', async () => {
+  it('a client that drops the connection after the last content but before message_delta: the reply is still read to its end, measured and charged (REQ-PROD-58)', async () => {
     const events = sseEvents('claude-opus-5-5', wireUsage({ input: 50_000, output: 1 }), 8_000);
     const iDelta = events.findIndex((e) => e.startsWith('event: message_delta'));
     const sentAll: boolean[] = [];
@@ -153,13 +154,14 @@ describe('gateway money paths (Verifier)', () => {
     await sleep(100);
     expect(r.status).toBe(200);
     expect(r2.aborted).toBe(true);
-    expect(sentAll).toEqual([true, false]); // the provider was cut off on the second; its usage never arrived
+    expect(sentAll).toEqual([true, true]); // the provider was not cut off on the second
     const states = charger.list().map((c) => c.state);
-    expect(states).toEqual(['closed', 'abandoned']);
-    expect(charger.balance('alice')).toBe(10_000_000 - (50_000 * 4 + 8_000 * 20));
+    expect(states).toEqual(['closed', 'closed']);
+    expect(charger.balance('alice')).toBe(10_000_000 - 2 * (50_000 * 4 + 8_000 * 20));
+    expect(charger.alerts).toEqual([]);
   });
 
-  it('RISK: a client that leaves while the balance is being checked still has its request forwarded (the provider is paid), then the call is abandoned', async () => {
+  it('a client that leaves while the balance is being checked: nothing is forwarded or recorded', async () => {
     const slow = new FakeCharger({ alice: 10_000_000 });
     const realCan = slow.canSpend.bind(slow);
     slow.canSpend = async (c) => { await sleep(150); return realCan(c); };
@@ -178,11 +180,11 @@ describe('gateway money paths (Verifier)', () => {
     await sleep(300);
     await g.settled();
     await g.close();
-    expect(up.requests).toHaveLength(1); // forwarded after the client had gone
-    expect(slow.list().map((c) => c.state)).toEqual(['abandoned']);
+    expect(up.requests).toHaveLength(0);
+    expect(slow.list()).toEqual([]);
   });
 
-  it('RISK: an upstream that never answers, with a client that keeps waiting, is never given up on: no deadline, no abandonCall, settled() does not resolve', async () => {
+  it('an upstream that never answers, with a client that keeps waiting, is not given up on before providerStallMs (10 minutes by default); closing the gateway abandons the call', async () => {
     up.handle(() => { /* never answers */ });
     const token = gw.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
     let clientDone = false;
@@ -197,23 +199,26 @@ describe('gateway money paths (Verifier)', () => {
     expect(charger.list().map((c) => c.state)).toEqual(['abandoned']);
   });
 
-  it('RISK: a usage field the gateway does not know is priced at nothing, with only a warning (a new billed kind would go uncharged)', async () => {
+  it('RISK: a usage field the gateway does not know is priced at nothing within a floor: the known kinds are deducted, the call raised as a floor with a warning (a new billed kind is not charged)', async () => {
     up.handle(jsonReply(messageJson('claude-sonnet-5-5', { ...wireUsage({ input: 1000, output: 100 }), thinking_output_tokens: 50_000, web_fetch_requests: 3 })));
     const token = gw.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
     await send(url, { headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-sonnet-5-5', false) });
     await gw.settled();
-    expect(charger.list()[0]).toMatchObject({ state: 'closed', costUsdMicros: 3000 });
+    expect(charger.list()[0]).toMatchObject({ state: 'closed', costUsdMicros: 3000, confirmed: false });
+    expect(charger.floors).toHaveLength(1);
     expect(logs.some((l) => l.event === 'usage.unknown_fields' && /thinking_output_tokens/.test(l.reason ?? ''))).toBe(true);
   });
 
-  it('RISK: a reply naming a dated or other model id than the table\'s is left unconfirmed; a request naming one is refused (every call fails if the SDK sends a dated id)', async () => {
+  it('RISK: a reply naming a dated model id is charged at the requested model as a floor and raised; a request naming one is refused before forwarding (every call fails if the SDK sends a dated id)', async () => {
     up.handle(jsonReply(messageJson('claude-sonnet-5-5-20261001', wireUsage({ input: 1000, output: 100 }))));
     const token = gw.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
     await send(url, { headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-sonnet-5-5', false) });
     const refused = await send(url, { headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-sonnet-5-5-20261001', false) });
     await gw.settled();
-    expect(charger.list().map((c) => c.state)).toEqual(['abandoned']);
+    expect(charger.list().map((c) => [c.state, c.confirmed, c.costUsdMicros])).toEqual([['closed', false, 3000]]);
+    expect(charger.floors).toHaveLength(1);
     expect(refused.status).toBe(400);
+    expect(up.requests).toHaveLength(1);
   });
 
   it('a closeCall that never answers keeps settled() waiting, but nothing else is held up', async () => {

@@ -253,16 +253,15 @@ describe("the provider's key (Verifier)", () => {
     expect(rawValues(r.rawHeaders, 'x-echo')).toEqual([KEY]);
   });
 
-  it('RISK: agentEnvironment drops only the three ANTHROPIC_* names and values containing the key; other ways to point the SDK elsewhere or carry other credentials pass through', () => {
+  it('agentEnvironment keeps from the host only its allow-list: other routes, proxies, cloud credentials and an encoded key are dropped', () => {
     const env = gw.agentEnvironment(token, {
       PATH: '/usr/bin', CLAUDE_CODE_USE_BEDROCK: '1', AWS_ACCESS_KEY_ID: 'AKIAEXAMPLE', CLAUDE_CODE_USE_VERTEX: '1', HTTPS_PROXY: 'http://elsewhere.invalid:3128',
       ANTHROPIC_CUSTOM_HEADERS: 'x-api-key: some-other-key', ANTHROPIC_MODEL: 'claude-opus-5-5', KEY_BASE64: Buffer.from(KEY).toString('base64'),
     });
-    expect(env.CLAUDE_CODE_USE_BEDROCK).toBe('1');
-    expect(env.HTTPS_PROXY).toBe('http://elsewhere.invalid:3128');
-    expect(env.ANTHROPIC_CUSTOM_HEADERS).toBe('x-api-key: some-other-key');
-    expect(env.KEY_BASE64).toBe(Buffer.from(KEY).toString('base64'));
-    expect(env.ANTHROPIC_BASE_URL).toBe(url);
+    expect(env).toEqual({
+      PATH: '/usr/bin', ANTHROPIC_BASE_URL: url, ANTHROPIC_API_KEY: token,
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
+    });
   });
 
   it('a credential sent in ANTHROPIC_CUSTOM_HEADERS beside the run credential: two credentials that disagree are refused', async () => {
