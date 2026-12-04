@@ -42,7 +42,7 @@ Every one marked required is checked at start; the start fails naming every one 
 | `STUDIO_UNMEASURED_CALL_USD` | always | Dollars counted against the limit for a model request the gateway could not measure (a reply cut before its usage) |
 | `STUDIO_UPLOAD_MAX_BYTES` | always | Largest reference picture accepted, in bytes (one picture per upload; their number is lib/projects' `REFERENCE_MAX_COUNT`) |
 | `STUDIO_START_CREDITS` | no | Whole credits given to the test customer at the first start, if fewer than the limit buys (default: all the limit buys). Lets the pause for credits be tried by hand |
-| `STUDIO_RENDERER` | no | `standin` (default: lib/runner's stand-in renderer, its file replaced by a 4-second ffmpeg test picture so the player and the frames at marks work; charges nothing), `sandbox` (lib/render in a job container), `local-gpu-test-only` (lib/render UNSANDBOXED on this machine: test only). lib/render is loaded only for the last two, and the start fails with a clear message if it is missing or refuses its settings |
+| `STUDIO_RENDERER` | no | `standin` (default: lib/runner's stand-in renderer, its file replaced by a 4-second ffmpeg test picture so the player and the frames at marks work; charges nothing), `sandbox` (lib/render in a job container), `sandbox-gpu` (the same job container started with the graphics card; needs `RENDER_GPU_IMAGE`, accepts `RENDER_GPU_DEVICES` and `RENDER_GPU_RENDERER`), `local-gpu-test-only` (lib/render UNSANDBOXED on this machine: test only). lib/render is loaded for every value but `standin`, and the start fails with a clear message if it is missing or refuses its settings |
 | `STUDIO_PORT` | no | Default 4777; `--port` wins |
 | `STUDIO_DATA_DIR` | no | Default `tmp/studio` (relative to the repository) |
 | `AGENT_MODEL` | always | lib/runner's model (must be in the gateway's price table) |
@@ -131,7 +131,7 @@ the file deleted the limit counts the database's record and refuses at it (S3); 
 ## Not done, not checked
 
 - Never run against the real Anthropic or ElevenLabs API; the real-run path is untested.
-- `sandbox` and `local-gpu-test-only` were only checked to fail cleanly on missing settings; no render was
+- `sandbox`, `sandbox-gpu` and `local-gpu-test-only` were only checked to fail cleanly on missing settings; no render was
   run through them. The dry model's film is not a real engine film, so a real renderer would refuse it.
 - One worker in the process: projects run one at a time. Stopping the studio mid-turn leaves that turn open;
   at the next start it is closed as crashed (lib/projects) and shows in the team view with a refund button.

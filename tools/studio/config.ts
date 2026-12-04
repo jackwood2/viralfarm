@@ -6,7 +6,15 @@ import { fileURLToPath } from 'node:url';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
-export type RendererChoice = 'standin' | 'sandbox' | 'local-gpu-test-only';
+export type RendererChoice = 'standin' | 'sandbox' | 'sandbox-gpu' | 'local-gpu-test-only';
+
+/** The renderer's name as shown on the page and in the start-up log. */
+export function rendererLabelFor(r: RendererChoice): string {
+  if (r === 'sandbox') return 'sandbox (lib/render, in a job container)';
+  if (r === 'sandbox-gpu') return 'sandbox-gpu (lib/render, in a job container on the graphics card)';
+  if (r === 'local-gpu-test-only') return 'local-gpu-test-only (lib/render, UNSANDBOXED on this machine)';
+  return 'standin (lib/runner stand-in; a test picture, not the film)';
+}
 
 export interface StudioConfig {
   dry: boolean;
@@ -93,7 +101,8 @@ export function readConfig(argv: string[], source: Record<string, string | undef
   };
   // Checked BEFORE the keys are deleted from process.env: `source` is process.env by default (S1 of
   // docs/verification/projects-runner-render-2026-12-04.md: deleting first made every real start refuse).
-  const required = dry ? [...ALWAYS] : [...ALWAYS, ...REAL_ONLY];
+  const required: string[] = dry ? [...ALWAYS] : [...ALWAYS, ...REAL_ONLY];
+  if (source.STUDIO_RENDERER?.trim() === 'sandbox-gpu') required.push('RENDER_GPU_IMAGE');
   const missing = required.filter((n) => !source[n]?.trim());
   for (const n of SECRET_NAMES) delete process.env[n];
   if (missing.length) {
@@ -102,8 +111,8 @@ export function readConfig(argv: string[], source: Record<string, string | undef
   const get = (n: string) => source[n]!.trim();
 
   const renderer = (source.STUDIO_RENDERER?.trim() || 'standin') as RendererChoice;
-  if (!['standin', 'sandbox', 'local-gpu-test-only'].includes(renderer)) {
-    throw new StudioConfigError(`STUDIO_RENDERER must be standin, sandbox or local-gpu-test-only, got "${renderer}"`);
+  if (!['standin', 'sandbox', 'sandbox-gpu', 'local-gpu-test-only'].includes(renderer)) {
+    throw new StudioConfigError(`STUDIO_RENDERER must be standin, sandbox, sandbox-gpu or local-gpu-test-only, got "${renderer}"`);
   }
 
   const env: Record<string, string> = {};

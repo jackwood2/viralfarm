@@ -10,7 +10,7 @@ import { pathToFileURL } from 'node:url';
 import type pg from 'pg';
 import { StandInRenderer, StandInViewer, StandInVoice, type FrameViewer, type Renderer, type VoiceTool } from '../../lib/runner';
 import { ElevenLabsVoice } from '../../lib/voice';
-import { ROOT, type StudioConfig } from './config';
+import { ROOT, rendererLabelFor, type StudioConfig } from './config';
 import { usdFor, type SpendBook } from './money';
 
 const run = promisify(execFile);
@@ -100,7 +100,7 @@ export async function buildTools(o: { cfg: StudioConfig; pool: pg.Pool; book: Sp
     }
     renderer = made.renderer;
     viewer = made.viewer;
-    rendererLabel = cfg.renderer === 'sandbox' ? 'sandbox (lib/render, in a job container)' : 'local-gpu-test-only (lib/render, UNSANDBOXED on this machine)';
+    rendererLabel = rendererLabelFor(cfg.renderer);
   }
   // The ElevenLabs key is given to the voice tool alone (its own copy of the settings), never to the other modules.
   const voice: VoiceTool = cfg.dry ? new StandInVoice(0) : new ElevenLabsVoice({ db: pool, env: { ...cfg.env, ELEVENLABS_API_KEY: cfg.secrets.elevenLabsKey ?? '' } });

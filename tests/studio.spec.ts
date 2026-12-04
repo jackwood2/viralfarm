@@ -12,6 +12,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { balance, chargeUpfront, CreditsCharger } from '../lib/credits';
 import { ensureCustomer, STUDIO_REAL_USER_ID, STUDIO_USER_ID, studioUserId } from '../tools/studio/db';
+import { readConfig, rendererLabelFor } from '../tools/studio/config';
 import { creditHeadroom, SpendBook, SpendGuardCharger, SpendLimit } from '../tools/studio/money';
 import { solidPng } from './helpers/projects-fakes';
 import {
@@ -72,7 +73,7 @@ describe('tools/studio: a local page that drives a project by hand (--dry)', () 
       outputs.push(real.output);
       const unknown = await runToExit(['--dry', '--port', '0'], studioEnv({ dbUrl: nowhere, dataDir: dir, over: { STUDIO_RENDERER: 'gpu' } }));
       expect(unknown.code).toBe(2);
-      expect(unknown.output).toContain('STUDIO_RENDERER must be standin, sandbox or local-gpu-test-only');
+      expect(unknown.output).toContain('STUDIO_RENDERER must be standin, sandbox, sandbox-gpu or local-gpu-test-only');
       // lib/render is loaded only for a real renderer; its missing settings stop the start (nothing is rendered)
       const sandbox = await runToExit(['--dry', '--port', '0'], studioEnv({ dbUrl: nowhere, dataDir: dir, over: { STUDIO_RENDERER: 'sandbox' } }));
       expect(sandbox.code).toBe(2);
@@ -363,5 +364,35 @@ describe('tools/studio: the spend limit counts what the database records', () =>
     const more = new SpendBook(path.join(dir, 's3b.json'), db * 10);
     more.addTools(db * 2);
     expect(await new SpendLimit(more, pool, UNMEASURED).total()).toBe(db * 2);
+  });
+});
+
+describe('tools/studio: STUDIO_RENDERER sandbox-gpu (configuration only: no render, no Docker, no SDK run)', () => {
+  const cfgOf = (over: Record<string, string | undefined>) =>
+    readConfig(['--dry'], studioEnv({ dbUrl: 'postgres://x@127.0.0.1:1/never_made', dataDir: 'tmp/studio-cfg', over }));
+
+  it('accepts sandbox-gpu and passes RENDER_MODE=sandbox-gpu with the GPU settings', () => {
+    const c = cfgOf({ STUDIO_RENDERER: 'sandbox-gpu', RENDER_GPU_IMAGE: 'worker-gpu:test', RENDER_GPU_DEVICES: '0' });
+    expect(c.renderer).toBe('sandbox-gpu');
+    expect(c.env.RENDER_MODE).toBe('sandbox-gpu');
+    expect(c.env.RENDER_GPU_IMAGE).toBe('worker-gpu:test');
+    expect(c.env.RENDER_GPU_DEVICES).toBe('0');
+  });
+
+  it('names RENDER_GPU_IMAGE with the other missing settings when it is not set', () => {
+    expect(() => cfgOf({ STUDIO_RENDERER: 'sandbox-gpu', SCREEN_MODEL: undefined })).toThrow(/not set.*SCREEN_MODEL.*RENDER_GPU_IMAGE|not set.*RENDER_GPU_IMAGE/);
+    expect(() => cfgOf({ STUDIO_RENDERER: 'sandbox-gpu' })).toThrow(/RENDER_GPU_IMAGE/);
+    expect(() => cfgOf({ STUDIO_RENDERER: 'sandbox' })).not.toThrow();
+  });
+
+  it('still refuses an unknown value, listing all four', () => {
+    expect(() => cfgOf({ STUDIO_RENDERER: 'gpu' })).toThrow('STUDIO_RENDERER must be standin, sandbox, sandbox-gpu or local-gpu-test-only');
+  });
+
+  it('labels sandbox-gpu as a job container on the graphics card; only local-gpu-test-only is UNSANDBOXED', () => {
+    expect(rendererLabelFor('sandbox-gpu')).toBe('sandbox-gpu (lib/render, in a job container on the graphics card)');
+    expect(rendererLabelFor('sandbox')).toBe('sandbox (lib/render, in a job container)');
+    expect(rendererLabelFor('local-gpu-test-only')).toContain('UNSANDBOXED');
+    for (const r of ['standin', 'sandbox', 'sandbox-gpu'] as const) expect(rendererLabelFor(r)).not.toContain('UNSANDBOXED');
   });
 });
