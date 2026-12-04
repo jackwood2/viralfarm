@@ -24,6 +24,10 @@ final. To reverse one: edit its row in `REQUIREMENTS.md` first, then the code an
 | 16 | `REQ-TECH-48` | A failed job writes an alert record; how the team is told (email, chat) is left open | — | **open** |
 | 17 | `REQ-TECH-52` | One runner interface for the agent, with a scripted stand-in for tests | Calling the provider from tests (costs money, not repeatable) | proposed |
 | 18 | `REQ-TECH-54` | The timeline's shape and what makes one valid | — (asked for in `HANDOFF.md`) | proposed |
+| 19 | `REQ-TECH-30` | The internal cost log and the alerts are not readable by a creator at all (they show what ViralFarm pays providers) | Letting creators read their own cost-log rows: needs a creator column and a policy | proposed (the ledger Implementer's reading) |
+| 20 | `REQ-TECH-21`/`26` | Settling a reservation that was already released (its job ended, or the backstop fired) charges nothing: the cost is logged as ViralFarm's and an alert is written | No row says this; refusing the settle would lose the cost record | proposed |
+| 21 | `REQ-MON-11` | If a plan lapses and the allowance falls below the creator's existing caps, nothing shrinks the caps; only new changes are checked | Shrinking caps automatically: renewal and cancellation are out of Day-1 scope (`REQ-MON-08`) | **open** |
+| 22 | `REQ-TECH-22` | A refused reservation stores nothing, so the same key tried again is checked afresh; replay applies only to granted reservations | Storing refusals: `REQ-TECH-18` has no such state | proposed |
 
 Config constants still without a value, and what each waits on: `PLAN_MONTHLY_CREDITS`,
 `FREE_TIER_CREDITS`, `MAX_CONCURRENT_JOBS` (one real job's measured cost, `REQ-MON-11`);

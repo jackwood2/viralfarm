@@ -1,0 +1,76 @@
+// REQ-TECH-24: every provider call's actual cost, whoever bears it, goes to a separate internal cost
+// log; screening, failed attempts and reruns appear only there.
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { randomUUID } from 'node:crypto';
+import { createLedgerTestDb, makeCreator, usd, type LedgerTestDb } from './helpers/ledger-db';
+import { reserve, settle, logProviderCost, getSpendVsCap } from '../lib/ledger';
+
+let t: LedgerTestDb;
+beforeAll(async () => (t = await createLedgerTestDb('tech24')));
+afterAll(async () => t?.drop());
+
+describe('REQ-TECH-24 the internal cost log', () => {
+  it('screening, a failed attempt and a charged attempt are all logged, each with who bore it; only the charged one is in the ledger', async () => {
+    const { channelIds } = await makeCreator(t.pool, { manualCap: 100 });
+    const ch = channelIds[0];
+    const jobId = randomUUID();
+
+    // Screening (REQ-PROD-53): before any reservation, ViralFarm's cost.
+    await logProviderCost(t.pool, {
+      jobId, stage: 'screen', attempt: 1, provider: 'stand-in-llm', unit: 'tokens', unitsUsed: 800, costMicros: 1_200, borneBy: 'viralfarm',
+    });
+    expect((await getSpendVsCap(t.pool, { channelId: ch })).manual).toMatchObject({ spentCredits: 0, reservedCredits: 0 });
+
+    const r = await reserve(t.pool, { channelId: ch, capKind: 'manual', worstCaseCostMicros: usd(30), jobId, stage: 'voice' });
+    if (!r.granted) throw new Error('refused');
+    // Attempt 1 fails.
+    await logProviderCost(t.pool, {
+      jobId, stage: 'voice', attempt: 1, operationKey: r.reservation.operationKey,
+      provider: 'stand-in-tts', unit: 'characters', unitsUsed: 900, costMicros: usd(9), borneBy: 'viralfarm',
+    });
+    // Attempt 2 succeeds and is charged; settle writes its cost-log row in the same transaction.
+    await settle(t.pool, {
+      operationKey: r.reservation.operationKey, actualCostMicros: usd(9) + 5,
+      costLog: { attempt: 2, provider: 'stand-in-tts', unit: 'characters', unitsUsed: 900 },
+    });
+
+    const log = await t.pool.query(
+      `select stage, attempt, provider, unit, units_used::int as units, cost_micros::int as cost, borne_by
+         from cost_log where job_id = $1 order by id`,
+      [jobId],
+    );
+    expect(log.rows).toEqual([
+      { stage: 'screen', attempt: 1, provider: 'stand-in-llm', unit: 'tokens', units: 800, cost: 1_200, borne_by: 'viralfarm' },
+      { stage: 'voice', attempt: 1, provider: 'stand-in-tts', unit: 'characters', units: 900, cost: usd(9), borne_by: 'viralfarm' },
+      { stage: 'voice', attempt: 2, provider: 'stand-in-tts', unit: 'characters', units: 900, cost: usd(9) + 5, borne_by: 'cap' },
+    ]);
+    const ledger = await t.pool.query(
+      `select stage, credits::int, provider_cost_micros::int as cost from ledger_entries where job_id = $1`,
+      [jobId],
+    );
+    expect(ledger.rows).toEqual([{ stage: 'voice', credits: 10, cost: usd(9) + 5 }]);
+  });
+
+  it('a settle that is not charged (its reservation already released) is logged as borne by ViralFarm', async () => {
+    const { channelIds } = await makeCreator(t.pool, { manualCap: 100 });
+    const key = 'op-' + randomUUID();
+    await reserve(t.pool, { channelId: channelIds[0], capKind: 'manual', worstCaseCostMicros: usd(30), operationKey: key });
+    await t.pool.query(`update reservations set state = 'released', closed_at = now() where operation_key = $1`, [key]);
+    await t.pool.query(`update cap_periods set reserved_credits = reserved_credits - 30 where cap_id = (select cap_id from reservations where operation_key = $1)`, [key]);
+    const s = await settle(t.pool, { operationKey: key, actualCostMicros: usd(5), costLog: { provider: 'stand-in-llm', unit: 'tokens', unitsUsed: 10 } });
+    expect(s.outcome).toBe('not_charged');
+    const log = await t.pool.query(`select borne_by from cost_log where operation_key = $1`, [key]);
+    expect(log.rows).toEqual([{ borne_by: 'viralfarm' }]);
+    const n = await t.pool.query(`select count(*)::int as n from ledger_entries where operation_key = $1`, [key]);
+    expect(n.rows[0].n).toBe(0);
+  });
+
+  it('the cost log refuses a negative cost or an unknown bearer', async () => {
+    await expect(
+      logProviderCost(t.pool, { provider: 'x', unit: 'tokens', unitsUsed: 1, costMicros: -1, borneBy: 'viralfarm' }),
+    ).rejects.toThrow();
+    await expect(
+      t.pool.query(`insert into cost_log (provider, unit, units_used, cost_micros, borne_by) values ('x', 'tokens', 1, 1, 'creator')`),
+    ).rejects.toMatchObject({ code: '23514' });
+  });
+});

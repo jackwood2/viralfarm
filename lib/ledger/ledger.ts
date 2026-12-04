@@ -1,0 +1,431 @@
+// Reserve, settle, release, and ending a job (REQ-TECH-18 to 27, REQ-PROD-44, 45, 50 to 52).
+// The tables are in supabase/migrations/*_budget_ledger.sql; the design in
+// docs/research/ledger-patterns.md.
+//
+// Lock order, the same everywhere so two calls never deadlock: the operation key's advisory lock,
+// then the cap record, then reservations, then the cap's period counter.
+import { loadLedgerConfig, type LedgerConfig } from './config';
+import { inTransaction, int, periodOf, LedgerError, type Db, type Tx } from './db';
+import { assertWhole, creditsFromMicros } from './money';
+import { logProviderCost, raiseAlert, type CostLogInput } from './costlog';
+
+export type CapKind = 'manual' | 'autopilot';
+export type ReservationState = 'open' | 'settled' | 'released';
+export type JobEndState = 'done' | 'failed' | 'refused';
+
+export interface Reservation {
+  id: number;
+  operationKey: string;
+  capId: string;
+  creatorId: string;
+  channelId: string;
+  /** First day of the UTC month it counts in, 'YYYY-MM-DD' (REQ-TECH-27). */
+  periodStart: string;
+  jobId: string | null;
+  stage: string | null;
+  credits: number;
+  state: ReservationState;
+  openedAt: Date;
+  closedAt: Date | null;
+}
+
+export interface LedgerEntry {
+  id: number;
+  capId: string;
+  creatorId: string;
+  channelId: string;
+  jobId: string | null;
+  stage: string | null;
+  operationKey: string;
+  kind: 'spend' | 'release';
+  credits: number;
+  providerCostMicros: number;
+  periodStart: string;
+  offsetsEntryId: number | null;
+  reservationId: number | null;
+  createdAt: Date;
+}
+
+const RESERVATION_COLUMNS = `id, operation_key, cap_id, creator_id, channel_id, period_start::text as period_start,
+  job_id, stage, credits, state, opened_at, closed_at`;
+const ENTRY_COLUMNS = `id, cap_id, creator_id, channel_id, job_id, stage, operation_key, kind, credits,
+  provider_cost_micros, period_start::text as period_start, offsets_entry_id, reservation_id, created_at`;
+
+/* eslint-disable @typescript-eslint/no-explicit-any */
+function toReservation(r: any): Reservation {
+  return {
+    id: int(r.id), operationKey: r.operation_key, capId: r.cap_id, creatorId: r.creator_id, channelId: r.channel_id,
+    periodStart: r.period_start, jobId: r.job_id, stage: r.stage, credits: int(r.credits), state: r.state,
+    openedAt: r.opened_at, closedAt: r.closed_at,
+  };
+}
+
+function toEntry(r: any): LedgerEntry {
+  return {
+    id: int(r.id), capId: r.cap_id, creatorId: r.creator_id, channelId: r.channel_id, jobId: r.job_id, stage: r.stage,
+    operationKey: r.operation_key, kind: r.kind, credits: int(r.credits), providerCostMicros: int(r.provider_cost_micros),
+    periodStart: r.period_start, offsetsEntryId: r.offsets_entry_id === null ? null : int(r.offsets_entry_id),
+    reservationId: r.reservation_id === null ? null : int(r.reservation_id), createdAt: r.created_at,
+  };
+}
+/* eslint-enable @typescript-eslint/no-explicit-any */
+
+/** REQ-PROD-51, REQ-TECH-23: a stage's operation key is its job and stage, so every attempt shares it. */
+export function stageOperationKey(jobId: string, stage: string): string {
+  return `job:${jobId}:stage:${stage}`;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reserve
+// ---------------------------------------------------------------------------------------------
+
+export interface ReserveInput {
+  channelId: string;
+  /** Which of the channel's two caps (REQ-TECH-15). The job's flow decides it. */
+  capKind: CapKind;
+  /** The operation's worst-case cost (REQ-PROD-44), converted to credits rounding up. */
+  worstCaseCostMicros: number;
+  /** Defaults to stageOperationKey(jobId, stage) for a stage; required for an operation outside a job. */
+  operationKey?: string;
+  jobId?: string;
+  stage?: string;
+  /** The instant the reservation is opened. Defaults to the database's now(); for tests and backfills. */
+  at?: Date;
+}
+
+export type ReserveResult =
+  | { granted: true; reservation: Reservation; /** true when the key already had a reservation */ replay: boolean }
+  | { granted: false; requestedCredits: number; remainingCredits: number; shortfallCredits: number };
+
+/**
+ * REQ-TECH-19: one atomic check-and-reserve. Either records an open reservation or refuses with the
+ * shortfall. A refusal records nothing. With the same key again, returns the reservation already
+ * made (REQ-TECH-22), whatever its state now.
+ */
+export async function reserve(db: Db, input: ReserveInput, config: LedgerConfig = loadLedgerConfig()): Promise<ReserveResult> {
+  if ((input.jobId === undefined) !== (input.stage === undefined)) {
+    throw new LedgerError('jobId and stage go together: give both or neither', 'invalid');
+  }
+  const operationKey =
+    input.operationKey ?? (input.jobId !== undefined ? stageOperationKey(input.jobId, input.stage as string) : undefined);
+  if (!operationKey) throw new LedgerError('an operation outside a job needs an operationKey', 'invalid');
+  const credits = creditsFromMicros(input.worstCaseCostMicros, config);
+  if (credits <= 0) throw new LedgerError('a reservation must be for at least 1 credit', 'invalid');
+
+  return inTransaction(db, async (tx) => {
+    // Serialises calls with the same key, so two deliveries of one operation cannot both reserve,
+    // and the second sees the first's outcome. Transaction-scoped, so a pooler cannot leak it.
+    await tx.query(`select pg_advisory_xact_lock(hashtextextended($1, 0))`, [operationKey]);
+
+    const existing = await tx.query(`select ${RESERVATION_COLUMNS} from reservations where operation_key = $1`, [operationKey]);
+    if (existing.rows.length) {
+      const r = toReservation(existing.rows[0]);
+      await assertSameOperation(tx, r, input);
+      return { granted: true, reservation: r, replay: true };
+    }
+
+    // FOR SHARE: a concurrent cap change (which updates this row) waits for us, and we for it, so
+    // the cap we check against is the cap that holds when we commit.
+    const cap = await tx.query(
+      `select id, creator_id, channel_id, cap_credits from budget_caps where channel_id = $1 and kind = $2 for share`,
+      [input.channelId, input.capKind],
+    );
+    if (!cap.rows.length) throw new LedgerError(`no ${input.capKind} cap for channel ${input.channelId}`, 'not_found');
+    const { id: capId, creator_id: creatorId, cap_credits } = cap.rows[0];
+    const capCredits = int(cap_credits);
+
+    const p = await tx.query(`select ${periodOf('$1')}::text as period_start`, [input.at ?? null]);
+    const periodStart: string = p.rows[0].period_start;
+    await tx.query(`insert into cap_periods (cap_id, period_start) values ($1, $2) on conflict do nothing`, [capId, periodStart]);
+
+    // The check and the reserve are one statement (ledger-patterns.md, 4b): under Read Committed a
+    // second transaction waits for this row and re-checks the WHERE against the first's result.
+    const upd = await tx.query(
+      `update cap_periods set reserved_credits = reserved_credits + $3
+        where cap_id = $1 and period_start = $2 and spent_credits + reserved_credits + $3 <= $4
+        returning spent_credits`,
+      [capId, periodStart, credits, capCredits],
+    );
+    if (!upd.rows.length) {
+      const cur = await tx.query(`select spent_credits, reserved_credits from cap_periods where cap_id = $1 and period_start = $2`, [
+        capId,
+        periodStart,
+      ]);
+      const remainingCredits = Math.max(0, capCredits - int(cur.rows[0].spent_credits) - int(cur.rows[0].reserved_credits));
+      return { granted: false, requestedCredits: credits, remainingCredits, shortfallCredits: credits - remainingCredits };
+    }
+
+    const ins = await tx.query(
+      `insert into reservations (operation_key, cap_id, creator_id, channel_id, period_start, job_id, stage, credits, opened_at)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, coalesce($9::timestamptz, now()))
+       returning ${RESERVATION_COLUMNS}`,
+      [operationKey, capId, creatorId, input.channelId, periodStart, input.jobId ?? null, input.stage ?? null, credits, input.at ?? null],
+    );
+    return { granted: true, reservation: toReservation(ins.rows[0]), replay: false };
+  });
+}
+
+async function assertSameOperation(tx: Tx, r: Reservation, input: ReserveInput): Promise<void> {
+  const cap = await tx.query(`select channel_id, kind from budget_caps where id = $1`, [r.capId]);
+  const same =
+    cap.rows[0].channel_id === input.channelId &&
+    cap.rows[0].kind === input.capKind &&
+    r.jobId === (input.jobId ?? null) &&
+    r.stage === (input.stage ?? null);
+  if (!same) {
+    throw new LedgerError(`operation key ${r.operationKey} is already used by a different operation`, 'key_reused');
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Settle
+// ---------------------------------------------------------------------------------------------
+
+export interface SettleInput {
+  operationKey: string;
+  /** What the provider actually charged for the attempt that finished the operation. */
+  actualCostMicros: number;
+  /** If given, the call's cost-log row (REQ-TECH-24) is written in the same transaction. */
+  costLog?: Omit<CostLogInput, 'jobId' | 'stage' | 'operationKey' | 'costMicros' | 'borneBy'>;
+}
+
+export type SettleResult =
+  | {
+      outcome: 'settled';
+      entry: LedgerEntry;
+      /** Credits recorded against the cap: the actual, but never more than was reserved. */
+      chargedCredits: number;
+      /** Credits above the reservation, borne by ViralFarm (REQ-TECH-21). 0 on a replay. */
+      excessCredits: number;
+      replay: boolean;
+    }
+  | { outcome: 'not_charged'; reason: 'reservation_released'; reservation: Reservation };
+
+/**
+ * REQ-TECH-21: one spend entry for the actual cost, and the reservation marked settled, in one
+ * transaction. Above the reservation, only the reserved amount is recorded and an alert raised.
+ * Settling again with the same key changes nothing and returns the first outcome (REQ-TECH-22).
+ * Settling a reservation already released (its job ended, or the backstop fired) charges nothing:
+ * the cost is ViralFarm's, logged as such, and alerted.
+ */
+export async function settle(db: Db, input: SettleInput, config: LedgerConfig = loadLedgerConfig()): Promise<SettleResult> {
+  const actualCredits = creditsFromMicros(input.actualCostMicros, config);
+  return inTransaction(db, async (tx) => {
+    const found = await tx.query(`select ${RESERVATION_COLUMNS} from reservations where operation_key = $1 for update`, [
+      input.operationKey,
+    ]);
+    if (!found.rows.length) throw new LedgerError(`no reservation with operation key ${input.operationKey}`, 'not_found');
+    const r = toReservation(found.rows[0]);
+    const logIt = (borneBy: 'cap' | 'viralfarm') =>
+      input.costLog
+        ? logProviderCost(tx, {
+            ...input.costLog, jobId: r.jobId ?? undefined, stage: r.stage ?? undefined,
+            operationKey: r.operationKey, costMicros: input.actualCostMicros, borneBy,
+          })
+        : Promise.resolve();
+
+    if (r.state === 'settled') {
+      const e = await tx.query(`select ${ENTRY_COLUMNS} from ledger_entries where kind = 'spend' and reservation_id = $1`, [r.id]);
+      const entry = toEntry(e.rows[0]);
+      return { outcome: 'settled', entry, chargedCredits: entry.credits, excessCredits: 0, replay: true };
+    }
+    if (r.state === 'released') {
+      await logIt('viralfarm');
+      await raiseAlert(tx, {
+        kind: 'settle_after_release', jobId: r.jobId ?? undefined, operationKey: r.operationKey,
+        detail: { actualCostMicros: input.actualCostMicros, actualCredits },
+      });
+      return { outcome: 'not_charged', reason: 'reservation_released', reservation: r };
+    }
+
+    const chargedCredits = Math.min(actualCredits, r.credits);
+    const excessCredits = actualCredits - chargedCredits;
+    const ins = await tx.query(
+      `insert into ledger_entries (cap_id, creator_id, channel_id, job_id, stage, operation_key, kind, credits,
+                                   provider_cost_micros, period_start, reservation_id)
+       values ($1, $2, $3, $4, $5, $6, 'spend', $7, $8, $9, $10)
+       returning ${ENTRY_COLUMNS}`,
+      [r.capId, r.creatorId, r.channelId, r.jobId, r.stage, r.operationKey, chargedCredits, input.actualCostMicros, r.periodStart, r.id],
+    );
+    // The whole hold leaves the reserved total; what was charged joins the spent total. The period is
+    // the reservation's, even if the month has turned since (REQ-TECH-27).
+    await tx.query(
+      `update cap_periods set reserved_credits = reserved_credits - $3, spent_credits = spent_credits + $4
+        where cap_id = $1 and period_start = $2`,
+      [r.capId, r.periodStart, r.credits, chargedCredits],
+    );
+    await tx.query(`update reservations set state = 'settled', closed_at = now() where id = $1`, [r.id]);
+    await logIt('cap');
+    if (excessCredits > 0) {
+      await raiseAlert(tx, {
+        kind: 'actual_cost_over_reservation', jobId: r.jobId ?? undefined, operationKey: r.operationKey,
+        detail: { reservedCredits: r.credits, actualCredits, excessCredits, actualCostMicros: input.actualCostMicros },
+      });
+    }
+    return { outcome: 'settled', entry: toEntry(ins.rows[0]), chargedCredits, excessCredits, replay: false };
+  });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Release
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * Releases one open reservation: nothing is recorded, the whole hold returns to the cap. For an
+ * operation outside a job that failed or was refused (REQ-PROD-44). A stage's reservation is not
+ * released when an attempt fails (REQ-TECH-23); it goes when the job ends (endJob).
+ * Releasing again, or releasing one already settled, changes nothing (REQ-TECH-22).
+ */
+export async function release(db: Db, input: { operationKey: string }): Promise<{ reservation: Reservation; replay: boolean }> {
+  return inTransaction(db, async (tx) => {
+    const found = await tx.query(`select ${RESERVATION_COLUMNS} from reservations where operation_key = $1 for update`, [
+      input.operationKey,
+    ]);
+    if (!found.rows.length) throw new LedgerError(`no reservation with operation key ${input.operationKey}`, 'not_found');
+    const r = toReservation(found.rows[0]);
+    if (r.state !== 'open') return { reservation: r, replay: true };
+    const upd = await tx.query(
+      `update reservations set state = 'released', closed_at = now() where id = $1 returning ${RESERVATION_COLUMNS}`,
+      [r.id],
+    );
+    await tx.query(`update cap_periods set reserved_credits = reserved_credits - $3 where cap_id = $1 and period_start = $2`, [
+      r.capId,
+      r.periodStart,
+      r.credits,
+    ]);
+    return { reservation: toReservation(upd.rows[0]), replay: false };
+  });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ending a job
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * Call in the same transaction that moves a job to an end state.
+ * - Every end state releases the job's open reservations (REQ-TECH-26).
+ * - 'failed' and 'refused' also write a release entry offsetting every spend entry of the job not yet
+ *   offset, so the job contributes zero to the cap (REQ-TECH-25, REQ-PROD-50, 52). History stays.
+ * Running it again changes nothing.
+ */
+export async function endJob(
+  db: Db,
+  input: { jobId: string; endState: JobEndState },
+): Promise<{ releasedReservations: number; offsetEntries: number }> {
+  return inTransaction(db, async (tx) => {
+    const released = await tx.query(
+      `update reservations set state = 'released', closed_at = now()
+        where id in (select id from reservations where job_id = $1 and state = 'open' order by id for update)
+        returning cap_id, period_start::text as period_start, credits`,
+      [input.jobId],
+    );
+    await adjustCounters(tx, 'reserved_credits', released.rows, -1);
+
+    let offsetEntries = 0;
+    if (input.endState === 'failed' || input.endState === 'refused') {
+      // A new statement sees spend committed by a settle that held one of the rows above, so a
+      // settle racing this call is either refused (it saw 'released') or offset here.
+      const offsets = await tx.query(
+        `insert into ledger_entries (cap_id, creator_id, channel_id, job_id, stage, operation_key, kind, credits,
+                                     provider_cost_micros, period_start, offsets_entry_id)
+         select s.cap_id, s.creator_id, s.channel_id, s.job_id, s.stage, s.operation_key || ':release:' || s.id, 'release',
+                -s.credits, -s.provider_cost_micros, s.period_start, s.id
+           from ledger_entries s
+          where s.job_id = $1 and s.kind = 'spend'
+            and not exists (select 1 from ledger_entries r where r.kind = 'release' and r.offsets_entry_id = s.id)
+          order by s.id
+         on conflict do nothing
+         returning cap_id, period_start::text as period_start, credits`,
+        [input.jobId],
+      );
+      // credits are already negative here
+      await adjustCounters(tx, 'spent_credits', offsets.rows, 1);
+      offsetEntries = offsets.rows.length;
+    }
+    return { releasedReservations: released.rows.length, offsetEntries };
+  });
+}
+
+/** Adds sign * credits to one counter column, grouped per cap and period, in a fixed order. */
+async function adjustCounters(
+  tx: Tx,
+  column: 'reserved_credits' | 'spent_credits',
+  rows: { cap_id: string; period_start: string; credits: unknown }[],
+  sign: 1 | -1,
+): Promise<void> {
+  const totals = new Map<string, number>();
+  for (const r of rows) {
+    const k = `${r.cap_id}|${r.period_start}`;
+    totals.set(k, (totals.get(k) ?? 0) + sign * int(r.credits));
+  }
+  for (const k of [...totals.keys()].sort()) {
+    const [capId, periodStart] = k.split('|');
+    await tx.query(`update cap_periods set ${column} = ${column} + $3 where cap_id = $1 and period_start = $2`, [
+      capId,
+      periodStart,
+      totals.get(k),
+    ]);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The backstop (REQ-TECH-26)
+// ---------------------------------------------------------------------------------------------
+
+export interface SweepOptions {
+  /** The instant to judge ages from. Defaults to the database's now(). */
+  now?: Date;
+  /**
+   * Called inside the transaction that fails a stuck job, to move the job itself to `failed`. The
+   * jobs table is not the ledger's; until the jobs code passes this, only the ledger side happens.
+   */
+  onJobFailed?: (tx: Tx, jobId: string) => Promise<void>;
+}
+
+/**
+ * Releases what has been open too long. A crashed worker alone releases nothing: its job is still
+ * alive and resumes (REQ-PROD-49). Only age does.
+ * - A job with a reservation open for longer than RESERVATION_MAX_AGE is failed: endJob(failed),
+ *   an alert, and onJobFailed, all in one transaction per job.
+ * - A reservation outside a job open for longer than OPERATION_TIMEOUT is released.
+ */
+export async function sweepStaleReservations(
+  db: Db,
+  options: SweepOptions = {},
+  config: LedgerConfig = loadLedgerConfig(),
+): Promise<{ failedJobs: string[]; releasedOperations: string[] }> {
+  const now = options.now ?? null;
+  const staleJobs = await db.query(
+    `select job_id from reservations
+      where state = 'open' and job_id is not null
+        and opened_at < coalesce($1::timestamptz, now()) - ($2::bigint || ' seconds')::interval
+      group by job_id order by min(opened_at)`,
+    [now, config.reservationMaxAgeSeconds],
+  );
+  const failedJobs: string[] = [];
+  for (const { job_id: jobId } of staleJobs.rows) {
+    await inTransaction(db, async (tx) => {
+      const result = await endJob(tx, { jobId, endState: 'failed' });
+      await raiseAlert(tx, {
+        kind: 'reservation_max_age', jobId,
+        detail: { reservationMaxAgeSeconds: config.reservationMaxAgeSeconds, ...result },
+      });
+      if (options.onJobFailed) await options.onJobFailed(tx, jobId);
+    });
+    failedJobs.push(jobId);
+  }
+
+  const staleOps = await db.query(
+    `select operation_key from reservations
+      where state = 'open' and job_id is null
+        and opened_at < coalesce($1::timestamptz, now()) - ($2::bigint || ' seconds')::interval
+      order by opened_at`,
+    [now, config.operationTimeoutSeconds],
+  );
+  const releasedOperations: string[] = [];
+  for (const { operation_key: key } of staleOps.rows) {
+    const r = await release(db, { operationKey: key });
+    if (!r.replay) releasedOperations.push(key);
+  }
+  return { failedJobs, releasedOperations };
+}

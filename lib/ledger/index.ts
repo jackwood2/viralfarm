@@ -1,0 +1,26 @@
+// The budget ledger (REQ-TECH-08, REQ-TECH-15 to 30). See supabase/migrations/*_budget_ledger*.sql
+// for the tables and docs/research/ledger-patterns.md for the design.
+export { loadLedgerConfig, type LedgerConfig } from './config';
+export { creditsFromMicros, worstCaseLlmCostMicros, worstCaseTtsCostMicros } from './money';
+export { inTransaction, LedgerError, type Db, type Tx } from './db';
+export {
+  reserve,
+  settle,
+  release,
+  endJob,
+  sweepStaleReservations,
+  stageOperationKey,
+  type CapKind,
+  type ReservationState,
+  type JobEndState,
+  type Reservation,
+  type LedgerEntry,
+  type ReserveInput,
+  type ReserveResult,
+  type SettleInput,
+  type SettleResult,
+  type SweepOptions,
+} from './ledger';
+export { setCap, getSpendVsCap, checkStoredTotals, type SetCapResult, type CapSpend, type TotalsMismatch } from './caps';
+export { logProviderCost, raiseAlert, type CostLogInput } from './costlog';
+export { runReserved, type ProviderOutcome, type RunReservedResult } from './run';
