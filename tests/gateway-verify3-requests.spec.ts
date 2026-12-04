@@ -3,6 +3,8 @@
 // Report: docs/verification/credits-gateway-3-2026-12-04.md.
 //
 // RISK tests pass and record behaviour that breaks no row's words; the rest pass. Nothing talks to a real provider.
+// Two RISK tests were rewritten by the fourth pass (docs/verification/credits-gateway-4-2026-12-04.md) when 4a63054
+// closed them.
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import { createGateway, type Gateway } from '../lib/gateway';
 import { duplicateKey } from '../lib/gateway/json';
@@ -112,14 +114,16 @@ describe('gateway third pass: a key given twice (lib/gateway/json.ts)', () => {
     expect(up.requests).toHaveLength(1);
   });
 
-  it('RISK: bodies whose parsed text differs from the bytes in other ways than a duplicate key are forwarded as sent: an invalid UTF-8 sequence in a key (JSON.parse sees U+FFFD; an overlong "e" would read as "speed" to a lenient decoder), and a key with the long s (U+017F, which only full Unicode case folding maps to "s")', async () => {
+  it('the third pass\'s RISK, closed in 4a63054 (rewritten by the fourth pass): a body that is not valid UTF-8 (an overlong "e" in a key, which a lenient decoder would read as "speed") and a top-level key that is not printable ASCII (the long s, U+017F, which full Unicode case folding maps to "s") are refused 400; nothing is recorded or forwarded. A long s below the top level is forwarded as sent (the check reads only top-level keys there)', async () => {
     const overlong = Buffer.concat([Buffer.from(`{${M},"spe`), Buffer.from([0xc1, 0xa5]), Buffer.from('d":"fast"}')]);
     const longS = `{${M},"ſpeed":"fast"}`;
-    expect((await post(overlong)).status).toBe(200);
-    expect((await post(longS)).status).toBe(200);
+    const nested = `{${M},"metadata":{"ſpeed":"fast"}}`;
+    expect((await post(overlong)).status).toBe(400);
+    expect((await post(longS)).status).toBe(400);
+    expect((await post(nested)).status).toBe(200);
     await gw.settled();
-    expect(up.requests[0].body.equals(overlong)).toBe(true);
-    expect(up.requests[1].body.toString()).toBe(longS);
+    expect(up.requests.map((q) => q.body.toString())).toEqual([nested]);
+    expect(charger.list()).toHaveLength(1);
   });
 });
 
@@ -133,9 +137,11 @@ describe('gateway third pass: agentEnvironment\'s secret names', () => {
     }
   });
 
-  it('RISK: names the SDK\'s CLI binary contains that look like other routes for its traffic, and are on neither list, are passed if the caller puts them in extra (what each does was not tested): CLAUDE_CODE_API_BASE_URL, CLAUDE_CODE_HTTPS_PROXY, CLAUDE_CODE_PROXY_URL, GLOBAL_AGENT_HTTPS_PROXY, NODE_USE_ENV_PROXY, CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK', () => {
-    const extra = { CLAUDE_CODE_API_BASE_URL: 'http://elsewhere.invalid', CLAUDE_CODE_HTTPS_PROXY: 'http://p.invalid', CLAUDE_CODE_PROXY_URL: 'http://p.invalid', GLOBAL_AGENT_HTTPS_PROXY: 'http://p.invalid', NODE_USE_ENV_PROXY: '1', CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK: '1' };
-    const env = gw.agentEnvironment(token, {}, extra);
-    for (const [k, v] of Object.entries(extra)) expect(env[k], k).toBe(v);
+  it('the third pass\'s RISK, closed in 4a63054 (rewritten by the fourth pass): names the SDK\'s CLI binary holds that look like other routes for its traffic are refused in extra (any name holding PROXY or ending in the word BASE_URL): CLAUDE_CODE_API_BASE_URL, CLAUDE_CODE_HTTPS_PROXY, CLAUDE_CODE_PROXY_URL, GLOBAL_AGENT_HTTPS_PROXY, NODE_USE_ENV_PROXY, in any case; DATABASE_URL and CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK (not a route) are still passed', () => {
+    for (const k of ['CLAUDE_CODE_API_BASE_URL', 'CLAUDE_CODE_HTTPS_PROXY', 'CLAUDE_CODE_PROXY_URL', 'GLOBAL_AGENT_HTTPS_PROXY', 'NODE_USE_ENV_PROXY', 'claude_code_api_base_url', 'BASE_URL']) {
+      expect(() => gw.agentEnvironment(token, {}, { [k]: 'http://elsewhere.invalid' }), k).toThrow();
+    }
+    const env = gw.agentEnvironment(token, {}, { DATABASE_URL: 'postgres://x.invalid/db', CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK: '1' });
+    expect([env.DATABASE_URL, env.CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK]).toEqual(['postgres://x.invalid/db', '1']);
   });
 });

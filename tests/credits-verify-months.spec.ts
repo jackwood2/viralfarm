@@ -4,7 +4,8 @@
 // FAULT tests fail now and show a row's current words broken. RISK tests pass: each records behaviour that breaks
 // no row's current words but that a reader of the row (or of the evidence it cites) would not expect. The rest pass
 // and record attacks that were refused. Re-judged after 68af603 in docs/verification/credits-gateway-2-2026-12-04.md
-// and after c503753 in docs/verification/credits-gateway-3-2026-12-04.md.
+// and after c503753 in docs/verification/credits-gateway-3-2026-12-04.md, and after 4a63054 in
+// docs/verification/credits-gateway-4-2026-12-04.md.
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { createLedgerTestDb, newCreator, project, key, env, CREDIT, sumOfEntries, entryCount, type LedgerTestDb } from './helpers/credits-db';
 import {
@@ -44,28 +45,35 @@ describe('credits: the month\'s turn (REQ-MON-14)', () => {
     expect(await balance(t.pool, creatorId)).toBe(700 * CREDIT);
   });
 
-  it('RISK: rollover and grantPlanCredits are still separate exports: called in the old order (next month\'s grant, then the turn), the turn trims the new grant too, as the balance stands (DECISIONS-PENDING 84); startBillingMonth, which the payment side must call, turns first and grants after', async () => {
-    // Re-judged in docs/verification/credits-gateway-3-2026-12-04.md: the earlier expectation (the cap applied to the
-    // balance before the next grant) was the old rule; the owner's rule is "as it stands", done by startBillingMonth.
+  it('the old order is refused since 4a63054: next month\'s grant before this month\'s turn throws out_of_order, and so does a turn of a month after a later month was granted, each writing nothing; startBillingMonth turns first and grants after (DECISIONS-PENDING 84)', async () => {
+    // Re-judged in docs/verification/credits-gateway-4-2026-12-04.md: the third pass recorded as a RISK that the old
+    // order trimmed the new grant. Refusing it is what REQ-MON-14 asks ("trimmed to the cap and then the new month's
+    // plan credits are added, as one operation"); the payment side's one operation is startBillingMonth.
     const { creatorId } = await newCreator(t.pool);
     await grantPlanCredits(t.pool, { creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env() });
-    await grantPlanCredits(t.pool, { creatorId, billingMonth: '2027-01', hasPaidPlan: true }, { env: env() });
-    const r = await rollover(t.pool, { creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env() });
-    expect(r.expiredMicroCredits).toBe(35_000 * CREDIT); // 40,000 held now, 5,000 kept: January's grant is trimmed
-    expect(await balance(t.pool, creatorId)).toBe(5_000 * CREDIT);
-    const other = await newCreator(t.pool);
-    await startBillingMonth(t.pool, { creatorId: other.creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env() });
-    await startBillingMonth(t.pool, { creatorId: other.creatorId, billingMonth: '2027-01', hasPaidPlan: true }, { env: env() });
-    expect(await balance(t.pool, other.creatorId)).toBe(25_000 * CREDIT); // 5,000 carried and January's 20,000
+    await expect(grantPlanCredits(t.pool, { creatorId, billingMonth: '2027-01', hasPaidPlan: true }, { env: env() })).rejects.toMatchObject({ code: 'out_of_order' });
+    expect(await entryCount(t.pool, creatorId)).toBe(1);
+    expect(await balance(t.pool, creatorId)).toBe(20_000 * CREDIT);
+    const r = await startBillingMonth(t.pool, { creatorId, billingMonth: '2027-01', hasPaidPlan: true }, { env: env() });
+    expect(r.turn?.expiredMicroCredits).toBe(15_000 * CREDIT);
+    expect(await balance(t.pool, creatorId)).toBe(25_000 * CREDIT); // 5,000 carried and January's 20,000
+    // the turn of a month already turned by a later start is a replay, not a refusal
+    expect((await rollover(t.pool, { creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env() })).duplicate).toBe(true);
+    expect(await balance(t.pool, creatorId)).toBe(25_000 * CREDIT);
   });
 
-  it('a turn trims plan credits as they stand, whichever month granted them: a grant two months on is counted (DECISIONS-PENDING 84)', async () => {
+  it('a turn of a month before one already granted is refused (out_of_order), writing nothing, whichever month granted it (a grant two months on); with nothing granted later the turn trims plan credits as they stand (DECISIONS-PENDING 84)', async () => {
     const { creatorId } = await newCreator(t.pool);
     await grantPlanCredits(t.pool, { creatorId, billingMonth: '2027-02', hasPaidPlan: true }, { env: env() });
-    const r = await rollover(t.pool, { creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env() });
+    await expect(rollover(t.pool, { creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env() })).rejects.toMatchObject({ code: 'out_of_order' });
+    expect(await entryCount(t.pool, creatorId)).toBe(1);
+    expect(await balance(t.pool, creatorId)).toBe(20_000 * CREDIT);
+    const other = await newCreator(t.pool);
+    await give(other.creatorId, 20_000 * CREDIT); // plan credits not from a grant (a team refund)
+    const r = await rollover(t.pool, { creatorId: other.creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env() });
     expect(r.expiredMicroCredits).toBe(15_000 * CREDIT);
-    expect(await balance(t.pool, creatorId)).toBe(5_000 * CREDIT);
-    expect((await rollover(t.pool, { creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env() })).duplicate).toBe(true);
+    expect(await balance(t.pool, other.creatorId)).toBe(5_000 * CREDIT);
+    expect((await rollover(t.pool, { creatorId: other.creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env() })).duplicate).toBe(true);
   });
 
   it('RISK: rollover trusts any entry under its key: a purchase keyed "rollover:<creator>:<month>" is returned as the turn, with a negative expiry, and nothing expires', async () => {

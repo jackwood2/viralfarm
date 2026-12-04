@@ -88,7 +88,9 @@ describe('credits third pass: a purchase\'s expiry at the edge (REQ-MON-14 as am
     expect(await balanceParts(t.pool, creatorId, { env: env() })).toMatchObject({ planMicroCredits: 20_000 * CREDIT, boughtMicroCredits: 30 * CREDIT, balanceMicroCredits: 20_030 * CREDIT });
   });
 
-  it('RISK: the expiry instant depends on the session\'s TimeZone (Postgres adds months on the local calendar): from a Pacific/Honolulu session a purchase made at 05:00 UTC on 1 March 2027 expires on 29 February 2028, a day before a UTC session says; from America/New_York some expire an hour early or late around daylight saving', async () => {
+  it('the expiry instant is on the UTC calendar since 4a63054, whatever the session\'s TimeZone: from Pacific/Honolulu a purchase made at 05:00 UTC on 1 March 2027 expires at 05:00 UTC on 1 March 2028, and from America/New_York one made 13 March 2027 12:00 UTC expires 13 March 2028 12:00 UTC; a sweep from such a session does not expire it a day early', async () => {
+    // Re-judged in docs/verification/credits-gateway-4-2026-12-04.md: the third pass's RISK (a day early from
+    // Honolulu, an hour off around daylight saving from New York) no longer describes the code.
     const { creatorId } = await newCreator(t.pool);
     await boughtAt(creatorId, 10 * CREDIT, new Date('2027-03-01T05:00:00Z'));
     const other = await newCreator(t.pool);
@@ -101,20 +103,20 @@ describe('credits third pass: a purchase\'s expiry at the edge (REQ-MON-14 as am
         await c.end();
       }
     };
-    expect(await at('UTC', creatorId)).toBe('2028-03-01T05:00:00.000Z');
-    expect(await at('Pacific/Honolulu', creatorId)).toBe('2028-02-29T05:00:00.000Z');
-    expect(await at('UTC', other.creatorId)).toBe('2028-03-13T12:00:00.000Z');
-    expect(await at('America/New_York', other.creatorId)).toBe('2028-03-13T11:00:00.000Z');
-    // and a sweep run from such a session expires it then
+    for (const tz of ['UTC', 'Pacific/Honolulu', 'America/New_York']) {
+      expect(await at(tz, creatorId), tz).toBe('2028-03-01T05:00:00.000Z');
+      expect(await at(tz, other.creatorId), tz).toBe('2028-03-13T12:00:00.000Z');
+    }
     const c = await t.connect({ timezone: 'Pacific/Honolulu' });
     try {
-      expect(await expirePurchases(c, { creatorId, now: new Date('2028-02-29T12:00:00Z') }, { env: env() })).toHaveLength(1);
+      expect(await expirePurchases(c, { creatorId, now: new Date('2028-02-29T12:00:00Z') }, { env: env() })).toEqual([]);
+      expect(await expirePurchases(c, { creatorId, now: new Date('2028-03-01T05:00:00Z') }, { env: env() })).toHaveLength(1);
     } finally {
       await c.end();
     }
   });
 
-  it('RISK: BOUGHT_CREDITS_MONTHS is not recorded per purchase: changing it re-dates every purchase already made (a purchase made 7 months ago under 12 expires at once when the setting becomes 6)', async () => {
+  it('RISK, narrowed in 4a63054: only a purchase with no months recorded on it follows BOUGHT_CREDITS_MONTHS as it is now (lib/credits and the insert trigger always record them; this fixture skips the trigger): a purchase made 7 months ago expires at once when the setting becomes 6', async () => {
     const { creatorId } = await newCreator(t.pool);
     await boughtAt(creatorId, 30 * CREDIT, new Date(Date.now() - 214 * DAY));
     expect(await expirePurchases(t.pool, { creatorId }, { env: env({ BOUGHT_CREDITS_MONTHS: '12' }) })).toEqual([]);
@@ -122,7 +124,7 @@ describe('credits third pass: a purchase\'s expiry at the edge (REQ-MON-14 as am
     expect(await balance(t.pool, creatorId)).toBe(0);
   });
 
-  it('FAULT (low): a purchase past its expiry still counts in the balance until something writes its expiry entry, and nothing scheduled does: a voice call is started on expired credits, and the sweep then leaves a deficit no model call made (REQ-MON-14 "each purchase expires", REQ-PROD-62 "not started unless the balance covers it")', async () => {
+  it('C3-2, closed in 4a63054 (was FAULT (low)): a purchase past its expiry no longer counts in the balance before something writes its expiry entry (it used to, and nothing scheduled the sweep): a voice call is started on expired credits, and the sweep then leaves a deficit no model call made (REQ-MON-14 "each purchase expires", REQ-PROD-62 "not started unless the balance covers it")', async () => {
     // lib/credits: "Until it runs, credits past their expiry still count in the balance, but nothing is drawn from
     // them". expireDuePurchases is "for the ops side to run on a timer (not yet in lib/ops' task list)"; the turn
     // runs it only when a plan payment arrives, so for a creator whose plan lapsed nothing ever expires a purchase.
@@ -352,7 +354,7 @@ describe('credits third pass: startBillingMonth and the trim (REQ-MON-12, 14; DE
 describe('credits third pass: calls left open, abandoned, and settled by hand (REQ-TECH-70, REQ-PROD-58)', () => {
   const USAGE = { model: 'claude-sonnet-5-5', inputTokens: 1000, outputTokens: 100, cacheReadInputTokens: 0, cacheWrite5mInputTokens: 0, cacheWrite1hInputTokens: 0 };
 
-  it('FAULT (medium): a call abandoned with its measured cost (its deduction failed every retry, about 2.6 s of database trouble) is never deducted: nothing retries it, and settleModelCallByHand refuses an abandoned call, so the provider is paid and the creator never charged (REQ-PROD-58 "absorbs no provider cost", REQ-TECH-70 "computes the call\'s cost and deducts it")', async () => {
+  it('C3-1, closed in 4a63054 (was FAULT (medium)): a call abandoned with its measured cost (its deduction failed every retry, about 2.6 s of database trouble) can be deducted: the team\'s settleModelCallByHand accepts it (and the charge-pending sweep takes it: credits-verify4-money); it used to be refused, so the provider is paid and the creator never charged (REQ-PROD-58 "absorbs no provider cost", REQ-TECH-70 "computes the call\'s cost and deducts it")', async () => {
     // The database is unreachable for 2.9 s from the moment the provider answers: closeCall fails at 0, 0.1, 0.6
     // and 2.6 s (closeRetryDelaysMs 100, 500, 2,000), abandonCall then lands at about 3.2 s with the measured cost.
     const real = t.pool;

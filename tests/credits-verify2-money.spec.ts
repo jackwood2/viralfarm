@@ -351,15 +351,21 @@ describe('credits second pass: the month\'s turn run late (REQ-MON-14)', () => {
     }
   });
 
-  it('F2, closed in c503753: a month turned late after the next one was turned expires nothing more (the excess is gone already)', async () => {
+  it('F2, closed: a month turned late after the next one was granted is refused since 4a63054 (out_of_order, nothing written), so no excess is expired twice; through startBillingMonth the same months, late and out of order, give the on-time result', async () => {
+    // Re-judged in docs/verification/credits-gateway-4-2026-12-04.md: the old order (grant, grant, late turn) is now
+    // refused at the second grant and at the late turn, which is REQ-MON-14's "trimmed ... and then the new month's
+    // plan credits are added, as one operation".
     const { creatorId } = await newCreator(t.pool);
     await grant(creatorId, '2026-10');
-    await grant(creatorId, '2026-11');
-    await turn(creatorId, '2026-11'); // 40,000 -> 5,000
-    await grant(creatorId, '2026-12'); // 25,000
-    const r = await turn(creatorId, '2026-10'); // as it stands: 25,000 -> 5,000 (December's grant is trimmed: see the RISK in credits-verify-months)
-    expect({ expired: r.expiredMicroCredits, balance: await balance(t.pool, creatorId) }).toEqual({ expired: 20_000 * CREDIT, balance: 5_000 * CREDIT });
-    // through startBillingMonth the same months give the on-time result
+    await expect(grant(creatorId, '2026-11')).rejects.toMatchObject({ code: 'out_of_order' });
+    await start(creatorId, '2026-11'); // turns October (20,000 -> 5,000), grants November: 25,000
+    await start(creatorId, '2026-12'); // 25,000 -> 5,000, then 20,000: 25,000
+    await expect(turn(creatorId, '2026-10')).resolves.toMatchObject({ duplicate: true }); // turned already: a replay
+    expect(await balance(t.pool, creatorId)).toBe(25_000 * CREDIT);
+    const g = await newCreator(t.pool);
+    await grant(g.creatorId, '2026-12');
+    await expect(turn(g.creatorId, '2026-10')).rejects.toMatchObject({ code: 'out_of_order' }); // a later month granted
+    expect(await balance(t.pool, g.creatorId)).toBe(20_000 * CREDIT);
     const other = await newCreator(t.pool);
     await start(other.creatorId, '2026-10');
     await start(other.creatorId, '2026-12');

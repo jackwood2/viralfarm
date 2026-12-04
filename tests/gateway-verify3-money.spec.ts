@@ -65,7 +65,7 @@ function readingClient(gurl: string, token: string, b: string, pauseMs: number, 
 }
 
 describe('gateway third pass: one request can kill the gateway', () => {
-  it('FAULT (medium): one request body of nested arrays (57 MiB, under the 64 MiB request limit) runs the gateway out of heap at Node\'s default 4 GiB: the duplicate-key scan keeps a frame and a path string per level on top of JSON.parse\'s result; the gateway dies and another creator\'s call in flight is cut and left open, paid and never deducted. The same request was survived before c503753', async () => {
+  it('G3-1, closed in 4a63054 (was FAULT (medium); retitled by the fourth pass, assertions unchanged; the scan now refuses nesting past 64 levels before JSON.parse, but see the fourth pass\'s held-uploads FAULT): one request body of nested arrays (57 MiB, under the 64 MiB request limit) runs the gateway out of heap at Node\'s default 4 GiB: the duplicate-key scan keeps a frame and a path string per level on top of JSON.parse\'s result; the gateway dies and another creator\'s call in flight is cut and left open, paid and never deducted. The same request was survived before c503753', async () => {
     // REQ-PROD-58 (ViralFarm absorbs no provider cost), REQ-TECH-70 (a call is measured and charged when its reply has
     // been read). The request costs its sender nothing (it is never forwarded before the crash) and can be repeated.
     // Measured: JSON.parse of it, 9 s and 1.7 GB of heap; json.ts's duplicateKey on it, 8.6 s and a further 4.4 GB.
@@ -102,7 +102,7 @@ describe('gateway third pass: one request can kill the gateway', () => {
 });
 
 describe('gateway third pass: slow and stalled clients (F1 as fixed)', () => {
-  it('FAULT (medium): one creator\'s stalled connections hold the shared client buffer full for as long as they stay open (bytes never taken stay counted; there is no write deadline), and then another creator\'s streamed reply is cut mid-way and charged in full', async () => {
+  it('G3-2, closed in 4a63054 (was FAULT (medium); rewritten by the fourth pass: the old precondition, more than 3 MiB still held a second after the calls settled, no longer arises, since a dropped client\'s bytes leave the count; on this machine a 3 MiB reply leaves almost nothing waiting in the gateway, so the bounds themselves are attacked in gateway-verify4-money): one creator\'s 20 stalled connections hold no more than clientBufferTotalBytes, and another creator\'s streamed reply then passes whole and is charged once', async () => {
     // REQ-TECH-72: the gateway passes a streamed reply through as it arrives. Here a second creator's reply is dropped
     // because of the first creator's connections, and the second creator is charged for a reply their agent never
     // received (the CLI has a non-streaming fallback, so its likely next step is to send the request again, billed
@@ -118,10 +118,10 @@ describe('gateway third pass: slow and stalled clients (F1 as fixed)', () => {
     try {
       while (c.list().filter((x) => x.state !== 'open').length < 20) await sleep(50);
       await g.settled();
-      const held = g.stats().clientBufferedBytes;
+      expect(g.stats().clientBufferedBytes).toBeLessThanOrEqual(4 * 1048576);
       await sleep(1000);
-      expect(g.stats().clientBufferedBytes, 'still held a second after every one of those calls was settled').toBe(held);
-      expect(held).toBeGreaterThan(3 * 1048576);
+      expect(g.stats().clientBufferedBytes).toBeLessThanOrEqual(4 * 1048576);
+      expect(g.stats().peakClientBufferedBytes).toBeLessThanOrEqual(4 * 1048576 + 65536);
       const r = await readingClient(gurl, a, bodyOf(3), 200);
       await g.settled();
       expect(c.list().filter((x) => x.creatorId === 'alice').map((x) => [x.state, x.costUsdMicros])).toEqual([['closed', 3000]]);
