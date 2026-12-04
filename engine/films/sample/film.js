@@ -10,8 +10,8 @@ export async function build(E) {
   const T_RISE = 2.45, T_LAND = 4.95, TOUCH = words.at('car'), END = words.end + 0.6;
 
   const scene = new THREE.Scene();
-  const cam = new THREE.PerspectiveCamera(40, E.W / E.H, 0.1, 3000);
-  const look = (p, q, fov) => { cam.position.copy(p); cam.up.set(0, 1, 0); cam.lookAt(q); cam.fov = fov; cam.updateProjectionMatrix(); };
+  const cam = E.camera(40, 0.1, 3000);
+  const look = (p, q, fov) => E.look(cam, p, q, fov);
 
   // ---------- the place: one street of buildings, a road, parked cars, a blue sky down to the horizon ----------
   scene.add(E.skyDome([[-1, '#cfe9f7'], [0, '#bfe4f8'], [0.15, '#7cc0ee'], [0.6, '#3f93e0'], [1, '#2f7fd6']]));

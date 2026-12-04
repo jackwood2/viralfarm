@@ -56,9 +56,11 @@ export function launchOptions(mode = process.env.ENGINE_BROWSER || 'chrome') {
  * Opens `/engine/index.html?film=<film>` and waits until the page says it is ready.
  * Fails at once, with the page's own message, if the page reports an error, throws, or asks for a file
  * the server does not have; fails after `timeout` ms if it simply never becomes ready.
+ * `onPage(page, base)`, if given, runs after the page is made and before it loads anything (the render
+ * pipeline, worker/, uses it to refuse requests outside the job's folder and the engine).
  * Returns { page, browser, base, renderer, requests, failed, close }.
  */
-export async function openPage({ film = '/engine/films/sample/film.js', root = repoRoot, mode, timeout = 60_000, log = null } = {}) {
+export async function openPage({ film = '/engine/films/sample/film.js', root = repoRoot, mode, timeout = 60_000, log = null, onPage = null } = {}) {
   const { server, base } = await serve(root);
   let browser;
   try {
@@ -85,6 +87,7 @@ export async function openPage({ film = '/engine/films/sample/film.js', root = r
       if (m.type() === 'error' && m.text().startsWith('[engine]')) reject(new Error(m.text()));
       if (log && (m.type() === 'error' || m.type() === 'warning')) log(`[${m.type()}] ${m.text()}`);
     });
+    if (onPage) await onPage(page, base);
     await page.goto(`${base}/engine/index.html?film=${encodeURIComponent(film)}`);
     const ready = page.waitForFunction('window.ready === true || !!window.engineError', null, { timeout, polling: 100 })
       .then(() => page.evaluate(() => window.engineError || null))

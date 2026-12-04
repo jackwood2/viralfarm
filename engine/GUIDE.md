@@ -1,101 +1,144 @@
 # Writing a short against this engine
 
-You are writing one film: a module `film.js` that exports `async function build(E)` and returns
-`{ end, shots, pose(t), letter(t, L) }` (the contract is in `README.md`). `E` holds every part below.
-Start from `films/sample/film.js`, which uses most of them in 80 lines.
+You write one film: a folder with `film.js` and `words.json`, served under the repository root. The frame
+is 1080 × 1920 pixels; the world is in metres, +y up. Everything you need is on this page.
+
+## The whole contract, as a minimal complete film
+
+```js
+// film.js
+export async function build(E) {                       // E holds every helper below; E.THREE is three.js
+  const words = await E.loadWords(new URL('./words.json', import.meta.url));
+  const scene = new E.THREE.Scene();
+  const cam = E.camera(40);                            // vertical field of view in degrees
+  scene.add(E.skyDome([[-1, '#cfe9f7'], [0, '#bfe4f8'], [0.2, '#7cc0ee'], [1, '#2f7fd6']]));
+  scene.add(E.ground());
+  const me = E.setLayer(E.figure(1.8), E.LAYER.MID); scene.add(me); E.markThing(me, 'you');
+  const T2 = words.at('Up');                           // the second shot starts as "Up" is said
+  return {
+    end: words.end + 0.5,                              // the film's length in seconds
+    shots: [[0, 'hook'], [T2, 'rise']],                // [start time, name]: first at 0, in time order,
+                                                       // names unique; a shot ends where the next starts
+    pose(t) {                                          // set EVERYTHING for time t; never draw
+      const y = 2 + 11 * t;                            // already in the air on frame one
+      E.pose(me, E.mixPose(E.POSES.leap, E.POSES.float, E.seg(t, 0, 1.5)));
+      me.position.set(0, y, 0);
+      if (t < T2) E.look(cam, E.V(-4, y, 9), E.V(0, y + 1, 0), 40);
+      else E.look(cam, E.V(6, y + 4, 8), E.V(0, y + 1, 0), 40);
+      return { scene, camera: cam, mb: t < T2 ? 1 : 5, shutter: 1 / 60, bgBlur: 0, fgBlur: 0 };
+    },
+    letter(t, L) {                                     // optional: lettering over the picture
+      if (t < T2) L.hook(['WHAT IF ONE JUMP', 'CLEARED A TOWER?']);
+      L.caption(t, words, { yellow: new Set(['jump']) });
+    },
+  };
+}
+```
+
+`words.json` is the voice's timings, in the order spoken:
+`[{ "w": "You", "s": 0.05, "e": 0.26 }, { "w": "jump,", "s": 0.28, "e": 0.62 }, ...]` — `w` the word as
+written (punctuation allowed), `s` and `e` its start and end in seconds. `words.at('phrase')` is when a
+phrase starts, `words.atEnd('phrase')` when it ends, `words.end` when the last word ends. Phrases and the
+caption's yellow words are matched ignoring case and punctuation (`'car'` matches `car.`).
+
+`pose(t)` returns `{ scene, camera }` and optionally: `mb` (motion-blur sub-frames, 1 to 16; 1 = none),
+`shutter` (seconds the blur spans, e.g. 1/60), `bgBlur` / `fgBlur` / `midBlur` (pixels of blur on the
+background, foreground and middle layers; defaults 5, 20, 0), `grade` (this frame's look, below), `info`
+(anything you want reported back). The page checks all of this when it loads and stops with a message
+saying what is wrong and what the right shape is.
+
+Check a film: `node engine/tools/still.mjs --film /<folder>/film.js 0.5 3.0` writes stills to
+`out/stills/`; `node engine/tools/check.mjs --film /<folder>/film.js --things "you,the car"` checks the
+named things' framing and that frames do not depend on order.
 
 ## What makes a short hold attention
 
-1. **Frame one shows the idea already happening, big.** Not the moment before it, not a title over
-   an empty place: the hero mid-jump, the pet already giant. The first word is on frame one.
-2. **The hook is on screen in the first second**: `L.hook([line1, line2])` at the top, readable with
-   the sound off, gone by the end of the first shot. Captions run under it from the first word.
-3. **A new picture for every phrase** (three to six words): a cut, a new angle or a new event. Three
-   or more shots in the first eight seconds; something moves in the first second of every shot.
-4. **Fast pace, nothing still.** The camera always moves (a push, a crane, an orbit), easing but
-   never stopping. Neighbouring shots differ in size or angle. Use the 3D: move through depth.
-5. **What the words name is on screen, whole, inside the safe area while it is said.** Mark it
-   (`E.markThing(obj, 'the car')`) and check `renderAt(...).things`: `frac` near 1 and `safe` true from
-   the word's start. Keep the hero out of the caption band and the top band (`E.SAFE`).
-6. **Every change the words name happens on the subject, as it is said**: cue it with
-   `words.at('car')`, not a typed number, so a new voice take moves it.
+1. **Frame one shows the idea already happening, big**: the hero mid-jump, not before it. The first word
+   is on frame one.
+2. **The hook is on screen in the first second**: `L.hook([line1, line2])`, readable with the sound off,
+   gone by the end of the first shot. Captions run from the first word.
+3. **A new picture for every phrase** (three to six words): a cut, a new angle or a new event. Three or
+   more shots in the first eight seconds; something moves in the first second of every shot.
+4. **Fast pace, nothing still.** The camera always moves (push, crane, orbit), easing but never stopping.
+   Neighbouring shots differ in size or angle. Move through depth.
+5. **What the words name is on screen, whole, big enough and inside the safe area while it is said.**
+   Mark it (`E.markThing(obj, 'the car')`); `renderAt(...).things` then gives, per frame, `frac` (share
+   inside the frame), `box`, `size` (longer side in px), `safe`, `big` and `ok` (all three good). The safe
+   area `E.SAFE` is x 90 to 950, y 360 to 1330: below the hook and readout band (top 345 px), above the
+   caption band (from 1340) and the bottom fifth, clear of the platforms' buttons on the right. A thing
+   must be at least `E.MIN_SIZE` = 120 px on its longer side; a person the shot is about should be a
+   fifth of the frame's height (about 380 px) or more.
+6. **Every change the words name happens on the subject as it is said**: cue it with `words.at('car')`.
 7. **The biggest picture comes early**; the last shot is the biggest event, not the hero after it.
-8. **One readout** (a height, a count) counting live while it changes; one at a time on screen.
-9. **Colour that pops**: saturated walls and sky, no big grey or white areas. The grade adds a little.
+8. **One readout** counting live while it changes. **Colour that pops**: saturated walls and sky.
 
-## The parts (`E.…`)
+## The parts
 
-**Scene.** `E.skyDome(stops)` (a sky by height; never pass through grey-violet), `E.ground()`,
-`E.road(length, width, z)`, `E.buildings([[x, z, w, h, d, colour, kind], ...])` (thousands are cheap;
-kind 0 brick and shops, 1 glass tower, 2 old brick, 3 wooden), `E.car(colour)` (faces +x, roof height
-in `userData.roof`), `E.palm(h, seed)`, `E.instPlain(geometry, items)` for many small things.
-Shapes: `E.box`, `E.ball`, `E.cyl`, `E.placed(mesh, x, y, z)`; give light things a dark outline with
-`E.withEdges(group, width)`. Materials: `E.flat(lit, shade)` or `E.two(colour)` (two tones, never
-smooth shading), `E.plain(colour)`, `E.edge(width)`, `E.glow(material)` for lights. Units are metres.
+**Camera.** `E.camera(fov = 40, near = 0.1, far = 5000)` makes it; `E.look(cam, from, to, fov)` places
+it at point `from`, aims it at point `to` (both `E.V(x, y, z)`) and sets the field of view. Call
+`E.look` in every `pose(t)`. A tall frame is narrow: at 40° it is about 23° wide, so aim at the subject.
 
-**Layers.** Everything must be on a layer or it is not drawn: `E.setLayer(obj, E.LAYER.MID)`
-(sky helpers do it for you). `BG` is blurred and the only thing that glows, `MID` is the sharp world,
-`FG` is blurred near things at the frame's edge, `YOU` is the hero alone in front of a backdrop it
-never touches. Whatever the hero touches shares its layer (usually `MID`). `renderAt().offLayer`
-lists what you forgot.
+**Sky and ground.** `E.skyDome(stops)`: each stop is `[elevation, colour]`, elevation from -1 (straight
+down) through 0 (the horizon) to 1 (straight up), in rising order, at least two. Avoid going from blue to
+orange directly (it passes through grey-violet). `E.ground(size = 2000, lit, shade)`: flat at y = 0.
+`E.road(length, width, z, colour)`: runs along the x axis, centred on x = 0 and on the given z.
 
-**The figure.** `const me = E.figure(1.8)` (metres tall, faces +z). Every frame:
-`E.pose(me, E.POSES.leap)`, or blend `E.mixPose(E.POSES.float, E.POSES.flung, k)`, or move
-`E.runPose(distance / 2.4)` / `E.walkPose(distance / 1.5)`. Put feet on things with
-`E.standOn(me, point, yaw, pose)`: it solves contact so nothing floats or sinks. Poses: stand,
-startled, lookUp, crouch, leap, float, flung, land, pleased, shrug, reach, recoil. A pose is one clear
-line from head to foot, not symmetrical; the hero reacts with his body to every result.
+**City.** `E.buildings(list)`, one draw for thousands: each is `[x, z, width, height, depth, colour,
+kind]`, x and z the centre of its footprint, width along x, depth along z, standing on y = 0; kind 0
+masonry with shops, 1 glass tower, 2 old brick, 3 wooden house. `E.car(colour, kind = 'saloon')` ('taxi',
+'pickup'): 4.6 m long, faces +x, wheels on y = 0, roof height in `car.userData.roof`. `E.palm(height,
+seed)`. `E.instPlain(geometry, [[x, y, z, sx, sy, sz, colour, yaw], ...])` for many small things.
 
-**Time.** `const words = await E.loadWords(new URL('./words.json', import.meta.url))`;
-`words.at('phrase')` is when it starts, `words.atEnd('phrase')` when it ends. Easing:
-`E.seg(t, a, b)` (0 before a, 1 after b, smooth), `E.sm`, `E.mix(a, b, k)`, `E.pop` (overshoot and
-settle), `E.easeOut`, `E.clamp`.
+**Shapes** (centred on their origin; sizes in metres above 0): `E.box(width, height, depth, material)`,
+`E.ball(radius, material)`, `E.cyl(radiusTop, radiusBottom, height, material, sides = 16)` (upright; a
+coin is `E.cyl(0.25, 0.25, 0.05, m)` turned with `rotation.x = Math.PI / 2`), `E.placed(object, x, y, z)`.
+Materials: `E.two(colour)` (lit and shade tones from one colour), `E.flat(lit, shade)`, `E.plain(colour)`
+(unlit, for lights and small parts), `E.glow(material)` (adds light). Never smooth shading.
+`E.withEdges(group, width)` gives light things the dark outline; `width` is in the object's own units,
+about 1 to 3 % of its size (0.02 for a car, 0.005 for a coin). Too big a width is refused, and parts
+smaller than four widths get no outline (otherwise a small spinning part draws long stray arcs).
+Wrong arguments to any helper stop the page with a message naming the helper and the right form.
 
-**Camera and blur.** Set position, aim, fov and `updateProjectionMatrix()` in every `pose(t)`. For a
-fast move return `mb: 5, shutter: 1 / 60`: the frame becomes the average of five sub-frames. Return
-`grade: { sat, con, gLo, gHi, gAmt, ... }` to change the look of one shot (see `GRADE`).
+**Layers.** Everything must be on a layer or it is not drawn: `E.setLayer(obj, E.LAYER.MID)` after the
+object is built (sky, ground, road, buildings, cars and palms come on `MID` or `BG` already). `BG` is
+blurred and is the only layer that glows; `MID` is the sharp world; `FG` is blurred near things at the
+frame's edge; `YOU` is the hero alone in front of a backdrop it never touches. Whatever the hero touches
+shares its layer. `renderAt().offLayer` lists what you forgot.
 
-**Lettering.** In `letter(t, L)`: `L.hook(['WHAT IF ONE JUMP', 'CLEARED A TOWER?'], alpha)`,
-`L.caption(t, words, { yellow: new Set(['jump', 'car']) })` (the word being said, the key ones
-yellow), `L.readout('HEIGHT', '63 M', alpha)` (top band, after the hook has gone),
-`L.tag('CHEEK POUCHES', x, y)` (a label with a line to a point; get the point with
-`E.project(worldPoint, camera)`). Capitals, short.
+**The figure.** `E.figure(height)` in metres; it faces +z (turn it with `rotation.y`). Every frame:
+`E.pose(fig, pose)` with a pose from `E.POSES` (stand, startled, lookUp, crouch, leap, float, flung, land,
+pleased, shrug, reach, recoil), a blend `E.mixPose(a, b, k)`, or `E.runPose(distance / 2.4)` /
+`E.walkPose(distance / 1.5)`. A pose is `{ lean, tilt, head, turn, sway, drop, armL, armR, legL, legR }`,
+angles in degrees, each limb `[forward, out, bend]`. `E.standOn(fig, E.V(x, surfaceY, z), yaw, pose)`
+puts its lowest point on a surface: use it for feet on a floor, roof or car.
 
-```js
-// look(p, q, fov) is the sample's own four-line camera helper
-pose(t) {
-  const y = 2 + 11 * t;                          // already in the air on frame one
-  E.pose(me, E.mixPose(E.POSES.leap, E.POSES.float, E.seg(t, 0, 1.5)));
-  me.position.set(0, y, -2);
-  look(E.V(-5, y + 0.2, 10), E.V(0, y + 1, -2), 40);
-  return { scene, camera: cam, mb: 1, bgBlur: 0, fgBlur: 0 };
-},
-```
+**Time and easing.** `E.seg(t, a, b)` is 0 before a, 1 after b, smooth between; `E.lin` the same,
+straight; `E.mix(a, b, k)`; `E.sm`, `E.pop` (overshoot and settle), `E.easeOut`, `E.easeIn`, `E.clamp`.
+
+**Lettering**, in `letter(t, L)`: `L.hook(['LINE ONE', 'LINE TWO'], alpha)` at the top;
+`L.caption(t, words, { yellow: new Set([...]) })` the word being said, at y 1430; `L.readout('HEIGHT',
+'63 M', alpha)` in the top band once the hook is gone; `L.tag('THE CAR', x, y, dx, dy)` a label with a
+line to a screen point, from `E.project(worldPoint, cam)` (returns `[x, y, depth]`). Short capitals.
+
+**Look.** Return `grade: { ... }` from `pose` to change one shot: `sat` (1.25), `con` (1.1), `vig` (0.3),
+`grain`, `glow`, `tint` + `tintAmt`, `dim`, `lift`, `gLo` + `gHi` + `gAmt` (shadows and highlights towards
+two colours, e.g. a golden afternoon `{ gLo: '#3b2c46', gHi: '#ffe6bf', gAmt: 0.16 }`). It applies to that
+frame only.
 
 ## A frame depends only on t
 
-The page may draw frames in any order, in several browsers at once. So, inside `pose` and `letter`:
-
-- **Set everything, every frame**: every object's position, rotation, scale, visibility, pose, every
-  uniform or colour you ever change, the camera. Start `pose(t)` by putting back anything an earlier
-  shot changes (`car.scale.set(1, 1, 1)`), then let the current shot change it.
+Frames are drawn in any order, in several browsers at once. In `pose` and `letter`:
+- **Set everything, every frame**: positions, rotations, scales, visibility, poses, the camera, any
+  material value you change. Start `pose(t)` by putting back what any shot changes
+  (`car.scale.set(1, 1, 1)`), then let the current shot change it.
 - **No `Math.random()`, `Date.now()`, `performance.now()`**, no counters, no "previous position", no
-  physics stepped from the last frame. Compute positions from `t` directly (a fall is
-  `y0 - 4.9 * a * a`).
-- **Randomness is seeded**: `E.rnd(i)` gives the same number for the same `i`; for flicker use
-  `E.rnd(i + Math.floor(t * 30))`. `E.seeded(seed)` gives a stream, but only while building the scene
-  in `build`, never inside a frame.
-- **Don't leave canvas settings behind**: draw lettering only with `L`'s helpers, or wrap your own 2D
-  drawing in `o.save()` / `o.restore()`.
-
-The test `tests/engine-contract.spec.ts` draws frames fresh and after others and compares the pixels;
-run the same check on your film.
+  physics stepped from the last frame: compute from `t` (a fall is `y0 - 4.9 * a * a`).
+- **Seeded randomness**: `E.rnd(i)` gives the same number in 0..1 for the same `i`; for flicker use
+  `E.rnd(i + Math.floor(t * 30))`. `E.seeded(seed)` returns a generator for use in `build` only.
 
 ## What is expensive
 
-Inside the render container frames are drawn in software: a heavy frame with motion blur took about
-12 seconds on two cores in our benchmark, against under a second on a graphics card. Cost grows with: the number of motion-blur sub-frames (`mb` multiplies the whole frame; use it
-only on fast moves); blur on `BG`/`FG`/`midBlur` (each a full-screen pass); the fragment work of
-large surfaces close to the camera; many separate meshes (use `E.buildings` / `E.instPlain`, one draw
-for thousands); huge vertex counts on things marked with `markThing` (sampled, but built once).
-Lettering and the scene's JavaScript are cheap by comparison.
+In the render container frames are drawn in software: a heavy frame with motion blur took about 12 s on
+two cores, against under a second on a graphics card. Cost grows with `mb` (it multiplies the whole frame:
+use it only on fast moves), blur passes (`bgBlur`, `fgBlur`, `midBlur`), large surfaces close to the
+camera, and many separate meshes (use `E.buildings` / `E.instPlain`). Lettering is cheap.

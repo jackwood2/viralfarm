@@ -8,6 +8,10 @@ import * as THREE from 'three';
 // band at the top (to y 345), above the caption band (from y 1340) and the bottom fifth, clear of the
 // platforms' like/comment/share buttons on the right and a 5% margin on the left.
 export const SAFE = { x0: 90, y0: 360, x1: 950, y1: 1330 };
+// The smallest a named thing may be on screen and still count as shown: its box at least this many pixels
+// on its longer side (about a sixteenth of the frame's height). A person the shot is about should be bigger
+// still, about a fifth of the height (380 px) or more.
+export const MIN_SIZE = 120;
 
 export function makeThings(W, H) {
   const list = [];
@@ -15,8 +19,12 @@ export function makeThings(W, H) {
   const v = new THREE.Vector3();
   return {
     /** Marks obj (a mesh or group) under a name. */
-    mark(obj, name) { obj.userData.thing = name; if (!list.includes(obj)) list.push(obj); return obj; },
-    /** [{ name, frac, box: [x0, y0, x1, y1], safe }] for every marked thing that is in `scene` and visible. */
+    mark(obj, name) { if (!(obj && obj.isObject3D) || typeof name !== 'string' || !name) throw new Error(`E.markThing(object, name): object must be a mesh or group and name a text such as 'the car', not ${obj && obj.type}, ${JSON.stringify(name)}`); obj.userData.thing = name; if (!list.includes(obj)) list.push(obj); return obj; },
+    /**
+     * [{ name, frac, box: [x0, y0, x1, y1] | null, size, safe, big, ok }] for every marked thing in `scene` and visible.
+     * frac: share of its points inside the frame; size: its box's longer side in pixels; safe: the box is inside
+     * SAFE; big: size >= MIN_SIZE; ok: shown properly (frac >= 0.9, safe and big).
+     */
     measure(scene, camera) {
       const out = [];
       for (const ob of list) {
@@ -39,8 +47,9 @@ export function makeThings(W, H) {
           }
         }
         if (!n) continue;
-        const box = inside ? bx.map(Math.round) : null;
-        out.push({ name: ob.userData.thing, frac: +(inside / n).toFixed(2), box, safe: !!box && box[0] >= SAFE.x0 && box[1] >= SAFE.y0 && box[2] <= SAFE.x1 && box[3] <= SAFE.y1 });
+        const box = inside ? bx.map(Math.round) : null, frac = +(inside / n).toFixed(2), size = box ? Math.max(box[2] - box[0], box[3] - box[1]) : 0;
+        const safe = !!box && box[0] >= SAFE.x0 && box[1] >= SAFE.y0 && box[2] <= SAFE.x1 && box[3] <= SAFE.y1, big = size >= MIN_SIZE;
+        out.push({ name: ob.userData.thing, frac, box, size, safe, big, ok: frac >= 0.9 && safe && big });
       }
       return out;
     },

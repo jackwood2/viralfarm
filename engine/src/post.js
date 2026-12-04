@@ -17,7 +17,7 @@ export function setLayer(obj, n) { obj.traverse((o) => o.layers.set(n)); return 
  * dim: overall brightness; lift: gamma lift of the darks; gLo/gHi/gAmt: a two-colour grade (shadows to
  * gLo, highlights to gHi), e.g. a golden late afternoon.
  */
-export const GRADE = { sat: 1.25, con: 1.1, vig: 0.3, grain: 0.028, glow: 0.4, tint: '#2a22a0', tintAmt: 0, dim: 1, lift: 0, gLo: '#000000', gHi: '#ffffff', gAmt: 0 };
+export const GRADE = Object.freeze({ sat: 1.25, con: 1.1, vig: 0.3, grain: 0.028, glow: 0.4, tint: '#2a22a0', tintAmt: 0, dim: 1, lift: 0, gLo: '#000000', gHi: '#ffffff', gAmt: 0 });
 
 export function makePost(renderer, W, H) {
   const rt = (w = W, h = H, samples = 4) => new THREE.WebGLRenderTarget(w, h, { samples, depthBuffer: true, type: THREE.HalfFloatType });
@@ -26,7 +26,9 @@ export function makePost(renderer, W, H) {
   const m1 = h2(), m2 = h2(), a = h2(), b = h2(), c = h2(), d = h2(), e = h4(), f = h4();
   const cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1), quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2)), scene = new THREE.Scene(); scene.add(quad);
   const vs = `varying vec2 uv_; void main(){ uv_ = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`;
-  // a 9-tap Gaussian along `dir`, run across and then down
+  // A Gaussian along `dir` (7 linearly filtered samples covering 13 pixels), run across and then down.
+  // Offsets and weights are those of blur13 from glsl-fast-gaussian-blur, Copyright (c) 2015 Jam3, MIT licence:
+  // see engine/THIRD-PARTY.md for the notice.
   const blurM = new THREE.ShaderMaterial({ uniforms: { t: { value: null }, dir: { value: new THREE.Vector2() } }, vertexShader: vs,
     fragmentShader: `uniform sampler2D t; uniform vec2 dir; varying vec2 uv_; void main(){ vec4 s = texture2D(t, uv_) * 0.1964825501511404;
       s += (texture2D(t, uv_ + dir * 1.411764705882353) + texture2D(t, uv_ - dir * 1.411764705882353)) * 0.2969069646728344;
@@ -51,7 +53,8 @@ export function makePost(renderer, W, H) {
   const pass = (mat, target) => { quad.material = mat; renderer.setRenderTarget(target); renderer.render(scene, cam); };
   const blur = (src, tmp, dst, px, iters = 1) => { let s = src; for (let i = 0; i < iters; i++) { blurM.uniforms.t.value = s.texture; blurM.uniforms.dir.value.set(px / 5.2 / W, 0); pass(blurM, tmp); blurM.uniforms.t.value = tmp.texture; blurM.uniforms.dir.value.set(0, px / 5.2 / H); pass(blurM, dst); s = dst; } return dst; };
   const clear = new THREE.Color(0, 0, 0);
-  const setGrade = (g) => { const v = { ...GRADE, ...g };
+  const setGrade = (g) => { for (const k of Object.keys(g)) if (!(k in GRADE)) throw new Error(`grade: unknown setting "${k}"; the settings are ${Object.keys(GRADE).join(', ')}`);
+    const v = { ...GRADE, ...g };
     U.glowAmt.value = v.glow; U.vig.value = v.vig; U.grain.value = v.grain; U.sat.value = v.sat; U.con.value = v.con; U.tint.value.set(v.tint); U.tintAmt.value = v.tintAmt;
     U.dim.value = v.dim; U.lift.value = v.lift; U.gLo.value.set(v.gLo); U.gHi.value.set(v.gHi); U.gAmt.value = v.gAmt; };
   return {

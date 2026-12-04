@@ -3,6 +3,7 @@
 // It faces +z; turn it with rotation.y. figure(height) scales it to metres.
 import * as THREE from 'three';
 import { flat, edge, plain } from './mat.js';
+import { need, isNum, isPos, show } from './check.js';
 
 const INK = '#0b0a10';
 
@@ -33,7 +34,7 @@ export function makeFigure({ lit = '#f6f3ec', shade = '#b7c4e6' } = {}) {
 }
 
 /** A figure `height` metres tall. */
-export function figure(height = 1.8, opts) { const f = makeFigure(opts); f.scale.setScalar(height / 5); return f; }
+export function figure(height = 1.8, opts) { need(isPos(height), 'E.figure(height)', `height in metres above 0, not ${show(height)}`); const f = makeFigure(opts); f.scale.setScalar(height / 5); return f; }
 
 // A pose is a few angles in degrees. lean: forward bend at the waist; tilt: head to the side; head: nod
 // (negative looks up); turn: head turn; sway: waist to the side; drop: hips lowered (in H).
@@ -55,7 +56,13 @@ export const POSES = {
 
 const D = Math.PI / 180;
 /** Sets every joint from a pose. Call it every frame for every figure on screen. */
+const LIMB = (v) => Array.isArray(v) && v.length === 3 && v.every(isNum);
 export function pose(fig, p) {
+  const sig = 'E.pose(figure, pose)';
+  need(fig && fig.userData && fig.userData.J, sig, 'the first argument must come from E.figure()');
+  need(p && typeof p === 'object', sig, `the pose must be an object such as E.POSES.stand, not ${show(p)}`);
+  for (const k of ['armL', 'armR', 'legL', 'legR']) need(LIMB(p[k]), sig, `${k} must be [forward, out, bend] in degrees, not ${show(p[k])} (start from an E.POSES entry)`);
+  for (const k of ['lean', 'tilt', 'head', 'turn', 'sway', 'drop']) need(p[k] === undefined || isNum(p[k]), sig, `${k} must be a number, not ${show(p[k])}`);
   const J = fig.userData.J;
   J.root.position.y = 2.45 - (p.drop || 0);
   J.waist.rotation.set((p.lean || 0) * D, 0, (p.sway || 0) * D);
@@ -101,6 +108,7 @@ const _box = new THREE.Box3();
  * Use it for feet on a floor, a roof or a car: contact is solved, not guessed.
  */
 export function standOn(fig, p, yaw, pz) {
+  need(p && p.isVector3 && isNum(yaw), 'E.standOn(figure, point, yaw, pose)', `point must be E.V(x, y, z) (y: the surface's height) and yaw a number in radians, not ${show(p)}, ${show(yaw)}`);
   fig.visible = true; fig.position.set(0, 0, 0); fig.rotation.set(0, yaw, 0); pose(fig, pz); fig.updateMatrixWorld(true);
   _box.setFromObject(fig); fig.position.set(p.x, p.y - _box.min.y, p.z); fig.updateMatrixWorld(true); return fig;
 }

@@ -7,12 +7,19 @@ const bare = (w) => w.replace(/[^A-Za-z0-9']/g, '').toLowerCase();
 export async function loadWords(url) {
   const res = await fetch(url);
   if (!res.ok) throw new Error(`missing word timings: ${url} (${res.status})`);
-  const list = await res.json();
-  if (!Array.isArray(list) || !list.length || list.some((x) => typeof x.w !== 'string' || !(x.s <= x.e))) throw new Error(`bad word timings in ${url}: want [{ w, s, e }, ...]`);
-  return makeWords(list);
+  let list; try { list = JSON.parse(await res.text()); } catch (e) { throw new Error(`${url}: not valid JSON (${e.message})`); }
+  return makeWords(list, String(url));
 }
 
-export function makeWords(list) {
+const FORMAT = 'want a JSON list of words in the order spoken: [{ "w": "You", "s": 0.05, "e": 0.26 }, ...] (w: the word as written, punctuation allowed; s, e: its start and end in seconds)';
+export function makeWords(list, where = 'word timings') {
+  if (!Array.isArray(list) || !list.length) throw new Error(`${where}: ${FORMAT}`);
+  list.forEach((x, i) => {
+    const bad = (why) => { throw new Error(`${where}: word ${i} (${JSON.stringify(x)}) ${why}; ${FORMAT}`); };
+    if (!x || typeof x.w !== 'string' || !x.w.trim()) bad('has no text in "w"');
+    if (!Number.isFinite(x.s) || !Number.isFinite(x.e) || x.s < 0 || x.e < x.s) bad('needs numbers "s" >= 0 and "e" >= "s"');
+    if (i && x.s < list[i - 1].s) bad('starts before the word before it');
+  });
   const B = list.map((w) => bare(w.w));
   // the index of the nth occurrence of a phrase; throws if it is not in the take, so a changed script shows at once
   function find(phrase, nth = 0) {

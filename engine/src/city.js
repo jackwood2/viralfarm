@@ -6,6 +6,7 @@ import { plain, two } from './mat.js';
 import { LAYER, setLayer } from './post.js';
 import { withEdges } from './world.js';
 import { rnd } from './math.js';
+import { need, isNum, isPos, isColour, show } from './check.js';
 
 const V = (x, y, z) => new THREE.Vector3(x, y, z);
 const KEYDIR = V(0.5, 0.45, -0.75).normalize();
@@ -56,6 +57,10 @@ export function buildingMaterial({ fog = null } = {}) {
  * Returns the mesh; mesh.userData.height(i, h) changes one building's height (set it every frame if animated).
  */
 export function buildings(list, mat = buildingMaterial()) {
+  const sig = 'E.buildings([[x, z, width, height, depth, colour, kind], ...])';
+  need(Array.isArray(list), sig, `give a list of buildings, not ${show(list)}`);
+  list.forEach((b, i) => need(Array.isArray(b) && b.length >= 6 && isNum(b[0]) && isNum(b[1]) && isPos(b[2]) && isPos(b[3]) && isPos(b[4]) && isColour(b[5]) && (b[6] === undefined || [0, 1, 2, 3].includes(b[6])), sig,
+    `building ${i} is ${show(b)}; each is [x, z of its centre on the ground, width along x, height, depth along z (metres above 0), colour, kind 0 to 3 (optional)]`));
   const geo = new THREE.BoxGeometry(1, 1, 1).translate(0, 0.5, 0), n = Math.max(1, list.length);
   const kind = new Float32Array(n); list.forEach((b, i) => { kind[i] = b[6] || 0; });
   geo.setAttribute('aKind', new THREE.InstancedBufferAttribute(kind, 1));
@@ -69,6 +74,9 @@ export function buildings(list, mat = buildingMaterial()) {
 
 /** Many simple things in two tones in one draw (posts, bins, trees): items are [x, y, z, sx, sy, sz, colour, yaw]. */
 export function instPlain(geo, items) {
+  const sig = 'E.instPlain(geometry, [[x, y, z, sx, sy, sz, colour, yaw], ...])';
+  need(geo && geo.isBufferGeometry, sig, 'the first argument must be a three geometry, e.g. new E.THREE.BoxGeometry(1, 1, 1)');
+  need(Array.isArray(items) && items.every((it) => Array.isArray(it) && it.length >= 7 && it.slice(0, 6).every(isNum) && isColour(it[6])), sig, 'each item is [x, y, z, scale x, scale y, scale z, colour, yaw in radians (optional)]');
   const mat = new THREE.ShaderMaterial({ uniforms: { keyDir: { value: KEYDIR } }, vertexShader: `varying vec3 vN; varying vec3 vC; void main(){ vN = normalize(mat3(modelMatrix) * mat3(instanceMatrix) * normal); vC = instanceColor; gl_Position = projectionMatrix * viewMatrix * modelMatrix * instanceMatrix * vec4(position, 1.0); }`,
     fragmentShader: `uniform vec3 keyDir; varying vec3 vN; varying vec3 vC; void main(){ float d = dot(normalize(vN), keyDir); gl_FragColor = vec4(vC * (d > 0.0 ? 1.0 : 0.72), 1.0); }` });
   const m = new THREE.InstancedMesh(geo, mat, Math.max(1, items.length)); m.frustumCulled = false; const m4 = new THREE.Matrix4(), q = new THREE.Quaternion(), e = new THREE.Euler(), col = new THREE.Color();
@@ -91,6 +99,7 @@ const arch = (r, x, y, z, s) => { const a = new THREE.Mesh(new THREE.CircleGeome
  * 'taxi' or 'pickup'. To flatten it (something lands on it), scale it in y about its wheels.
  */
 export function car(col, kind = 'saloon') {
+  need(isColour(col) && ['saloon', 'taxi', 'pickup'].includes(kind), "E.car(colour, kind)", `colour such as '#e23b33' and kind 'saloon', 'taxi' or 'pickup'; not ${show([col, kind])}`);
   const g = new THREE.Group(), m = two(col, 0.74), W_ = 1.84, pick = kind === 'pickup', taxi = kind === 'taxi', L2 = pick ? 2.7 : taxi ? 2.6 : 2.3;
   g.add(prof([[-L2, 0.32], [L2, 0.32], [L2, 0.72], [L2 - 0.22, 0.9], [0.95, 0.99], [-L2 + 0.7, 1.0], [-L2 + 0.05, 0.95], [-L2, 0.7]], W_, m));
   const cab = pick ? [[1.0, 0.98], [0.5, 1.62], [-0.55, 1.62], [-0.7, 0.98]] : taxi ? [[1.05, 0.98], [0.55, 1.52], [-1.05, 1.52], [-1.5, 0.98]] : [[1.0, 0.98], [0.3, 1.46], [-0.85, 1.46], [-1.55, 0.98]];
@@ -111,6 +120,7 @@ export function car(col, kind = 'saloon') {
 
 /** A palm about h metres tall: a curved ringed trunk and a crown of drooping fronds. seed varies its lean and fronds. */
 export function palm(h = 9, seed = 1) {
+  need(isPos(h) && isNum(seed), 'E.palm(height, seed)', `height in metres above 0 and a seed number, not ${show([h, seed])}`);
   const g = new THREE.Group(), trunkM = two('#b49a78', 0.72), ringM = plain('#8f7a5e'), lean = (rnd(seed) - 0.5) * 0.3, bend = 0.06 + 0.06 * rnd(seed * 2);
   const pts = []; for (let i = 0; i <= 10; i++) { const k = i / 10; pts.push(V(Math.sin(lean) * h * k + bend * h * k * k, h * k, 0)); }
   const curve = new THREE.CatmullRomCurve3(pts); g.add(new THREE.Mesh(new THREE.TubeGeometry(curve, 24, 0.2, 10, false), trunkM));

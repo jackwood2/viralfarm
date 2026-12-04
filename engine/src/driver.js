@@ -17,7 +17,8 @@ import { makeLetters, resetCanvas, INK, YEL, SANS } from './letters.js';
 import { loadWords, makeWords } from './words.js';
 import { box, ball, cyl, placed, withEdges, canvasTex, skyDome, ground, road } from './world.js';
 import { buildings, buildingMaterial, instPlain, car, palm } from './city.js';
-import { makeThings, project, SAFE } from './things.js';
+import { makeThings, project, SAFE, MIN_SIZE } from './things.js';
+import { checkFilm, checkPose, need, isPos, isNum } from './check.js';
 
 const W = 1080, H = 1920, FPS = 30;
 
@@ -43,8 +44,16 @@ async function start() {
   const accM = new THREE.ShaderMaterial({ uniforms: { t: { value: null }, w: { value: 1 } }, vertexShader: vsQ, fragmentShader: 'uniform sampler2D t; uniform float w; varying vec2 vUv; void main(){ gl_FragColor = vec4(texture2D(t, vUv).rgb * w, 1.0); }', blending: THREE.AdditiveBlending, depthTest: false, depthWrite: false, transparent: true });
   const copyM = new THREE.ShaderMaterial({ uniforms: { t: { value: null } }, vertexShader: vsQ, fragmentShader: 'uniform sampler2D t; varying vec2 vUv; void main(){ gl_FragColor = vec4(texture2D(t, vUv).rgb, 1.0); }', depthTest: false, depthWrite: false });
 
+  // a camera for the tall frame, and the one call that places and aims it (set it in every pose(t))
+  const camera = (fov = 40, near = 0.1, far = 5000) => { need(isPos(fov) && fov < 170, 'E.camera(fov, near, far)', `fov is the vertical field of view in degrees (e.g. 40), not ${fov}`); return new THREE.PerspectiveCamera(fov, W / H, near, far); };
+  const look = (cam, from, to, fov = cam && cam.fov) => {
+    need(cam && cam.isPerspectiveCamera, 'E.look(camera, from, to, fov)', 'camera must come from E.camera()');
+    need(from && from.isVector3 && to && to.isVector3, 'E.look(camera, from, to, fov)', 'from and to must be E.V(x, y, z) points: where the camera stands and the point it aims at');
+    need(isPos(fov) && fov < 170, 'E.look(camera, from, to, fov)', `fov must be degrees, not ${fov}`);
+    cam.position.copy(from); cam.up.set(0, 1, 0); cam.lookAt(to); cam.fov = fov; cam.updateProjectionMatrix(); cam.updateMatrixWorld(); return cam; };
+
   const E = {
-    THREE, W, H, FPS, LAYER, setLayer, GRADE, KEY, SAFE, ...M,
+    THREE, W, H, FPS, LAYER, MIN_SIZE, camera, look, setLayer, GRADE, KEY, SAFE, ...M,
     flat, two, edge, plain, glow,
     makeFigure, figure, pose, mixPose, POSES, runPose, walkPose, standOn,
     box, ball, cyl, placed, withEdges, canvasTex, skyDome, ground, road,
@@ -58,15 +67,14 @@ async function start() {
   const mod = await import(filmUrl);
   if (typeof mod.build !== 'function') throw new Error(`${filmUrl} must export async function build(E)`);
   const F = await mod.build(E);
-  if (!(F && F.end > 0 && Array.isArray(F.shots) && F.shots.length && typeof F.pose === 'function')) throw new Error(`${filmUrl}: build() must return { end, shots: [[t0, name], ...], pose(t), letter(t, L) }`);
-  const shots = [...F.shots].sort((a, b) => a[0] - b[0]);
-  if (shots[0][0] !== 0) throw new Error(`${filmUrl}: the first shot must start at t = 0`);
+  checkFilm(F, filmUrl);
+  const shots = F.shots.map(([t0, name]) => [t0, name]);
   await document.fonts.ready;
 
   const shotAt = (t) => { let s = shots[0]; for (const x of shots) if (t >= x[0]) s = x; return s[1]; };
   const poseAt = (t) => {
     const r = F.pose(t);
-    if (!r || !r.scene || !r.camera) throw new Error(`pose(${t}) must return { scene, camera, ... }`);
+    checkPose(r, t);
     r.camera.updateMatrixWorld();
     r.scene.traverse((ob) => { if (ob.userData.follow) ob.userData.follow(r.camera); });
     r.scene.updateMatrixWorld(true);
@@ -76,7 +84,7 @@ async function start() {
   const offLayer = (scene) => { const out = []; scene.traverse((ob) => { if ((ob.isMesh || ob.isPoints || ob.isLine || ob.isSprite) && ob.visible && !(ob.layers.mask & 0b11110)) out.push(ob.name || ob.type); }); return out; };
 
   window.renderAt = ({ t = 0, noDraw = false } = {}) => {
-    if (!Number.isFinite(t)) throw new Error('renderAt needs { t: seconds }');
+    need(isNum(t), 'renderAt', `needs { t: seconds }, not t = ${t}`);
     let r = poseAt(t);
     if (!noDraw) {
       resetCanvas(o); L.boxes.length = 0;

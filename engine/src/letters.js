@@ -28,6 +28,7 @@ export function makeLetters(o, W = 1080, H = 1920) {
 
   /** The hook: one or two big lines at the top, the second in yellow, on screen from frame one. */
   function hook(lines, alpha = 1) {
+    if (!Array.isArray(lines) || !lines.length || lines.length > 2 || !lines.every((x) => typeof x === 'string')) throw new Error(`L.hook(lines, alpha): lines is a list of one or two texts, e.g. ['WHAT IF ONE JUMP', 'CLEARED A TOWER?'], not ${JSON.stringify(lines)}`);
     if (alpha <= 0) return; o.save(); o.globalAlpha = alpha;
     lines.forEach((s, i) => { const size = s.length > 18 ? 64 : 76; txt(s, W / 2, 200 + i * 92, size, i ? YEL : '#fff', 'center', 0.06, 'hook'); });
     o.restore();
@@ -35,6 +36,7 @@ export function makeLetters(o, W = 1080, H = 1920) {
 
   /** The running readout at the top: a small label over a big yellow value. */
   function readout(label, value, alpha = 1, y = 170) {
+    if (typeof label !== 'string' || typeof value !== 'string') throw new Error(`L.readout(label, value, alpha): label and value are texts, e.g. L.readout('HEIGHT', '63 M'), not ${JSON.stringify([label, value])}`);
     if (alpha <= 0) return; o.save(); o.globalAlpha = alpha;
     txt(label, W / 2, y, 34, '#fff', 'center', 0.16, 'readout');
     txt(value, W / 2, y + 96, value.length > 12 ? 64 : 92, YEL, 'center', 0.06, 'readout');
@@ -46,13 +48,17 @@ export function makeLetters(o, W = 1080, H = 1920) {
    * lower-case words shown in yellow. Captions sit at y = 1430 so nothing sits in the bottom fifth.
    */
   function caption(t, words, { yellow = new Set(), y = 1430 } = {}) {
+    if (!words || typeof words.current !== 'function') throw new Error('L.caption(t, words, { yellow }): words must come from E.loadWords(url)');
+    // matched without punctuation or case: 'Car.' and 'car' both highlight "car."
+    const hi = new Set([...yellow].map((w) => words.bare(String(w))));
     const cur = words.current(t); if (!cur) return;
     const k = clamp((t - cur.s) / 0.08), word = cur.w.replace(/[.,:;!?"]/g, '').toUpperCase(), size = 84 * (0.86 + 0.14 * pop(k));
-    txt(word, W / 2, y, size, yellow.has(words.bare(cur.w)) ? YEL : '#fff', 'center', 0.08, 'caption');
+    txt(word, W / 2, y, size, hi.has(words.bare(cur.w)) ? YEL : '#fff', 'center', 0.08, 'caption');
   }
 
   /** A label with a line to the point it names (screen pixels px, py); the box never leaves the frame. */
   function tag(text, px, py, dx = 150, dy = -40, alpha = 1, colour = '#fff') {
+    if (typeof text !== 'string' || ![px, py, dx, dy].every(Number.isFinite)) throw new Error(`L.tag(text, x, y, dx, dy, alpha): text and the point's screen pixels (from E.project), not ${JSON.stringify([text, px, py])}`);
     if (alpha <= 0) return; o.save(); o.globalAlpha = alpha; o.font = `800 44px ${SANS}`; o.letterSpacing = '4px';
     const w = o.measureText(text).width + 44, ty = py + dy; let bx = px + dx - (dx < 0 ? w : 0);
     bx = Math.min(Math.max(bx, 54), W - 54 - w);

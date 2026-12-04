@@ -13,7 +13,8 @@ the contract the render pipeline and the tests rely on.
 | Path | What |
 |---|---|
 | `index.html` | The page: a WebGL canvas (`#c`) with a 2D lettering canvas (`#o`) over it. Loads three.js from `/node_modules/three/…`, so it must be served from the repository root. |
-| `src/driver.js` | Loads the film named in `?film=`, builds it, exposes the frame contract below, draws motion blur. |
+| `src/driver.js` | Loads the film named in `?film=`, builds it, validates it, exposes the frame contract below, draws motion blur; `E.camera`, `E.look`. |
+| `src/check.js` | Validation of the film contract and of every helper's arguments: a wrong argument stops the page with a message naming the right form. |
 | `src/post.js` | The finishing pass: depth layers drawn apart, near and far blurred, glow from lights only, grade, vignette, grain. `LAYER`, `setLayer`, `GRADE`. |
 | `src/mat.js` | Materials: `flat` (two tones), `two`, `edge` (the dark outline), `plain`, `glow`; the shared `KEY` light. |
 | `src/figure.js` | The stick figure: `figure`, `pose`, `mixPose`, `POSES`, `runPose`, `walkPose`, `standOn`. |
@@ -21,11 +22,14 @@ the contract the render pipeline and the tests rely on.
 | `src/city.js` | `buildings` (thousands in one draw, windows in the shader), `instPlain`, `car`, `palm`. |
 | `src/letters.js` | Lettering: `hook`, `caption`, `readout`, `tag`, `txt`; `resetCanvas`. |
 | `src/words.js` | The voice's clock from word timings: `at(phrase)`, `atEnd(phrase)`, `current(t)`. |
-| `src/things.js` | On-screen boxes of named things; `SAFE`. |
+| `src/things.js` | On-screen boxes of named things; `SAFE`, `MIN_SIZE`. |
 | `src/math.js` | Easing (`seg`, `sm`, `pop`…), `rnd` (seeded, order-free), `seeded` (build time only). |
 | `films/sample/` | A 7-second sample film (`film.js`) and its word timings (`words.json`, a fixture: there is no voice file). |
+| `films/contract/` | A 3-second test film, not a short: a ball on a known path (so a test can check the frame drawn for t shows the scene at t, to one frame) and a second shot that overrides the grade, uses motion blur and a tag (state a later frame must not inherit). |
 | `tools/page.mjs` | Opens a film's page in headless Chrome (`openPage`), takes a still (`still`), compares two PNGs (`diffPngs`); exported for `worker/`. |
 | `tools/still.mjs` | `node engine/tools/still.mjs [--film /engine/films/sample/film.js] [--out out/stills] 0.5 3.3` → PNGs. |
+| `tools/check.mjs` | `node engine/tools/check.mjs --film /path/film.js [--things "you,the car"]`: layers, framing of named things every 0.25 s, and four frames drawn fresh against mid-run. Exit 1 on a fault. |
+| `THIRD-PARTY.md` | Notices: the blur shader's constants (glsl-fast-gaussian-blur, MIT), three.js (MIT), playwright-core (Apache-2.0). |
 
 Tests: `tests/engine-contract.spec.ts` (`npm test`).
 
@@ -47,6 +51,12 @@ export async function build(E) {           // E: everything the engine offers (s
 }
 ```
 
+`end` is a number above 0; `shots` a non-empty list of `[start, name]` pairs, the first at 0, starts
+rising and below `end`, names non-empty and unique text; `pose` a function; `letter` a function or
+absent. The page checks this (and the word timings' format, and what `pose` returns) when it loads, and
+fails with a message saying what is wrong and what the right shape is, e.g. `shots[0]'s name is 0.5; the
+second item is the shot's name as text, e.g. [0, "rise"], not its end time`.
+
 `pose(t)` may be called several times per frame (once per motion-blur sub-frame, then at `t`); it must
 not draw. `mb` is the number of sub-frames averaged over `shutter` seconds (1 = no blur). `grade`
 overrides `GRADE` for this frame only. `info` is copied into `renderAt`'s result.
@@ -64,9 +74,11 @@ overrides `GRADE` for this frame only. `info` is copied into `renderAt`'s result
 | `window.engineRenderer` | The WebGL renderer string (tells a graphics card from SwiftShader). |
 
 `things` lists every object the film marked with `E.markThing(obj, name)` that is in the scene and
-visible: `{ name, frac, box: [x0, y0, x1, y1] | null, safe }`; `frac` is the share of its points inside
-the frame, `safe` whether its box lies inside `SAFE` (x 90–950, y 360–1330: clear of the hook and
-readout band, the caption band, the bottom fifth and the platforms' buttons on the right). `letters` is
+visible: `{ name, frac, box: [x0, y0, x1, y1] | null, size, safe, big, ok }`; `frac` is the share of its
+points inside the frame, `size` the box's longer side in pixels, `safe` whether the box lies inside
+`SAFE` (x 90–950, y 360–1330: clear of the hook and readout band, the caption band, the bottom fifth and
+the platforms' buttons on the right), `big` whether `size` is at least `MIN_SIZE` (120 px), and `ok`
+whether it is shown properly (`frac` ≥ 0.9, `safe` and `big`). `letters` is
 the lettering drawn this frame with its boxes. `offLayer` names visible meshes not on an engine layer
 (they are never drawn; it should be empty).
 
@@ -75,7 +87,7 @@ frames give the same pixels; the render pipeline splits a film into chunks drawn
 and relies on it. That means: no state carried between frames, no `Math.random()`, no clock
 (`Date`, `performance.now`), and every value set in `pose(t)` and `letter(t)` every time. The driver
 also puts back what it owns before each frame: the 2D canvas is fully reset, and the grade starts
-from `GRADE`.
+from `GRADE` (which is frozen, and an unknown grade setting is refused).
 
 Why the canvas reset: in the film this engine came from, a hint on the left-hand scale was drawn
 differently depending on which frames came before. The caption's lettering set the canvas's letter
@@ -86,6 +98,12 @@ page and the same frame drawn after the 1.5 s before it differed in 843 pixels a
 others, every one inside the scale (x 72–171). Here every lettering helper saves and restores, the driver
 resets the canvas before each frame, and the test draws frames both ways and compares (put the leak
 back and it fails on exactly that glyph).
+
+What the contract test proves, and how that was checked: it was run against broken copies of the engine
+(2026-12-04, under the ignored `tmp/`). It goes red for an engine that draws only once a second (on the
+no-draw data, and, when only the drawing is broken, on the drawn ball being 113.6 px from where its path
+puts it), for a page that opens a WebSocket to an outside host (`wss://example.com/leak` reported), and
+for a grade carried from one shot into later frames (2,040,441 px differ); an unbroken copy passes.
 
 ## Running it
 
