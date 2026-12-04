@@ -81,6 +81,7 @@ table's Status column until you've seen it pass yourself.
 | `REQ-PROD-67` | `tests/req-prod-67.spec.*` — marks with a time, a verdict, a region, a note and a reference picture reach the agent unchanged, with the frame at each marked time | planned |
 | `REQ-PROD-68` | `tests/req-prod-68.spec.*` — each input is screened by one charged model call before the agent sees it; a harmful input never reaches the agent and the creator sees why; an input naming a brand is passed | planned |
 | `REQ-PROD-69` | `tests/req-prod-69.spec.*` — after three versions a project's storage holds three versions of the code, one video file, the voice audio, the conversation's record and references within both limits; an oversized picture is reduced and one past the count is refused; an earlier version renders again from its code | planned |
+| `REQ-PROD-70` | `tests/req-prod-70.spec.*` — every tool reply carries the balance and the step's cost; below `LOW_CREDITS_THRESHOLD` it also carries the stop-quickly notice and above it does not; a balance raised mid-work removes the notice from the next reply | planned |
 | `REQ-MON-01` | `tests/req-mon-01.spec.*` — a channel's first generated video is not blocked by the paywall; a second is | planned |
 | `REQ-MON-02` | `tests/req-mon-02.spec.*` — attempting to post live, generate a second video, or enable autopilot without an active paid plan redirects to Stripe Checkout | planned |
 | `REQ-MON-03` | Checked by hand, not a script — §7.2 "the real customer actually paid" | n/a |
