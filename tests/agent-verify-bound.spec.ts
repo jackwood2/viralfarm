@@ -1,5 +1,6 @@
 // Verifier (phase 2) attacks on the agent stage's worst case (REQ-TECH-53, REQ-PROD-44, REQ-PROD-48).
-// A FAULT test fails now, for the reason in its name; the rest pass and stay as coverage.
+// A FAULT test fails now, for the reason in its name; the rest pass and stay as coverage. Both FAULT tests passed
+// after commit c46a6bc and were renamed FIXED by the phase-3 Verifier, assertions unchanged.
 import { describe, it, expect } from 'vitest';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -44,7 +45,7 @@ describe('agent-verify: is the worst case a true upper bound?', () => {
     expect(BigInt(worstCaseAgentStageCostMicros({ maxRounds: 1, maxTokens: n }, fable))).toBe((BigInt(n) * 40_000_000n + 999_999n) / 1_000_000n);
   });
 
-  it('FAULT REQ-TECH-53: with AGENT_MODEL=claude-haiku-5-5 and a token ceiling over 100,000, one call within the ceilings costs more than the reserved worst case (the long-prompt price tier)', () => {
+  it('FIXED in commit c46a6bc, confirmed by the phase-3 Verifier (was FAULT REQ-TECH-53, N14): with AGENT_MODEL=claude-haiku-5-5 and a token ceiling over 100,000, one call within the ceilings costs more than the reserved worst case (the long-prompt price tier)', () => {
     // loadAgentConfig accepts this: the short-prompt Haiku entry with the default scene_code ceiling (400,000)
     const config = loadAgentConfig({ AGENT_MODEL: 'claude-haiku-5-5' });
     expect(config.ceilings.scene_code.maxTokens).toBeGreaterThan(100_000);
@@ -55,7 +56,7 @@ describe('agent-verify: is the worst case a true upper bound?', () => {
     expect(billed, `reserved ${worst} micros, billed ${billed} micros`).toBeLessThanOrEqual(worst);
   });
 
-  it('FAULT REQ-TECH-53: the stand-in that proves the bound cuts a prompt short, which a real call cannot do (a provider bills the whole prompt or none of it)', async () => {
+  it('FIXED in commit c46a6bc, confirmed by the phase-3 Verifier (was FAULT REQ-TECH-53, N15): the stand-in that proves the bound cuts a prompt short, which a real call cannot do (a provider bills the whole prompt or none of it)', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'vf-agentv-'));
     try {
       // round 1 uses 900 of 1,200; round 2's prompt alone is 1,500 tokens (the conversation so far plus the new
