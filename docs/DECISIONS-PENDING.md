@@ -35,6 +35,8 @@ final. To reverse one: edit its row in `REQUIREMENTS.md` first, then the code an
 | 27 | `REQ-TECH-26` / `REQ-PROD-49` | `TECH-26` (written overnight) calls the timeline call "a reservation outside a job"; `PROD-49` makes the timeline a job stage. Built as a charged job stage; `TECH-26`'s example is wrong and should name the caption call instead | — | proposed fix to the overnight row |
 | 28 | `REQ-PROD-54` | A revision's stages are not specified. Built: the same stage list as a first generation, on the same project, waiting for approval in the manual flow | — | **open** |
 | 29 | `REQ-TECH-49` | Between stages a job is `queued`, so it can lose its place among the creator's running jobs to another of that creator's jobs. This is the literal reading | Holding the slot for the whole job | **open** |
+| 30 | `REQ-TECH-53` / `REQ-PROD-44` | **How the token ceiling is counted is not stated, and the two rows differ.** `PROD-44` says the worst case is "input tokens plus `max_tokens`"; `TECH-53` gives one token ceiling per stage. Built: the ceiling caps the sum of every billed token kind over the whole stage, and the worst case prices all of them at the dearest kind (more cautious) | Output tokens only; a separate input estimate | **open — the rows should be reconciled** |
+| 31 | `REQ-TECH-54` | The model's timeline must be a bare list of beats; `{beats: [...]}` is rejected | Accepting either | proposed |
 
 Config constants still without a value, and what each waits on: `PLAN_MONTHLY_CREDITS`,
 `FREE_TIER_CREDITS`, `MAX_CONCURRENT_JOBS` (one real job's measured cost, `REQ-MON-11`);
