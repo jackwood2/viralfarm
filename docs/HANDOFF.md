@@ -3,85 +3,109 @@
 Session bridge only — authoritative over nothing. Where this disagrees with `REQUIREMENTS.md`
 or `RTM.md`, they win.
 
-## ▶▶ Side branch, Linux machine, 2026-12-04 (later the same day): read THIS first
+## ▶▶ Side branch, Linux machine, 2026-12-04 (late evening): read THIS first
 
 Written by the Orchestrator session on Yesh's x86 Linux machine (16 cores, 31 GB, RTX 2060, Docker
 with NVIDIA's runtime, Node 22, Chrome 158). It replaces, for the side branch, the plan in the
 section below and parts B and C of `docs/HANDOVER-PROMPT.md`: the design changed during the day.
-The rules in `docs/HANDOVER-PROMPT.md` still hold (read them: commits under Yesh's name only, no
-shorthand with Yesh, video quality waits for Yesh's lead, Opus for agents).
+The rules in `docs/HANDOVER-PROMPT.md` still hold. Read them. The ones most easily broken: every
+commit under Yesh's name only, no AI attribution; push only when Yesh says "push"; no shorthand
+with Yesh (full terms: "a request to Anthropic's model", "the customer's credits"); one idea at a
+time with a recommendation; video quality and engine features wait for Yesh's lead; Opus for
+agents (Sonnet only for small, tightly scoped tasks); agents keep a file in `docs/handover/`
+current as they work, because a usage limit has already cut every agent off once.
 
 **The design changed (Yesh's decisions 69 to 85 in `docs/DECISIONS-PENDING.md`; rows marked
-v1.4-proposed in `docs/REQUIREMENTS.md` sections 3.1.5, 3.1.6, 5.2, 5.3).** One credit balance per
-customer, credits taken as they are spent, no reservations, ViralFarm absorbs no provider cost;
-a project is an open loop (the customer sends, the agent works, the agent shows a question, a plan
+v1.4-proposed in `docs/REQUIREMENTS.md` sections 3.1.5, 3.1.6, 5.2, 5.3, and `REQ-TECH-78`).** One
+credit balance per customer, credits taken as they are spent, no reservations, ViralFarm absorbs
+no provider cost and the customer never pays twice; plan credits trimmed to a cap and re-granted
+in one step when a billing month starts; bought credits last 12 months; no free tier for now; a
+project is an open loop (the customer sends, the agent works, the agent shows a question, a plan
 or a video); one resumable agent conversation per project on Anthropic's Agent SDK, whose requests
-to Anthropic pass through our billing proxy; out of credits is a pause; checks on a video report to
-the agent and only technical faults refuse it. The OLD design's code (`lib/ledger`, `lib/jobs`,
-`lib/pipeline`'s stage machine, `lib/agent`) is still in the tree, untouched and not retired; the
-new code sits beside it. Its rows are to move to section 9 when it is retired (not done).
+to Anthropic pass through our billing proxy; out of credits is a pause; checks on a video report
+to the agent and only technical faults refuse it. The OLD design's code (`lib/ledger`, `lib/jobs`,
+`lib/pipeline`'s stage machine, `lib/agent`) is still in the tree, untouched and not retired; its
+rows are to move to section 9 when it is (not done).
 
-**What was built today, and its state.** "Verified" means a separate Verifier agent's report in
-`docs/verification/`; "built" means an Implementer's tests pass and the Orchestrator re-ran them.
+**State of each part.** "Verified" means a separate Verifier agent's report in
+`docs/verification/`; "built" means an Implementer's tests pass and the Orchestrator re-ran some.
 
 | Part | Where | State |
 |---|---|---|
-| Credit balance, plan and bought credits, month start, reports | `lib/credits/`, migration `20261204060000` | three fix rounds; third Verifier: bookkeeping right, "not yet for customers' money"; **fourth verification was running when this was written** (`docs/handover/credits-gateway-verify-4.md`) |
-| Billing proxy for the agent's requests to Anthropic (code name "gateway"; Yesh wants it renamed, e.g. "Anthropic billing proxy": not done) | `lib/gateway/` | same as above |
-| Projects: send, work, show; pause and resume; storage; crash report | `lib/projects/`, migration `20261204070000` | built; **verification running** (`docs/handover/projects-runner-render-verify.md`) |
-| The real agent for one turn, on the Agent SDK | `lib/runner/` | built; one real request made; verification running (same file) |
-| Voice on ElevenLabs, with word timings | `lib/voice/` | built; checked with a free key (2 requests); verification running |
-| Harmful-content check of each input | `lib/screening/` | built against a scripted model only; still uses a wrapper charger and its own table: `lib/credits` now accepts `kind: 'screening'` on a run credential, so the wrapper can go (three lines, listed in the commit message of `4a63054`'s Implementer report: change `screener.ts` to pass `kind`, give the host `new CreditsCharger(pool)`) |
-| The renderer as the agent's tool, charged by blocks, checks as reports | `lib/render/` | built; verification running. Modes: `sandbox` (container, software drawing, far too slow: 131 s per second of film) and `local-gpu-test-only` (no container, 35 to 39 s per second of film) |
-| Graphics card inside the job container (`RENDER_MODE=sandbox-gpu`) | `worker/`, `lib/host/`, `lib/render/` | **being built when this was written** (`docs/handover/render-gpu-container.md`). Yesh wants this instead of rendering without a container |
-| A local page to drive a project by hand | `tools/studio/` | built; dry mode works; the real-run path has never been run |
-| Render fixes on x86 (road missing from small drafts, container left on abort, Chrome on the card) | `engine/`, `lib/host/` | built, re-run by the Orchestrator, not seen by a Verifier |
+| Credit balance, plan and bought credits, month start, reports, scheduled sweeps | `lib/credits/`, `lib/ops/`, `tools/ops/run-scheduler.ts`, migration `20261204060000` | four Verifier passes (reports 1 to 4); bookkeeping confirmed right against an independent model; fourth verdict "not yet for customers' money" for two faults; fix round `fe411a6` answers them; **fifth verification running** |
+| Billing proxy for the agent's requests to Anthropic (code name "gateway"; Yesh agreed it should be renamed "Anthropic billing proxy": not done) | `lib/gateway/` | same as above |
+| Projects: send, work, show; pause and resume; storage; crash report; read functions | `lib/projects/`, migration `20261204070000` | verified once (`projects-runner-render-2026-12-04.md`: six medium faults); fix round `99ebcac`; **being verified again** |
+| The real agent for one turn, on the Agent SDK | `lib/runner/` | same |
+| Voice on ElevenLabs, with word timings | `lib/voice/` | same. Rule now built: a voice charge is returned only when the provider is known not to have billed; an unknown outcome keeps the charge and alerts the team. **Whether the customer or ViralFarm should carry that uncertainty is a question for Yesh** (the Verifier was asked for its view) |
+| Harmful-content check of each input | `lib/screening/` | same; now charged through `lib/credits` with kind `screening` |
+| The renderer as the agent's tool, charged by blocks, checks as reports | `lib/render/` | built; its attack tests (`tests/render-verify-tool-*`) were written and never run: the running Verifier is to run them |
+| The job container on the graphics card (`RENDER_MODE=sandbox-gpu`, image `viralfarm-worker:gpu-test` from `worker/Dockerfile.gpu`) | `worker/`, `lib/host/`, `lib/render/` | built `e5772fe`, Orchestrator re-ran its test (8/8); not verified. Sample film's final: 227 s (software in the container: 917 s). The card is 5 to 13 % busy: saving each frame as a PNG is the slow part. A 60 s film projects to about 44 minutes draft plus final (not rendered); `RENDER_TIMEOUT_MS` (30 minutes) is too short for a 60 s final |
+| A local page to drive a project by hand | `tools/studio/` | built, verified once, fixed (`99ebcac`, `e953f55`); dry mode works; **the real mode has never been run** |
+| Render fixes on x86 | `engine/`, `lib/host/` | built `6d9604e`, re-run by the Orchestrator, not verified |
 
-Evidence and measurements added: `docs/evidence/agent-sdk.md`, `elevenlabs-credits.md`,
-`elevenlabs-api.md`; `docs/research/agent-sdk-gateway-probe-`, `runner-smoke-`, `voice-probe-`,
-`render-tool-2026-12-04.md`.
-
-**Agents that may have been cut off.** Each was told to keep a file in `docs/handover/` current.
-Read it, check `git status` for their uncommitted files (Verifier tests are named `*-verify*`),
-and continue or restart that agent. Nothing uncommitted of theirs has been reviewed.
+**Agents running when this was written** (each keeps a handover file; if cut off, read it, check
+`git status` for their uncommitted files, and resume or restart):
+- Verifier over both fix rounds: `docs/handover/verify-fix-rounds.md`, report
+  `docs/verification/fix-rounds-2026-12-04.md`. It answers three questions at the top: is one real
+  video safe to run now; can the credits and proxy be trusted with customers' money; the same for
+  the project loop, voice and renderer. It is also re-judging about seventeen earlier Verifier
+  tests that fail because behaviour was changed on purpose.
+- Modal measurement: `docs/handover/modal-probe.md`, note `docs/research/modal-probe-2026-12-04.md`,
+  scripts `tools/modal-probe/`. Its own limit is USD 3. **Anything it left running on Modal costs
+  money: its handover file says what exists there and how to remove it. Check that first.**
 
 **Next steps, in order.**
-1. Take the fourth credits-and-proxy verification to a plain "yes, with customers' money" (fix
-   round, then verify again). Known and not fixed: the `credit_balances` view a customer reads
-   still counts an expired purchase until the sweep runs.
-2. Take the projects/runner/voice/render verification's faults through a fix round.
-3. Finish the graphics card in the container; then decide the render route for Modal.
-4. **The first real video** (never run). Yesh approved a limit of USD 3 and the model
-   `claude-sonnet-5-5`. Settings are prepared in `tmp/studio/real.env` and the idea in
-   `tmp/studio/first-idea.txt` (both git-ignored, so on this machine only; the idea: a kid in a
-   town where everyone turns into a cat at night, suspense, then he feeds them a fake brand's cat
-   food; funny in the pictures as well as the narration). Start with "plan first". Wait for the
-   Verifier's answer on whether one real run is safe, and use the container with the card, not the
-   mode without a container, unless Yesh says otherwise. Command in `tools/studio/README.md`.
-   Its purpose is to prove the machinery and measure the cost, not to make a good film.
-5. Small, known: keep `renders/draft.*` between turns (`lib/projects`); `lib/projects` lacks read
-   functions the page works around (list projects, conversation for display, code versions,
-   ranged read of the video); upgrade vitest to version 5 (npm audit: 6 warnings, all from the
-   test runner, none from the SDK); `tests/ledger-verify4-split.spec.ts` picks migrations by
-   position and fails; re-label the adversarial FAULT tests in `render-verify3/4` (decision 65).
-6. `REQ-TECH-78` (compare our records with each provider's own figures): needs an evidence file on
+1. **The first real video** (never run), as soon as the Verifier says one run is safe. Yesh
+   approved USD 3 and `claude-sonnet-5-5`. Everything is prepared on this machine in git-ignored
+   files: settings in `tmp/studio/real.env` (renderer `sandbox-gpu`, a fresh database and data
+   folder, voice "George", `AGENT_MAX_OUTPUT_TOKENS` set), the idea in `tmp/studio/first-idea.txt`
+   (a kid in a town where everyone turns into a cat at night except him; suspense, it looks as if
+   they will attack; he feeds them a fake brand's cat food and they love him; funny and unhinged
+   in the PICTURES as well as the narration; a promo example). Command:
+   `npx tsx --env-file=tools/studio/example.env --env-file=tmp/studio/real.env --env-file=.env tools/studio/server.ts`
+   (check `tools/studio/README.md` for the order in which files win). Start with "plan first".
+   Its purpose is to prove the machinery and measure the cost, not to make a good film. Do not
+   delete `tmp/` between sessions. The ElevenLabs key is a free plan: non-commercial, tests only.
+2. Take the Verifier's remaining faults through a fix round and verify again, until the answer on
+   customers' money is a plain yes. Its deployment conditions so far: the scheduler process runs;
+   the proxy's spill file is writable only by the proxy and replayed at start; the payment side
+   calls only `startBillingMonth`; the team watches the alerts.
+3. Modal: from the measurement, decide the render route (a container with a graphics card, or
+   split across containers), then the adapter behind `lib/host`'s interface, then the host's
+   requirement tests against it.
+4. Small, known: rename "gateway"; `docs/DEPLOYMENT.md` should point to
+   `tools/ops/run-scheduler.ts`; nothing schedules `lib/projects`' `sweepStrays`; raise
+   `RENDER_TIMEOUT_MS`; the voice tool wants from `lib/credits` a charge that cannot be refused
+   and an atomic swap from the upfront charge to the reconciled amount; upgrade vitest to version
+   5 (npm audit: 6 warnings, all from the test runner); `tests/ledger-verify4-split.spec.ts` picks
+   migrations by position and fails; `tests/req-tech-42` fails because the worker image now holds
+   Agent SDK files its allow-list does not know; re-label the adversarial FAULT tests in
+   `render-verify3/4` (decision 65).
+5. `REQ-TECH-78` (compare our records with each provider's own figures): needs an evidence file on
    Anthropic's, ElevenLabs' and Modal's usage reports first.
-7. Retire the old design's code and move its rows to section 9.
-8. Deployment, needing Yesh's accounts: Supabase, Modal (with a graphics card), Stripe (starting
-   a billing month is `startBillingMonth`, to be called when a plan payment arrives), web host.
+6. Retire the old design's code and move its rows to section 9.
+7. Deployment, needing Yesh's accounts: Supabase, Stripe (a plan payment calls
+   `startBillingMonth`), a web host, a paid ElevenLabs plan before anything is sold.
 
-**Open with Yesh** (ask one at a time, with a recommendation): the rollover cap (recommended: one
-month of the plan's credits); `RENDER_BLOCK_SECONDS`; `CREDIT_COVERS_USD_MICROS` and the other
-prices (after the first real video's measured cost); whether the customer-facing reminder before
-bought credits expire is in scope; plan credits being spent before bought ones was the
-Orchestrator's addition.
+**Open with Yesh** (ask one at a time, with a recommendation): who carries an unknown voice
+outcome (above); the rollover cap (recommended: one month of the plan's credits);
+`RENDER_BLOCK_SECONDS` (60 used as a test value); `CREDIT_COVERS_USD_MICROS`,
+`RENDER_USD_MICROS_PER_SECOND` and the other prices (after the first real video and Modal's
+price); whether a reminder before bought credits expire is in scope; plan credits being spent
+before bought ones was the Orchestrator's addition; the extra kernel-driver surface of giving the
+job container the graphics card (reported to him as an acceptable, normal trade; he has not
+objected).
 
-**Money spent so far:** under one cent at Anthropic (about USD 0.002), 53 characters of a free
-ElevenLabs plan. Keys are in `.env` (`ANTHROPIC_API_KEY`, limit USD 10 set by Yesh;
-`ELEVENLABS_API_KEY`, free plan: non-commercial, testing only).
+**Money.** Anthropic: about USD 0.002 spent of the USD 10 on the key; Yesh approved USD 3 for the
+first real video. ElevenLabs: 53 characters of a free plan. Modal: Yesh's limit is **USD 10 for
+all Modal testing, to be used sparingly**; the first measurement may use USD 3 of it. Keys are in
+`.env` (`ANTHROPIC_API_KEY`, `ELEVENLABS_API_KEY`, `MODAL_TOKEN_ID`, `MODAL_TOKEN_SECRET`); never
+print them; only the two Modal values may reach Modal.
 
-**Docker:** two agents at once are safe for memory on this machine (one render uses about 5.6 GB);
-they slow each other, so timings taken together are not clean. One test file per invocation.
+**Docker:** two agents at once are safe for memory here (one render uses about 5.6 GB); three
+containers on the one card worked; timings taken together are not clean. One test file per
+invocation. Yesh also has a copy on his Mac (needs `npm install` and `npm run db:up` after
+pulling; `npm run db:down` deletes the local database's data).
 
 ## ▶ Side branch `yesh/overnight-2026-12-04`: read this first if you are on it
 
