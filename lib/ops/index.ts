@@ -1,0 +1,34 @@
+// Watching the system (REQ-TECH-61 to 66): the health report, the job history, the cost report, alert
+// delivery, the structured logger and the scheduler. Tables: supabase/migrations/*_ops.sql.
+export {
+  loadOpsConfig,
+  checkWebhookUrl,
+  type OpsConfig,
+  PLACEHOLDER_OPEN_RESERVATION_WARN_SECONDS,
+  PLACEHOLDER_ALERT_DELIVERY_TIMEOUT_MS,
+  PLACEHOLDER_ALERT_RETRY_BASE_SECONDS,
+  PLACEHOLDER_ALERT_RETRY_MAX_SECONDS,
+  PLACEHOLDER_ALERT_DELIVERY_BATCH,
+  PLACEHOLDER_EXPIRE_LEASES_INTERVAL_SECONDS,
+  PLACEHOLDER_SWEEP_STALE_JOBS_INTERVAL_SECONDS,
+  PLACEHOLDER_DELIVER_ALERTS_INTERVAL_SECONDS,
+  PLACEHOLDER_TASK_TIMEOUT_SECONDS,
+} from './config';
+export { createLogger, MESSAGE_MAX, type Log, type LogLevel, type LogFields, type Logger, type LoggerOptions, type Literal } from './log';
+export { health, type HealthReport, type HealthOptions, type FailureShare, type TaskHealth } from './health';
+export { jobHistory, type JobHistory, type HistoryEvent, type HistoryEventKind } from './history';
+export { costReport, type CostReport, type CostFigures, type StageCost, type FinishedJobsSummary } from './costs';
+export { deliverAlerts, alertPayload, backoffSeconds, type AlertPayload, type DeliverOptions, type DeliverResult } from './alerts';
+export {
+  createScheduler,
+  runScheduler,
+  opsTasks,
+  realClock,
+  errorText,
+  type Scheduler,
+  type ScheduledTask,
+  type SchedulerClock,
+  type SchedulerOptions,
+  type RunOutcome,
+  type TaskSummary,
+} from './scheduler';

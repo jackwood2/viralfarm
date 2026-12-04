@@ -1,0 +1,254 @@
+// The health report (REQ-TECH-61): every figure the row lists, from one call, read in one read-only
+// snapshot so the figures agree with each other.
+//
+// Thresholds are OpsConfig's (lib/ops/config.ts), all placeholders until decided:
+//   OPEN_RESERVATION_WARN_SECONDS  which open reservations are listed as old
+//   the task intervals             a task with no successful run within twice its interval is flagged
+// "The share of jobs that failed" is: of the jobs that ended (done, failed or refused, a discard
+// included) within the window, how many ended failed. An ended job never changes, so its updated_at
+// is when it ended. "Provider cost in the period" is the cost log's rows written in the period
+// (default: the current UTC calendar month, the budget period of REQ-PROD-42), split by who bore them.
+import type pg from 'pg';
+import { creditsFromMicros, loadLedgerConfig, type LedgerConfig } from '../ledger';
+import type { JobState } from '../jobs';
+import { loadOpsConfig, type OpsConfig } from './config';
+
+const JOB_STATES: JobState[] = ['queued', 'running', 'waiting_approval', 'done', 'failed', 'refused'];
+
+export interface HealthOptions {
+  /** The instant to judge ages from; default the database's clock. */
+  now?: Date;
+  config?: OpsConfig;
+  ledgerConfig?: LedgerConfig;
+  /** Whether alerts have an address to go to. Default: OpsConfig.alertWebhookUrl is set. */
+  alertDeliveryConfigured?: boolean;
+  /** The period for provider cost. Default: the UTC calendar month containing `now`. */
+  period?: { from: Date; to: Date };
+  /** The scheduled tasks to check. Default: the three of opsTasks, at OpsConfig's intervals. */
+  tasks?: { name: string; intervalSeconds: number }[];
+}
+
+export interface FailureShare {
+  windowSeconds: number;
+  ended: number;
+  failed: number;
+  /** failed / ended, or null when nothing ended. */
+  share: number | null;
+}
+
+export interface TaskHealth {
+  task: string;
+  intervalSeconds: number;
+  lastRunAt: Date | null;
+  lastOkAt: Date | null;
+  lastError: string | null;
+  /** No successful run within twice the interval (or never). */
+  overdue: boolean;
+}
+
+export interface HealthReport {
+  now: Date;
+  /** Short codes of what needs a look; empty when everything is fine. */
+  flags: string[];
+  ok: boolean;
+  jobsByState: Record<JobState, number>;
+  /** The oldest job in state 'queued' (waiting for budget or not). */
+  oldestQueued: { jobId: string; createdAt: Date; ageSeconds: number; waitingForBudget: boolean } | null;
+  /** The oldest queued job a worker could claim now (not waiting for budget). */
+  oldestClaimable: { jobId: string; createdAt: Date; ageSeconds: number } | null;
+  expiredLeases: { count: number; jobs: { jobId: string; stage: string; leaseExpiresAt: Date; overdueSeconds: number }[] };
+  waitingForBudget: { count: number; jobs: { jobId: string; channelId: string; shortfallCredits: number; since: Date }[] };
+  oldOpenReservations: {
+    thresholdSeconds: number;
+    count: number;
+    /** At most 100, oldest first. */
+    reservations: { reservationId: number; jobId: string | null; stage: string | null; credits: number; openedAt: Date; ageSeconds: number }[];
+  };
+  storedTotalMismatches: { capId: string; periodStart: string; spentCredits: number; entriesCredits: number; reservedCredits: number; openReservedCredits: number }[];
+  alerts: {
+    deliveryConfigured: boolean;
+    undelivered: number;
+    /** Undelivered alerts with at least one failed attempt. */
+    failingDelivery: number;
+    oldestUndelivered: { alertId: number; kind: string; createdAt: Date; attempts: number; lastError: string | null } | null;
+  };
+  failures: { lastHour: FailureShare; lastDay: FailureShare };
+  providerCost: {
+    from: Date;
+    to: Date;
+    totalMicros: number;
+    chargedToCapMicros: number;
+    borneByViralfarmMicros: number;
+    totalCredits: number;
+    chargedToCapCredits: number;
+    borneByViralfarmCredits: number;
+  };
+  scheduler: TaskHealth[];
+}
+
+const n = (v: unknown): number => {
+  const x = Number(v);
+  if (!Number.isSafeInteger(x)) throw new RangeError(`expected a whole number, got ${String(v)}`);
+  return x;
+};
+const ageSeconds = (now: Date, then: Date) => Math.floor((now.getTime() - new Date(then).getTime()) / 1000);
+
+export async function health(db: pg.Pool, options: HealthOptions = {}): Promise<HealthReport> {
+  const config = options.config ?? loadOpsConfig();
+  const ledgerConfig = options.ledgerConfig ?? loadLedgerConfig();
+  const tasks = options.tasks ?? Object.entries(config.intervals).map(([name, intervalSeconds]) => ({ name, intervalSeconds }));
+  const deliveryConfigured = options.alertDeliveryConfigured ?? config.alertWebhookUrl !== undefined;
+
+  const c = await db.connect();
+  try {
+    await c.query('begin isolation level repeatable read read only');
+    const nowRow = await c.query(`select coalesce($1::timestamptz, now()) as now`, [options.now ?? null]);
+    const now: Date = nowRow.rows[0].now;
+    const P = [now];
+
+    const states = await c.query(`select state, count(*)::int as n from public.jobs group by state`);
+    const jobsByState = Object.fromEntries(JOB_STATES.map((s) => [s, 0])) as Record<JobState, number>;
+    for (const r of states.rows) jobsByState[r.state as JobState] = r.n;
+
+    const oq = await c.query(
+      `select id, created_at, blocked_at is not null as waiting from public.jobs where state = 'queued' order by created_at, seq limit 1`,
+    );
+    const oc = await c.query(
+      `select id, created_at from public.jobs where state = 'queued' and blocked_at is null order by created_at, seq limit 1`,
+    );
+
+    const leases = await c.query(
+      `select id, stage, lease_expires_at from public.jobs where state = 'running' and lease_expires_at <= $1::timestamptz order by lease_expires_at`,
+      P,
+    );
+    const waiting = await c.query(
+      `select id, channel_id, blocked_shortfall_credits, blocked_at from public.jobs where blocked_at is not null order by blocked_at, seq`,
+    );
+    const oldCount = await c.query(
+      `select count(*)::int as n from public.reservations where state = 'open' and opened_at < $1::timestamptz - make_interval(secs => $2)`,
+      [now, config.openReservationWarnSeconds],
+    );
+    const old = await c.query(
+      `select id, job_id, stage, credits, opened_at from public.reservations
+        where state = 'open' and opened_at < $1::timestamptz - make_interval(secs => $2) order by opened_at, id limit 100`,
+      [now, config.openReservationWarnSeconds],
+    );
+    const mism = await c.query(
+      `select cap_id, period_start::text as period_start, spent_credits, entries_credits, reserved_credits, open_reserved_credits
+         from public.cap_period_total_mismatches order by period_start, cap_id`,
+    );
+    const al = await c.query(
+      `select count(*) filter (where delivered_at is null)::int as undelivered,
+              count(*) filter (where delivered_at is null and attempts > 0)::int as failing
+         from ops_private.alert_delivery_state`,
+    );
+    const oldestAlert = await c.query(
+      `select alert_id, kind, created_at, attempts, last_error from ops_private.alert_delivery_state
+        where delivered_at is null order by alert_id limit 1`,
+    );
+
+    const share = async (windowSeconds: number): Promise<FailureShare> => {
+      const r = await c.query(
+        `select count(*)::int as ended, count(*) filter (where state = 'failed')::int as failed from public.jobs
+          where state in ('done', 'failed', 'refused') and updated_at > $1::timestamptz - make_interval(secs => $2) and updated_at <= $1::timestamptz`,
+        [now, windowSeconds],
+      );
+      const { ended, failed } = r.rows[0];
+      return { windowSeconds, ended, failed, share: ended === 0 ? null : failed / ended };
+    };
+    const lastHour = await share(3600);
+    const lastDay = await share(86400);
+
+    const period = options.period ?? (() => {
+      const from = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+      const to = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
+      return { from, to };
+    })();
+    const cost = await c.query(
+      `select coalesce(sum(cost_micros), 0)::text as total,
+              coalesce(sum(cost_micros) filter (where borne_by = 'cap'), 0)::text as cap,
+              coalesce(sum(cost_micros) filter (where borne_by = 'viralfarm'), 0)::text as vf
+         from public.cost_log where created_at >= $1::timestamptz and created_at < $2::timestamptz`,
+      [period.from, period.to],
+    );
+    const total = n(cost.rows[0].total);
+    const cap = n(cost.rows[0].cap);
+    const vf = n(cost.rows[0].vf);
+
+    const scheduler: TaskHealth[] = [];
+    for (const t of tasks) {
+      const r = await c.query(
+        `select (select max(finished_at) from public.ops_task_runs where task = $1 and ok) as last_ok,
+                (select started_at from public.ops_task_runs where task = $1 order by started_at desc, id desc limit 1) as last_run,
+                (select error from public.ops_task_runs where task = $1 order by started_at desc, id desc limit 1) as last_error`,
+        [t.name],
+      );
+      const lastOkAt: Date | null = r.rows[0].last_ok;
+      const overdue = lastOkAt === null || now.getTime() - new Date(lastOkAt).getTime() > 2 * t.intervalSeconds * 1000;
+      scheduler.push({ task: t.name, intervalSeconds: t.intervalSeconds, lastRunAt: r.rows[0].last_run, lastOkAt, lastError: r.rows[0].last_error, overdue });
+    }
+    await c.query('commit');
+
+    const report: HealthReport = {
+      now,
+      flags: [],
+      ok: true,
+      jobsByState,
+      oldestQueued: oq.rows.length
+        ? { jobId: oq.rows[0].id, createdAt: oq.rows[0].created_at, ageSeconds: ageSeconds(now, oq.rows[0].created_at), waitingForBudget: oq.rows[0].waiting }
+        : null,
+      oldestClaimable: oc.rows.length ? { jobId: oc.rows[0].id, createdAt: oc.rows[0].created_at, ageSeconds: ageSeconds(now, oc.rows[0].created_at) } : null,
+      expiredLeases: {
+        count: leases.rows.length,
+        jobs: leases.rows.map((r) => ({ jobId: r.id, stage: r.stage, leaseExpiresAt: r.lease_expires_at, overdueSeconds: ageSeconds(now, r.lease_expires_at) })),
+      },
+      waitingForBudget: {
+        count: waiting.rows.length,
+        jobs: waiting.rows.map((r) => ({ jobId: r.id, channelId: r.channel_id, shortfallCredits: n(r.blocked_shortfall_credits), since: r.blocked_at })),
+      },
+      oldOpenReservations: {
+        thresholdSeconds: config.openReservationWarnSeconds,
+        count: oldCount.rows[0].n,
+        reservations: old.rows.map((r) => ({
+          reservationId: n(r.id), jobId: r.job_id, stage: r.stage, credits: n(r.credits), openedAt: r.opened_at, ageSeconds: ageSeconds(now, r.opened_at),
+        })),
+      },
+      storedTotalMismatches: mism.rows.map((r) => ({
+        capId: r.cap_id, periodStart: r.period_start, spentCredits: n(r.spent_credits), entriesCredits: n(r.entries_credits),
+        reservedCredits: n(r.reserved_credits), openReservedCredits: n(r.open_reserved_credits),
+      })),
+      alerts: {
+        deliveryConfigured,
+        undelivered: al.rows[0].undelivered,
+        failingDelivery: al.rows[0].failing,
+        oldestUndelivered: oldestAlert.rows.length
+          ? {
+              alertId: n(oldestAlert.rows[0].alert_id), kind: oldestAlert.rows[0].kind, createdAt: oldestAlert.rows[0].created_at,
+              attempts: oldestAlert.rows[0].attempts, lastError: oldestAlert.rows[0].last_error,
+            }
+          : null,
+      },
+      failures: { lastHour, lastDay },
+      providerCost: {
+        from: period.from, to: period.to, totalMicros: total, chargedToCapMicros: cap, borneByViralfarmMicros: vf,
+        totalCredits: creditsFromMicros(total, ledgerConfig), chargedToCapCredits: creditsFromMicros(cap, ledgerConfig),
+        borneByViralfarmCredits: creditsFromMicros(vf, ledgerConfig),
+      },
+      scheduler,
+    };
+    const flags = report.flags;
+    if (report.expiredLeases.count) flags.push('expired_leases');
+    if (report.oldOpenReservations.count) flags.push('old_open_reservations');
+    if (report.storedTotalMismatches.length) flags.push('stored_total_mismatch');
+    if (!deliveryConfigured) flags.push('alert_delivery_not_configured');
+    if (report.alerts.undelivered) flags.push('alerts_undelivered');
+    for (const t of scheduler) if (t.overdue) flags.push(`task_overdue:${t.task}`);
+    report.ok = flags.length === 0;
+    return report;
+  } catch (e) {
+    await c.query('rollback').catch(() => {});
+    throw e;
+  } finally {
+    c.release();
+  }
+}
