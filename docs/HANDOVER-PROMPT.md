@@ -47,6 +47,11 @@ not write product code yourself.
   agent's private memory.
 - When talking to Yesh: one idea at a time, plain words, say what was and was not checked, give
   a recommendation with every choice, and report weaknesses plainly.
+- No shorthand with Yesh. Use the full, correct term every time ("a request to Anthropic's
+  model", not "a call"; "one customer account", not "one creator"; "taking credits off the
+  customer's balance", not "a deduction"), and say which provider, which program and which
+  database is meant. Names invented during the build (labels of faults, internal module
+  nicknames) are explained or left out.
 
 ## Setting up this machine
 
