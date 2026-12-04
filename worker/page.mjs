@@ -4,7 +4,7 @@
 //   - REQ-TECH-37: the page-ready limit, with the page's own words in the error;
 //   - REQ-TECH-36: the renderer the browser reports; in software mode it must really be SwiftShader;
 //   - a check after every frame: anything refused or thrown since the last one fails the render;
-//   - refresh(): reloads the page so the next frame drawn is drawn by a fresh page (REQ-TECH-33).
+//   - fresh(): the film in a new browser context, for frames drawn by a really fresh page (REQ-TECH-33).
 import { openPage, filmPrefixes } from '../engine/tools/page.mjs';
 import { RenderError } from './errors.mjs';
 
@@ -28,7 +28,7 @@ function expectedRenderer(mode) {
 
 /**
  * Opens the film at `scale`. Returns { page, browser, renderer, browserVersion, end, shots, kinds, width,
- * height, blocked, loaded, pageLog, said(), check(), refresh(), close() }. Throws a RenderError if the page
+ * height, blocked, loaded, pageLog, said(), check(), fresh(), close() }. Throws a RenderError if the page
  * fails, asks for anything outside its fence, or is not ready within `timeout` ms.
  */
 export async function openFilm({ film, mode = process.env.ENGINE_BROWSER || 'chrome', timeout = 60_000, scale = 1 }) {
@@ -66,21 +66,26 @@ export async function openFilm({ film, mode = process.env.ENGINE_BROWSER || 'chr
       if (blocked.length) throw outside(blocked);
       if (thrown.length > seenThrown) { const m = thrown[seenThrown]; seenThrown = thrown.length; throw new RenderError('page-error', `the page threw: ${m}`); }
     };
-    /** Reloads the film: a new page state, ready again, nothing drawn but its own frame 0. */
-    const refresh = async () => {
-      await page.reload();
+    /**
+     * The film loaded in a new browser context (no storage, no history, nothing shared with the run), at `scale`
+     * (default the run's): a fresh page, ready, nothing drawn but its own frame 0. Returns { page, close, check, said }.
+     */
+    const fresh = async ({ scale: sc = scale } = {}) => {
+      let q;
       try {
-        await page.waitForFunction('window.ready === true || !!window.engineError', null, { timeout, polling: 100 });
-      } catch {
-        throw new RenderError('page-not-ready', `the film's page was not ready within ${timeout} ms after a reload (PAGE_READY_TIMEOUT).${said()}`);
+        q = await p.fresh({ scale: sc });
+      } catch (e) {
+        if (e && e.blocked && e.blocked.length) throw outside(e.blocked);
+        const msg = String(e && e.message || e);
+        if (/Timeout \d+ms exceeded/.test(msg)) throw new RenderError('page-not-ready', `a fresh page of the film was not ready within ${timeout} ms (PAGE_READY_TIMEOUT).${said()}`);
+        throw new RenderError('page-error', `a fresh page of the film failed before it was ready: ${msg}`);
       }
-      const err = await page.evaluate(() => window.engineError || null);
-      if (err) throw new RenderError('page-error', `the film's page failed on reload: ${err}`);
       seenThrown = thrown.length;
       check();
+      return { page: q.page, close: q.close, check, said };
     };
     return { page, browser: p.browser, renderer: p.renderer, browserVersion: p.browser.version(), end: info.end, shots: info.shots, kinds: info.kinds,
-      width: p.width, height: p.height, blocked, loaded, pageLog, said, check, refresh, close };
+      width: p.width, height: p.height, blocked, loaded, pageLog, said, check, fresh, close };
   } catch (e) {
     await close();
     throw e;

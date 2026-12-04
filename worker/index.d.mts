@@ -3,13 +3,15 @@
 export interface Config {
   DRAFT_SCALE: number; DRAFT_FPS: number; SYNC_TOLERANCE_MS: number; PAGE_READY_TIMEOUT: number; FRAME_TIMEOUT: number;
   MIN_VIDEO_SECONDS: number; MAX_VIDEO_SECONDS: number; FINAL_FPS: number; ENCODE_QP: number; ENCODE_THREADS: number;
-  TIME_CHECK_FRAMES: number; CUT_MIN_CHANGE: number; CUT_RATIO: number;
+  TIME_CHECK_FRAMES: number; TIME_CHECK_RANDOM: number; TIME_CHECK_ORDER_SCALE: number; TIME_CHECK_FULL: number;
+  DRAFT_MATCH_MAX: number; MIN_FRAME_WIDTH: number; CUT_RATIO: number; CUT_NOISE_FLOOR: number; CONTINUOUS_CUT_RATIO: number;
+  CONTINUOUS_WINDOW: number; AUDIO_START: 'trim-priming-silent-start' | 'late-21ms' | 'edit-list';
 }
 export function config(): Config;
 export const CONFIG_NAMES: string[];
 
 export type RenderErrorCode = 'bad-input' | 'page-not-ready' | 'page-error' | 'frame-timeout' | 'outside-request' | 'renderer'
-  | 'time-dependence' | 'encode' | 'join-mismatch' | 'join-gap' | 'audio' | 'length' | 'sync';
+  | 'time-dependence' | 'draft-mismatch' | 'encode' | 'join-mismatch' | 'join-gap' | 'audio' | 'length' | 'sync';
 export class RenderError extends Error {
   constructor(code: RenderErrorCode, message: string, details?: unknown);
   code: RenderErrorCode;
@@ -19,15 +21,18 @@ export class RenderError extends Error {
 export type Mode = 'chrome' | 'swiftshader';
 export interface RenderOptions {
   film: string; first: number; count: number; scale?: number; fps?: number; out: string; mode?: Mode;
-  pageReadyTimeout?: number; frameTimeout?: number; timeCheckFrames?: number; keepFrames?: string | null;
-  log?: ((line: string) => void) | null;
+  pageReadyTimeout?: number; frameTimeout?: number; timeCheckFrames?: number; timeCheckRandom?: number; fullTimeCheck?: boolean;
+  inputs?: unknown; filmHash?: string; keepFrames?: string | null; log?: ((line: string) => void) | null;
 }
 export interface SegmentRecord {
-  kind: 'segment'; version: number; film: string; first: number; count: number; fps: number; scale: number;
+  kind: 'segment'; version: number; film: string; filmHash: string; first: number; count: number; fps: number; scale: number;
   width: number; height: number; seconds: number; renderer: string; browser: string; mode: Mode; image: string;
   gop: number; filmFrames: number; encoder: { ffmpeg: string; args: string[] }; sha256: string;
-  head: { frame: number; png: string }; tail: { frame: number; png: string } | null;
+  head: { frame: number; png: string; decoded: string }; tail: { frame: number; png: string; decoded: string } | null;
+  timeCheckPlan: { sampled: number; random: number; seed: string; full: boolean };
   timeCheck: { frame: number; differing: number; why: string }[];
+  orderCheck: { frames: number; scale: number; full: boolean; differing: number };
+  draftCheck: { frame: number; change: number; max: number } | null; checkMs: number;
   loaded: string[]; blocked: string[]; file: string; drawMsPerFrame: number; totalMs: number;
 }
 export function render(opts: RenderOptions): Promise<SegmentRecord>;
@@ -35,12 +40,15 @@ export function readRecord(file: string): any;
 export function recordPath(file: string): string;
 export function timeCheckSamples(first: number, count: number, k: number): number[];
 export function checkedFrames(first: number, count: number, k: number, gop: number, filmN: number): { frames: number[]; tail: number | null };
+export function randomFrames(first: number, count: number, gop: number, r: number, seed: string): number[];
+export function filmHash(film: string, inputs?: unknown): string;
+export function firstFrameMd5(file: string): Promise<string>;
 
 export interface FilmRecord {
   kind: 'film'; version: number; film: string; frames: number; fps: number; width: number; height: number;
   seconds: number; audioSeconds: number; videoSeconds: number; renderer: string; browser: string; mode: Mode;
   image: string; encoder: { ffmpeg: string; args: string[] }; segments: { file: string; first: number; count: number }[];
-  audio: string[]; audioAdvanceSamples: number; sha256: string; file: string; [extra: string]: unknown;
+  audio: string[]; audioStart: string; audioAdvanceSamples: number; sha256: string; file: string; [extra: string]: unknown;
 }
 export interface JoinOptions {
   segments: string[]; audio: string | string[]; out: string; lengthBounds?: { min: number; max: number } | null;
@@ -58,13 +66,13 @@ export function filmInfo(opts: { film: string; mode?: Mode; timeout?: number }):
 export interface Word { w: string; s: number; e: number }
 export interface Beat { shot: string; word: number }
 export interface SyncBeat { shot: string; word: number; text: string; shotStart: number; narrationStart: number; firstFrame: number; frameTime: number; offsetMs: number; ok: boolean }
-export interface CutCheck { shot: string; frame: number; before: number; at: number; after: number; ok: boolean }
+export interface CutCheck { shot: string; kind: 'cut' | 'continuous'; frame: number; before?: number; at?: number; after?: number; ok: boolean; why?: string }
 export interface SyncResult { ok: boolean; fps: number; toleranceMs: number; beats: SyncBeat[]; failures: SyncBeat[]; cuts?: CutCheck[] }
 export function checkSync(opts: { shots: [number, string][]; beats: Beat[]; words: Word[] | string; fps: number; toleranceMs?: number; end?: number | null }): SyncResult;
 export function validateWords(list: Word[], end?: number | null): void;
 export const WORD_OVERLAP: number;
-export function measureCuts(opts: { p: any; fps: number; minChange: number; ratio: number; draw: (n: number) => Promise<Buffer> }): Promise<CutCheck[]>;
-export function assertCuts(cuts: CutCheck[], opts: { minChange: number; ratio: number }): void;
+export function measureCuts(opts: { p: any; fps: number; ratio: number; floor: number; contRatio: number; window: number; draw: (n: number) => Promise<Buffer>; pose?: (n: number) => Promise<any> }): Promise<CutCheck[]>;
+export function assertCuts(cuts: CutCheck[], opts: { ratio: number; floor: number }): void;
 export function blocks(page: any, png: Buffer): Promise<number[]>;
 export function change(a: number[], b: number[]): number;
 export function syncReport(opts: { film: string; beats: Beat[]; words: Word[] | string; fps?: number; toleranceMs?: number; mode?: Mode; timeout?: number; scale?: number }): Promise<SyncResult>;
@@ -75,7 +83,7 @@ export interface RenderFilmOptions {
   film: string; audio: string | string[]; out: string; draft?: boolean; scale?: number; fps?: number; chunkFrames?: number;
   concurrency?: number; beats?: Beat[]; words?: Word[] | string; skipSync?: boolean; keepSegments?: boolean;
   lengthBounds?: { min: number; max: number }; mode?: Mode; pageReadyTimeout?: number; frameTimeout?: number;
-  timeCheckFrames?: number; log?: ((line: string) => void) | null;
+  timeCheckFrames?: number; timeCheckRandom?: number; fullTimeCheck?: boolean; log?: ((line: string) => void) | null;
 }
 export function renderFilm(opts: RenderFilmOptions): Promise<{ file: string; record: FilmRecord; segments: string[]; segmentRecords: SegmentRecord[]; sync: SyncResult | null }>;
 

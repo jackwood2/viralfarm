@@ -7,9 +7,9 @@
 // the full-size composition. The second half of the row (the check stage, then one final render) belongs to the
 // job pipeline and REQ-PROD-55 and is not tested here.
 import { describe, it, expect, afterAll } from 'vitest';
-import { renderFilm, filmInfo, filmFrames, config, blocks, change } from '../worker/index.mjs';
+import { renderFilm, render, filmInfo, filmFrames, config, blocks, change } from '../worker/index.mjs';
 import { openPage, still, diffPngs } from '../engine/tools/page.mjs';
-import { SAMPLE, SAMPLE_BEATS, sampleWords, tempDir, makeTone, probeJson } from './helpers/worker-media';
+import { SAMPLE, SAMPLE_BEATS, sampleWords, tempDir, makeTone, probeJson, fixtureFilm } from './helpers/worker-media';
 
 const tmp = tempDir('tech39');
 afterAll(() => tmp.remove());
@@ -41,7 +41,7 @@ describe('REQ-TECH-39 the draft render', () => {
     for (const t of times) { const q = await openPage({ film: SAMPLE, scale: DRAFT_SCALE }); try { await at(q, t); fresh.push(await still(q.page)); } finally { await q.close(); } }
     const d = await openPage({ film: SAMPLE, scale: DRAFT_SCALE }), f = await openPage({ film: SAMPLE });
     try {
-      expect(d.page.viewportSize()).toEqual({ width: 540 * DRAFT_SCALE * 2, height: 960 * DRAFT_SCALE * 2 });
+      expect([d.width, d.height]).toEqual([1080 * DRAFT_SCALE, 1920 * DRAFT_SCALE]);                 // the drawing; the page stays 1080 x 1920
       for (let t = 7; t >= 0; t -= 0.25) await at(d, t);
       for (let i = 0; i < times.length; i++) {
         const rd = await at(d, times[i]);
@@ -58,6 +58,27 @@ describe('REQ-TECH-39 the draft render', () => {
         expect(c).toBeLessThan(4);
       }
     } finally { await d.close(); await f.close(); }
+  });
+
+  it('a film sees the same window at every drawing scale; only the canvases are smaller', async () => {
+    const { DRAFT_SCALE } = config();
+    const seen = async (scale: number) => {
+      const p = await openPage({ film: SAMPLE, scale });
+      try { return await p.page.evaluate(() => ({ w: innerWidth, h: innerHeight, dpr: devicePixelRatio, css: getComputedStyle(document.getElementById('c')!).width, buffer: (document.getElementById('c') as HTMLCanvasElement).width })); }
+      finally { await p.close(); }
+    };
+    const a = await seen(1), b = await seen(DRAFT_SCALE);
+    expect([b.w, b.h, b.dpr]).toEqual([a.w, a.h, a.dpr]);                     // the window: the same at every scale
+    expect([a.w, a.h, a.dpr, a.buffer, b.buffer]).toEqual([1080, 1920, 1, 1080, 1080 * DRAFT_SCALE]);
+    expect([a.css, b.css]).toEqual(['1080px', `${1080 * DRAFT_SCALE}px`]);    // the canvas laid out at the drawing size
+  });
+
+  it('a draft records its comparison with the full-size picture, and a film that draws differently at the draft size is refused', async () => {
+    const ok = await render({ film: SAMPLE, first: 30, count: 15, scale: 0.5, fps: 30, out: tmp.file('dc.mp4') });
+    expect(ok.draftCheck!.change).toBeLessThan(ok.draftCheck!.max);
+    const e: any = await render({ film: fixtureFilm('reads-backing-size'), first: 0, count: 15, scale: 0.5, fps: 30, out: tmp.file('rb.mp4') }).catch((x: any) => x);
+    expect(e.code).toBe('draft-mismatch');
+    expect(e.message).toMatch(/is not the picture drawn at full size \(mean difference of 54 x 96 blocks [0-9.]+ of 255, more than 3/);
   });
 
   it('DRAFT_SCALE and DRAFT_FPS are read from the environment', () => {

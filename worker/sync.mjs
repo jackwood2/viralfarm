@@ -86,7 +86,7 @@ export async function syncReport({ film, beats, words, fps = config().FINAL_FPS,
   try {
     const r = checkSync({ shots: p.shots, beats, words, fps, toleranceMs, end: p.end });
     const draw = async (n) => { await p.page.evaluate((t) => { window.renderAt({ t }); }, n / fps); p.check(); return still(p.page); };
-    r.cuts = await measureCuts({ p, fps, minChange: c.CUT_MIN_CHANGE, ratio: c.CUT_RATIO, draw });
+    r.cuts = await measureCuts({ p, fps, ratio: c.CUT_RATIO, floor: c.CUT_NOISE_FLOOR, contRatio: c.CONTINUOUS_CUT_RATIO, window: c.CONTINUOUS_WINDOW, draw, pose: (n) => p.page.evaluate((t) => window.renderAt({ t, noDraw: true }), n / fps) });
     r.ok = r.ok && r.cuts.every((x) => x.ok);
     return r;
   } finally {

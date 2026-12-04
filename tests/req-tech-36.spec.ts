@@ -89,6 +89,21 @@ describe('REQ-TECH-36 segments record their renderer and image; mismatches are r
     fs.copyFileSync(segs[1], bare);
     await expect(join({ segments: [segs[0], bare], audio: voice, out: tmp.file('n_out.mp4') })).rejects.toThrow(/no record/);
     const lies = tampered('l.mp4', (r) => { r.count = 4; });
-    await expect(join({ segments: [segs[0], lies], audio: voice, out: tmp.file('l_out.mp4') })).rejects.toThrow(/holds 15 frames/);
+    await expect(join({ segments: [segs[0], lies], audio: voice, out: tmp.file('l_out.mp4') })).rejects.toMatchObject({ code: 'join-mismatch' });
+  });
+
+  it('a segment of another version of the film (its film hash differs) is refused', async () => {
+    expect(readRecord(segs[0]).filmHash).toMatch(/^[0-9a-f]{64}$/);
+    const v2 = tampered('v.mp4', (r) => { r.filmHash = 'f'.repeat(64); });
+    await expect(join({ segments: [segs[0], v2], audio: voice, out: tmp.file('v_out.mp4') })).rejects.toThrow(/filmHash/);
+  });
+
+  it('a segment drawn in another image than the joiner\'s, or whose record lacks a check its plan requires, is refused', async () => {
+    const both = (r: any) => { r.image = 'viralfarm-worker arm64 0000000000000000'; };
+    const a2 = tmp.file('img_a.mp4'); fs.copyFileSync(segs[0], a2); const ra = readRecord(segs[0]); both(ra); fs.writeFileSync(a2 + '.json', JSON.stringify(ra));
+    const b2 = tampered('img_b.mp4', both);
+    await expect(join({ segments: [a2, b2], audio: voice, out: tmp.file('img_out.mp4') })).rejects.toThrow(/not this one/);
+    const unchecked = tampered('u.mp4', (r) => { r.timeCheck = r.timeCheck.filter((x: any) => x.why !== 'random'); });
+    await expect(join({ segments: [segs[0], unchecked], audio: voice, out: tmp.file('u_out.mp4') })).rejects.toThrow(/does not show the time checks/);
   });
 });

@@ -38,6 +38,17 @@ RUN set -eu; \
     if [ -n "$missing" ]; then echo "not installed at the pinned version: $missing" >&2; exit 1; fi; \
     rm -rf /var/lib/apt/lists/* /tmp/want /tmp/would /tmp/have /tmp/apt-packages.txt
 
+# The fonts the browser uses come from the image alone (REQ-TECH-36, 44): a font configuration that is the
+# system's with every user-writable source left out (the user's folders, ~/.fonts, 50-user.conf), at a fixed path
+# the engine uses for every browser it starts (engine/tools/page.mjs), with its cache built here.
+RUN set -eu; d=/opt/viralfarm/fontconfig; mkdir -p "$d/conf.d"; \
+    for f in /etc/fonts/conf.d/*.conf; do [ "$(basename "$f")" = 50-user.conf ] || cp -L "$f" "$d/conf.d/"; done; \
+    sed -e '/prefix="xdg"/d' -e '/~\//d' -e "s#<include ignore_missing=\"yes\">conf.d</include>#<include ignore_missing=\"yes\">$d/conf.d</include>#" /etc/fonts/fonts.conf > "$d/fonts.conf"; \
+    if grep -rq 'prefix="xdg"\|~/' "$d"; then echo "user font configuration left in $d" >&2; exit 1; fi; \
+    grep -q "$d/conf.d" "$d/fonts.conf"; \
+    FONTCONFIG_FILE="$d/fonts.conf" fc-cache -f; \
+    FONTCONFIG_FILE="$d/fonts.conf" fc-match 'Liberation Sans:bold'
+
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force

@@ -102,7 +102,7 @@ describe.skipIf(!docker)('REQ-TECH-44 the image (needs Docker)', () => {
     expect(B.pixels).toBe(A.pixels);
   }, 2_400_000);
 
-  it('the recorded identity is measured: it changes when the browser, the fonts, ffmpeg, the engine or the worker change', async () => {
+  it('the recorded identity is measured: it changes when the browser, the fonts, ffmpeg, the engine, the worker or the image\'s font configuration change, and not for a font file in the job\'s home', async () => {
     const id = 'node -e "import(\'/app/worker/identity.mjs\').then((m) => console.log(\'ID \' + m.imageIdentity()))"';
     const script = [
       'set -e',
@@ -113,13 +113,17 @@ describe.skipIf(!docker)('REQ-TECH-44 the image (needs Docker)', () => {
       'printf x >> /usr/bin/ffmpeg', `${id}`,
       'printf "\n" >> /app/engine/src/post.js', `${id}`,
       'printf "\n" >> /app/worker/render.mjs', `${id}`,
+      'printf "\n" >> /opt/viralfarm/fontconfig/conf.d/10-yes-antialias.conf', `${id}`,
+      // a font configuration in the job's home changes nothing the browser reads, so nothing in the identity
+      'mkdir -p /tmp/.config/fontconfig && echo "<fontconfig/>" > /tmp/.config/fontconfig/fonts.conf', `HOME=/tmp ${id}`,
     ].join('\n');
     const r = await sh('docker', ['run', '--rm', '--init', TAG, 'bash', '-c', script], 600_000);
     expect(r.code, r.err.slice(-2000)).toBe(0);
     const ids = r.out.split('\n').filter((l) => l.startsWith('ID ')).map((l) => l.slice(3));
     console.log(`REQ-TECH-44 identities: ${ids.join(' | ')}`);
-    expect(ids).toHaveLength(7);
+    expect(ids).toHaveLength(9);
     expect(ids[1]).toBe(ids[0]);
-    expect(new Set(ids.slice(1)).size).toBe(6);                                     // each change gave a new identity
+    expect(new Set(ids.slice(1, 8)).size).toBe(7);                                  // each change gave a new identity
+    expect(ids[8]).toBe(ids[7]);                                                     // the job's own font file: no change
   }, 900_000);
 });

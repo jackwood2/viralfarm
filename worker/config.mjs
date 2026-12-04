@@ -1,6 +1,18 @@
 // The render pipeline's config constants (REQUIREMENTS.md section 5.1), each read from the environment
 // variable of the same name, with a default. Read on every call, so a test or a job can set them.
 
+// Settings that are words, not numbers: each with its allowed values.
+const CHOICES = {
+  // REQ-TECH-35 / 31, decision 42 (for Yesh and Jack): how the voice's start meets AAC's 1,024 priming samples.
+  //   trim-priming-silent-start  no edit list; the audio advanced by the priming: every sample from 21.3 ms on is
+  //                              on time for ffmpeg-based decoders, the first 21.3 ms are not heard (as built)
+  //   late-21ms                  no edit list; nothing advanced: nothing is lost, the whole voice is 21.3 ms late
+  //   edit-list                  the audio's priming trimmed by an edit list (and the pictures' delay by one): on
+  //                              time and nothing lost where edit lists are honoured; the file then has edit
+  //                              lists, which Instagram's and YouTube's upload guidance asks not to have
+  AUDIO_START: ['trim-priming-silent-start', 'late-21ms', 'edit-list'],
+};
+
 const DEFAULTS = {
   // REQ-TECH-39: a draft is drawn at this share of 1080 x 1920 and this frame rate. Proposed values.
   DRAFT_SCALE: 0.5,
@@ -26,22 +38,45 @@ const DEFAULTS = {
   // core count, so chunks joined decode exactly like the film encoded in one piece (REQ-TECH-34).
   ENCODE_QP: 23,
   ENCODE_THREADS: 4,
-  // REQ-TECH-33: how many sampled frames of each segment (the last, then evenly back) are drawn again by a
-  // fresh page and compared, on top of every keyframe-grid frame and the frame after the segment, which are
-  // always checked (worker/render.mjs, checkedFrames).
+  // REQ-TECH-33 (worker/render.mjs, "What each check proves" in worker/README.md). Drawn again, each by a page in
+  // a new browser context, and compared pixel for pixel with the run: every keyframe-grid frame and the frame
+  // after the segment (always), TIME_CHECK_FRAMES sampled frames (the last, then evenly back), and
+  // TIME_CHECK_RANDOM frames picked at random between grid points (the seed, drawn fresh for every render, is
+  // recorded). And every frame of the segment drawn twice more, at TIME_CHECK_ORDER_SCALE, in fresh contexts,
+  // once forwards and once backwards, compared frame by frame. TIME_CHECK_FULL = 1 replaces that low-resolution
+  // pass with one at the segment's own size, backwards, compared with the run's own frames.
   TIME_CHECK_FRAMES: 1,
-  // REQ-TECH-40, the guard on declared cuts (worker/cuts.mjs): at a shot the film declares a cut, the
-  // picture's change (mean absolute difference of 54 x 96 block brightnesses, 0 to 255) must be at least
-  // CUT_MIN_CHANGE and at least CUT_RATIO times the change into the frames just before and after. Calibrated
-  // on three films only (the sample's cut: 74 against at most 25 around it, 35 at the draft rate; a static
-  // shot: 0.5; the sample's motion-blur switch, which is not a cut: 36 against 20).
-  CUT_MIN_CHANGE: 8,
+  TIME_CHECK_RANDOM: 2,
+  TIME_CHECK_ORDER_SCALE: 0.125,
+  TIME_CHECK_FULL: 0,
+  // REQ-TECH-39: a draft also draws one of its frames (picked at random) at full size in a fresh context and
+  // compares the two at the scale of 54 x 96 blocks: the mean block difference must not exceed DRAFT_MATCH_MAX
+  // (0 to 255). Calibrated on the sample: 0.47 to 0.86; a film that changes its picture with the drawing size: 4+.
+  DRAFT_MATCH_MAX: 3,
+  // REQ-TECH-32: the smallest frame a scale may give (its width, pixels); smaller is refused before a browser starts.
+  MIN_FRAME_WIDTH: 64,
+  // REQ-TECH-40, the cut guard (worker/cuts.mjs). The picture's change into a frame is the mean absolute
+  // difference of 54 x 96 block brightnesses (0 to 255). At a declared cut it must be at least CUT_RATIO times the
+  // change into the frames just before and after (no fixed size: the Verifier's calibration on eight films,
+  // docs/verification/render-host-agent-phase2-2026-12-04.md, N10: honest cuts 2.1 to 126 times, no false cut
+  // at 1.5), and above CUT_NOISE_FLOOR, which is the engine's grain between two identical pictures (0.2 to
+  // 0.5), not a size of cut. A shot declared "continuous" must have no hidden cut within CONTINUOUS_WINDOW
+  // seconds of its start: no frame whose change is CONTINUOUS_CUT_RATIO times its neighbours' (3, above the
+  // sample's motion-blur switch at 1.8, below the hidden cuts measured, 60 and more).
   CUT_RATIO: 1.5,
+  CUT_NOISE_FLOOR: 1,
+  CONTINUOUS_CUT_RATIO: 3,
+  CONTINUOUS_WINDOW: 1,
 };
 
 /** The config constants, from the environment where set. Throws on a value that is not a number. */
 export function config() {
   const out = {};
+  for (const [name, allowed] of Object.entries(CHOICES)) {
+    const raw = (process.env[name] || '').trim();
+    if (raw && !allowed.includes(raw)) throw new Error(`config: ${name} must be one of ${allowed.join(', ')}, not "${raw}"`);
+    out[name] = raw || allowed[0];
+  }
   for (const [name, dflt] of Object.entries(DEFAULTS)) {
     const raw = process.env[name];
     if (raw === undefined || raw.trim() === '') { out[name] = dflt; continue; }
@@ -50,7 +85,8 @@ export function config() {
     out[name] = n;
   }
   if (!(out.DRAFT_SCALE > 0 && out.DRAFT_SCALE <= 1)) throw new Error(`config: DRAFT_SCALE must be in (0, 1], not ${out.DRAFT_SCALE}`);
-  if (!(out.CUT_RATIO >= 1)) throw new Error(`config: CUT_RATIO must be at least 1, not ${out.CUT_RATIO}`);
+  if (!(out.CUT_RATIO >= 1) || !(out.CONTINUOUS_CUT_RATIO >= 1)) throw new Error('config: CUT_RATIO and CONTINUOUS_CUT_RATIO must be at least 1');
+  if (!(out.TIME_CHECK_ORDER_SCALE > 0 && out.TIME_CHECK_ORDER_SCALE <= 1)) throw new Error(`config: TIME_CHECK_ORDER_SCALE must be in (0, 1], not ${out.TIME_CHECK_ORDER_SCALE}`);
   for (const k of ['DRAFT_FPS', 'FINAL_FPS', 'ENCODE_THREADS', 'TIME_CHECK_FRAMES']) {
     if (!Number.isInteger(out[k]) || out[k] < 1) throw new Error(`config: ${k} must be a whole number of at least 1, not ${out[k]}`);
   }
@@ -58,4 +94,4 @@ export function config() {
   return out;
 }
 
-export const CONFIG_NAMES = Object.keys(DEFAULTS);
+export const CONFIG_NAMES = [...Object.keys(CHOICES), ...Object.keys(DEFAULTS)];

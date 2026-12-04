@@ -1,8 +1,8 @@
-// The picture-based guard for declared cuts (REQ-TECH-40). A film's shot list says when each shot starts;
-// for a shot the film declares as a cut (the default; a shot the camera moves into says "continuous"), the
-// picture must really change sharply at that shot's first frame, and not at the frames just before or
-// after it. Otherwise the shot list, and so the sync check built on it, is not telling the truth about the
-// picture (a film that declares a cut at 1.0 s but cuts at 1.3 s).
+// The picture-based guard on the film's shot list (REQ-TECH-40). A film's shot list says when each shot starts;
+// the sync check rests on it. For a shot the film declares a cut (the default) the picture must really change
+// sharply at that shot's first frame, and not at the frames just before or after it; for a shot it declares
+// "continuous" there must be no hidden hard cut near its start, and its subjects must be on screen from its
+// first frame. Otherwise the shot list is not telling the truth about the picture.
 //
 // The measure: each frame reduced to a grid of 54 x 96 block averages of its brightness (which washes out
 // the engine's per-pixel grain), and the change between two frames is the mean absolute difference of
@@ -33,31 +33,59 @@ export function blocks(page, png) {
 export const change = (a, b) => a.reduce((s, v, i) => s + Math.abs(v - b[i]), 0) / a.length;
 
 /**
- * For every shot the film declares a cut (every shot but the first, unless it says "continuous"; the beats'
- * shots among them), draws the frames
- * around the shot's first frame n and measures the change into n-1, n and n+1. Returns
- * [{ shot, frame, before, at, after, ok }]. A cut passes if the change at n is at least `minChange` and at
- * least `ratio` times the larger change just before and after it.
+ * Checks the picture against the film's shot list, before anything is rendered. `draw(n)` draws frame n and
+ * returns its PNG; `pose(n)` poses it without drawing and returns the page's report (things on screen).
+ *   - a shot declared a cut (every shot but the first, unless "continuous"): the change into its first frame n
+ *     is above `floor` and at least `ratio` times the change into n-1 and into n+1;
+ *   - a shot declared "continuous": no hidden cut within `window` seconds of its start (no frame whose change
+ *     is above `floor` and `contRatio` times both neighbours'), and every marked thing that is on screen half a
+ *     second into the shot is on screen at its first frame (the shot's subjects are there when it starts).
+ * Returns [{ shot, kind, frame, before, at, after, ok, why? }].
  */
-export async function measureCuts({ p, fps, minChange, ratio, draw }) {
+export async function measureCuts({ p, fps, ratio, floor, contRatio, window: win, draw, pose = null }) {
   const out = [];
+  const r = (x) => Math.round(x * 100) / 100;
+  const cache = new Map();
+  const grid = async (n) => { if (!cache.has(n)) cache.set(n, await blocks(p.page, await draw(Math.max(0, n)))); return cache.get(n); };
+  const delta = async (n) => change(await grid(n - 1), await grid(n));
+  const last = Math.ceil(p.end * fps - 1e-6) - 1;
   for (const shot of p.shots) {
-    const b = { shot: shot[1] };
-    if (shot[0] === 0 || (p.kinds[b.shot] || 'cut') !== 'cut') continue;
+    const name = shot[1], kind = p.kinds[name] || 'cut';
+    if (shot[0] === 0) continue;
     const n = firstFrameAt(shot[0], fps);
-    const g = [];
-    for (const k of [n - 2, n - 1, n, n + 1]) g.push(await blocks(p.page, await draw(Math.max(0, k))));
-    const before = change(g[0], g[1]), at = change(g[1], g[2]), after = change(g[2], g[3]);
-    const r = (x) => Math.round(x * 100) / 100;
-    out.push({ shot: b.shot, frame: n, before: r(before), at: r(at), after: r(after), ok: at >= minChange && at >= ratio * Math.max(before, after) });
+    if (kind === 'cut') {
+      const before = await delta(n - 1), at = await delta(n), after = n + 1 <= last ? await delta(n + 1) : 0;
+      out.push({ shot: name, kind, frame: n, before: r(before), at: r(at), after: r(after), ok: at > floor && at >= ratio * Math.max(before, after) });
+      continue;
+    }
+    // continuous: look for a hidden cut near the declared start
+    const lo = Math.max(1, firstFrameAt(Math.max(0, shot[0] - win), fps)), hi = Math.min(last, firstFrameAt(shot[0] + win, fps));
+    const ch = new Map();
+    for (let k = lo - 1; k <= hi + 1; k++) if (k >= 1 && k <= last) ch.set(k, await delta(k));
+    let hidden = null;
+    for (let k = lo; k <= hi; k++) {
+      const at = ch.get(k), before = ch.get(k - 1) ?? 0, after = ch.get(k + 1) ?? 0;
+      if (at > floor && at >= contRatio * Math.max(before, after) && (!hidden || at > hidden.at)) hidden = { frame: k, before: r(before), at: r(at), after: r(after) };
+    }
+    let why = hidden ? `a hard cut at frame ${hidden.frame} (${(hidden.frame / fps).toFixed(3)} s): change ${hidden.at} against ${hidden.before} before and ${hidden.after} after` : '';
+    // its subjects on screen from its first frame
+    if (!why && pose) {
+      const later = Math.min(last, n + Math.round(0.5 * fps));
+      const want = (await pose(later)).things.filter((x) => x.frac >= 0.5).map((x) => x.name);
+      const have = new Set((await pose(n)).things.filter((x) => x.frac >= 0.5).map((x) => x.name));
+      const late = want.filter((x) => !have.has(x));
+      if (late.length) why = `${late.map((x) => `"${x}"`).join(', ')} on screen half a second into the shot but not at its first frame ${n}`;
+    }
+    out.push({ shot: name, kind, frame: n, ...(hidden || {}), ok: !why, ...(why ? { why } : {}) });
   }
   return out;
 }
 
-/** Throws a RenderError('sync') naming every declared cut the picture does not show. */
-export function assertCuts(cuts, { minChange, ratio }) {
+/** Throws a RenderError('sync') naming every shot whose picture does not match how the film declares it. */
+export function assertCuts(cuts, { ratio, floor }) {
   const bad = cuts.filter((c) => !c.ok);
   if (!bad.length) return;
-  throw new RenderError('sync', `the picture does not cut where the film says: ${bad.map((c) => `shot "${c.shot}" is declared to cut at frame ${c.frame}, but the picture changes by ${c.at} there (needs at least ${minChange}, and ${ratio} times the ${c.before} before and ${c.after} after); if the camera moves into this shot without a cut, declare it [start, "${c.shot}", "continuous"]`).join('; ')}`, { cuts });
+  throw new RenderError('sync', `the picture does not match the film's shot list: ${bad.map((c) => (c.kind === 'cut'
+    ? `shot "${c.shot}" is declared to cut at frame ${c.frame}, but the picture changes by ${c.at} there, against ${c.before} before and ${c.after} after (a cut must be above ${floor} and ${ratio} times both); if the camera moves into this shot without a cut, declare it [start, "${c.shot}", "continuous"]`
+    : `shot "${c.shot}" is declared continuous from frame ${c.frame}, but the picture shows ${c.why}; declare the cut where the picture makes it`)).join('; ')}`, { cuts });
 }
-

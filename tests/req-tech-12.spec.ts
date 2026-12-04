@@ -17,7 +17,7 @@ describe('REQ-TECH-12 the render pipeline', () => {
     fs.writeFileSync(beats, JSON.stringify(SAMPLE_BEATS));
     const out = tmp.file('film.mp4');
     const r = spawnSync(process.execPath, ['worker/plan.mjs', '--film', SAMPLE, '--audio', voice, '--out', out, '--draft',
-      '--beats', beats, '--words', 'engine/films/sample/words.json', '--concurrency', '2'], { cwd: repoRoot, encoding: 'utf8', timeout: 600_000, env: { ...process.env, MIN_VIDEO_SECONDS: '5' } });   // test value: the sample is 7 s
+      '--beats', beats, '--words', 'engine/films/sample/words.json', '--concurrency', '2', '--min-seconds', '5'], { cwd: repoRoot, encoding: 'utf8', timeout: 600_000 });   // test value: the sample is 7 s
     expect(r.stderr).toBe('');
     expect(r.status).toBe(0);
     expect(JSON.parse(r.stdout).file).toBe(out);

@@ -14,11 +14,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { RenderError } from './errors.mjs';
-import { readRecord, recordPath, parseArgs, runCommand } from './render.mjs';
+import { readRecord, recordPath, parseArgs, runCommand, checkedFrames, randomFrames, firstFrameMd5 } from './render.mjs';
+import { imageIdentity } from './identity.mjs';
+import { config } from './config.mjs';
 import { run, probe, durationOf, topLevelBoxes, sha256File, decodeProblems, editLists } from './ffmpeg.mjs';
 
 /** Record fields that must be identical in every segment of one film. */
-export const MUST_MATCH = ['film', 'fps', 'scale', 'width', 'height', 'gop', 'filmFrames', 'renderer', 'browser', 'mode', 'image', 'encoder'];
+export const MUST_MATCH = ['film', 'filmHash', 'fps', 'scale', 'width', 'height', 'gop', 'filmFrames', 'renderer', 'browser', 'mode', 'image', 'encoder'];
 
 /** The AAC encoder's priming: the silent samples it puts before the first input sample (ffmpeg's aac: 1024). */
 export const AAC_PRIMING = 1024;
@@ -38,7 +40,22 @@ export async function join({ segments, audio, out, lengthBounds = null, expectFr
 
   // every segment has a record, and every record agrees on how the film was drawn and encoded
   const segs = segments.map((s) => ({ file: path.resolve(s), rec: readRecord(s) }));
-  for (const s of segs) if (s.rec.kind !== 'segment' || s.rec.version !== 2) throw new RenderError('join-mismatch', `${path.basename(s.file)}'s record is not a version-2 segment record; render it again`);
+  for (const s of segs) if (s.rec.kind !== 'segment' || s.rec.version !== 3) throw new RenderError('join-mismatch', `${path.basename(s.file)}'s record is not a version-3 segment record; render it again`);
+  // drawn in this image: the join runs where the chunks were drawn (one film, one kind of machine), and a record
+  // claiming another image (or a made-up one) is refused
+  const own = imageIdentity();
+  for (const s of segs) if (s.rec.image !== own) throw new RenderError('join-mismatch', `${path.basename(s.file)} says it was drawn in image "${s.rec.image}", not this one ("${own}"); chunks are joined where they were drawn`);
+  // the record shows every check its plan requires, each passed: the keyframe grid, the tail, the sampled and
+  // the random frames (from its recorded seed), and the order check over every frame
+  for (const s of segs) {
+    const r = s.rec, plan = r.timeCheckPlan || {};
+    const need = [...checkedFrames(r.first, r.count, plan.sampled, r.gop, r.filmFrames).frames, ...randomFrames(r.first, r.count, r.gop, plan.random, plan.seed || '0')];
+    const done = new Map((r.timeCheck || []).map((x) => [x.frame, x.differing]));
+    const missing = [...new Set(need)].filter((n) => done.get(n) !== 0);
+    if (missing.length || !r.orderCheck || r.orderCheck.frames !== r.count || r.orderCheck.differing !== 0 || (r.scale < 1 && !r.draftCheck)) {
+      throw new RenderError('join-mismatch', `${path.basename(s.file)}'s record does not show the time checks its plan requires${missing.length ? ` (frames ${missing.join(', ')})` : ''}; render it again`);
+    }
+  }
   const first = segs[0];
   for (const s of segs.slice(1)) {
     for (const k of MUST_MATCH) {
@@ -63,7 +80,7 @@ export async function join({ segments, audio, out, lengthBounds = null, expectFr
   // each chunk's last-drawn frame after it (its tail) is the next chunk's first frame, drawn fresh by another browser
   for (let i = 0; i + 1 < segs.length; i++) {
     const t = segs[i].rec.tail, h = segs[i + 1].rec.head;
-    if (!t || t.frame !== h.frame || t.png !== h.png) throw new RenderError('time-dependence', `frame ${h.frame}, drawn first by ${path.basename(segs[i + 1].file)}, differs from the same frame drawn after the frames of ${path.basename(segs[i].file)}: the film's frames do not depend only on their time, so the join would differ from the film drawn in one piece`);
+    if (!t || t.frame !== h.frame || t.png !== h.png || t.decoded !== h.decoded) throw new RenderError('time-dependence', `frame ${h.frame}, drawn first by ${path.basename(segs[i + 1].file)}, differs from the same frame drawn after the frames of ${path.basename(segs[i].file)}: the film's frames do not depend only on their time, so the join would differ from the film drawn in one piece`);
   }
   const frames = segs.reduce((n, s) => n + s.rec.count, 0);
   if (expectFrames !== null && frames !== expectFrames) throw new RenderError('join-gap', `the segments hold frames ${segs[0].rec.first} to ${segs[0].rec.first + frames - 1}, not the ${expectFrames} frames of the film`);
@@ -80,6 +97,9 @@ export async function join({ segments, audio, out, lengthBounds = null, expectFr
     if (sha256File(s.file) !== s.rec.sha256) throw new RenderError('join-mismatch', `${path.basename(s.file)} is not the file its record was written for (its bytes' hash differs): it was changed, damaged or swapped`);
     const bad = await decodeProblems(s.file);
     if (bad) throw new RenderError('join-mismatch', `${path.basename(s.file)} does not decode cleanly: ${bad}`);
+    // the file's own first picture, decoded here, is the one its record and the previous chunk's tail name: a
+    // record moved onto other frames (even with its hash recomputed) does not match the pictures
+    if ((await firstFrameMd5(s.file)) !== s.rec.head.decoded) throw new RenderError('join-mismatch', `${path.basename(s.file)}'s first picture is not frame ${s.rec.head.frame} as its record says: the record was moved onto other frames`);
     const j = await probe(s.file, { data: true });
     const v = j.streams.filter((x) => x.codec_type === 'video');
     if (v.length !== 1 || j.streams.length !== 1) throw new RenderError('join-mismatch', `${path.basename(s.file)} should hold one video stream and nothing else`);
@@ -104,17 +124,24 @@ export async function join({ segments, audio, out, lengthBounds = null, expectFr
     fs.writeFileSync(list, segs.map((s) => `file '${s.file.replace(/'/g, "'\\''")}'\n`).join(''));
     await run('ffmpeg', ['-v', 'error', '-y', '-f', 'concat', '-safe', '0', '-auto_convert', '0', '-i', list, '-c', 'copy', '-f', 'mp4', video]);
 
-    // 2. the audio, mixed into one track, encoded once, attached. The file has no edit lists (Instagram and
-    //    YouTube ask for none: docs/evidence/platform-upload-limits.md), so nothing trims the AAC encoder's
-    //    priming: the audio is advanced by those AAC_PRIMING samples (21.3 ms at 48 kHz) instead, which puts
-    //    every later sample of the voice exactly on time. The cost: the voice's first 21.3 ms are not heard.
-    //    It is padded with silence to the picture's length. The pictures keep their timing with negative
-    //    composition offsets in place of an edit list, so both streams start at 0.
-    const N = Math.round(seconds * 48000), body = N - AAC_PRIMING;
+    // 2. the audio, mixed into one track, encoded once, attached, and padded with silence to the picture's
+    //    length. How its start meets the AAC encoder's AAC_PRIMING silent samples is AUDIO_START (decision 42,
+    //    for Yesh and Jack; worker/config.mjs):
+    //    trim-priming-silent-start (as built): no edit lists (Instagram and YouTube ask for none:
+    //      docs/evidence/platform-upload-limits.md), so nothing trims the priming; the audio is advanced by it
+    //      instead: every sample from 21.3 ms on is on time, the voice's first 21.3 ms are not heard.
+    //    late-21ms: no edit lists and nothing advanced: nothing lost, the whole voice 21.3 ms late.
+    //    edit-list: the priming trimmed by an edit list (ffmpeg's default MP4), and the pictures' B-frame delay
+    //      by another: on time and nothing lost where edit lists are honoured.
+    //    Without edit lists the pictures keep their timing with negative composition offsets, so both streams
+    //    start at 0.
+    const mode = config().AUDIO_START, noEditList = mode !== 'edit-list';
+    const N = Math.round(seconds * 48000), body = mode === 'edit-list' ? N : N - AAC_PRIMING;
     const inputs = audios.flatMap((a) => ['-i', path.resolve(a)]);
     const norm = audios.map((_, i) => `[${i + 1}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a${i}]`);
     const mixed = audios.length === 1 ? '[a0]' : `${audios.map((_, i) => `[a${i}]`).join('')}amix=inputs=${audios.length}:normalize=0:duration=longest[m];[m]`;
-    const filter = [...norm, `${mixed}atrim=start_sample=${AAC_PRIMING},asetpts=PTS-STARTPTS,apad=whole_len=${body},atrim=end_sample=${body}[aout]`].join(';');
+    const advance = mode === 'trim-priming-silent-start' ? `atrim=start_sample=${AAC_PRIMING},asetpts=PTS-STARTPTS,` : '';
+    const filter = [...norm, `${mixed}${advance}apad=whole_len=${body},atrim=end_sample=${body}[aout]`].join(';');
     // decode times rewritten to an even sequence two frames behind (the encoder's B-frame delay): a chunk too
     // short to hold B-frames (one or two frames) starts without that delay, which left a jump in the joined
     // decode times and, with no edit list to hide it, made the track longer than its frames. Presentation times
@@ -122,7 +149,7 @@ export async function join({ segments, audio, out, lengthBounds = null, expectFr
     const d = 15360 / fps;
     await run('ffmpeg', ['-v', 'error', '-y', '-i', video, ...inputs, '-filter_complex', filter,
       '-map', '0:v:0', '-map', '[aout]', '-c:v', 'copy', '-bsf:v', `setts=pts=PTS:dts=N*${d}-${2 * d}`, '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2',
-      '-use_editlist', '0', '-movflags', '+faststart+negative_cts_offsets', '-f', 'mp4', partial]);
+      ...(noEditList ? ['-use_editlist', '0', '-movflags', '+faststart+negative_cts_offsets'] : ['-movflags', '+faststart']), '-f', 'mp4', partial]);
 
     // 3. check what was written
     const j = await probe(partial);
@@ -133,7 +160,7 @@ export async function join({ segments, audio, out, lengthBounds = null, expectFr
     if (!(Math.abs(aSec - vSec) <= 1 / fps)) throw new RenderError('encode', `the audio (${aSec} s) and the picture (${vSec} s) differ by more than one frame`);
     if (Number(v[0].start_time) !== 0 || Number(a[0].start_time) !== 0) throw new RenderError('encode', `the picture starts at ${v[0].start_time} s and the audio at ${a[0].start_time} s; both must start at 0`);
     const elst = editLists(partial);
-    if (elst) throw new RenderError('encode', `the film has ${elst} edit lists; it must have none`);
+    if (noEditList && elst) throw new RenderError('encode', `the film has ${elst} edit lists; it must have none`);
     const boxes = topLevelBoxes(partial).map((b) => b.type);
     if (!(boxes.indexOf('moov') >= 0 && boxes.indexOf('moov') < boxes.indexOf('mdat'))) throw new RenderError('encode', `the index (moov) is not before the media (mdat): ${boxes.join(' ')}`);
     fs.renameSync(partial, outAbs);
@@ -143,7 +170,7 @@ export async function join({ segments, audio, out, lengthBounds = null, expectFr
       seconds, audioSeconds: aSec, videoSeconds: vSec,
       renderer: first.rec.renderer, browser: first.rec.browser, mode: first.rec.mode, image: first.rec.image, encoder: first.rec.encoder,
       segments: segs.map((s) => ({ file: path.basename(s.file), first: s.rec.first, count: s.rec.count })),
-      audio: audios.map((x) => path.basename(x)), audioAdvanceSamples: AAC_PRIMING, sha256: sha256File(outAbs), file: path.basename(outAbs), ...extra,
+      audio: audios.map((x) => path.basename(x)), audioStart: mode, audioAdvanceSamples: mode === 'trim-priming-silent-start' ? AAC_PRIMING : 0, sha256: sha256File(outAbs), file: path.basename(outAbs), ...extra,
     };
     fs.writeFileSync(recordPath(outAbs), JSON.stringify(rec, null, 2));
     return rec;

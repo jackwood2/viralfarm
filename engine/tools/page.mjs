@@ -11,6 +11,7 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 
@@ -50,13 +51,19 @@ export function pathAllowed(pathname, prefixes) {
  * whole root); anything else, and anything resolving outside root, is answered 404.
  */
 export async function serve(root = repoRoot, prefixes = null) {
-  const base = path.resolve(root);
+  const base = path.resolve(root), realBase = fs.realpathSync(base);
   const server = http.createServer((req, res) => {
     const rel = decoded((req.url || '/').split('?')[0]);
     const file = rel === null ? '' : path.resolve(base, '.' + rel);
-    if (rel === null || (prefixes && !pathAllowed((req.url || '/').split('?')[0], prefixes)) || !file.startsWith(base + path.sep) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) { res.writeHead(404); res.end(); return; }
+    // the file's real path (links followed) must itself lie under root and inside an allowed folder's real path:
+    // a symbolic link in a film's folder must not serve a file from outside it
+    let real = '';
+    try { real = fs.realpathSync(file); } catch { real = ''; }
+    const inside = (p) => p.startsWith(realBase + path.sep);
+    const allowedReal = !prefixes || prefixes.some((x) => { try { const d = fs.realpathSync(path.resolve(base, '.' + x)); return real === d || real.startsWith(d + path.sep); } catch { return false; } });
+    if (rel === null || !real || (prefixes && !pathAllowed((req.url || '/').split('?')[0], prefixes)) || !file.startsWith(base + path.sep) || !inside(real) || !allowedReal || fs.statSync(real).isDirectory()) { res.writeHead(404); res.end(); return; }
     res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-store' });
-    fs.createReadStream(file).pipe(res);
+    fs.createReadStream(real).pipe(res);
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   return { server, base: `http://127.0.0.1:${server.address().port}` };
@@ -74,6 +81,35 @@ export function launchOptions(mode = process.env.ENGINE_BROWSER || 'chrome') {
   }
   throw new Error(`ENGINE_BROWSER must be "chrome" or "swiftshader", not "${mode}"`);
 }
+
+/**
+ * Chromium flags that keep a film's browser off the network without relying on intercepting each channel (the
+ * second line of defence behind the request fence): every host name resolves to nothing (`~NOTFOUND`; the local
+ * server is reached by its IP literal), no proxy is used, and WebRTC may use no UDP that is not proxied (there
+ * is no proxy). IP literals other than the local server's are not stopped by these flags: they are stopped by
+ * the request fence, the refusal of WebRTC and workers in the page, and the container's lack of a network.
+ */
+/** The worker image's own font configuration (worker/Dockerfile): the system's, without any user source. */
+export const IMAGE_FONTCONFIG = '/opt/viralfarm/fontconfig/fonts.conf';
+
+export const FENCE_ARGS = ['--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1', '--no-proxy-server', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp', '--webrtc-ip-handling-policy=disable_non_proxied_udp', '--disable-background-networking', '--disable-domain-reliability', '--disable-component-update'];
+
+/**
+ * The page-start script that refuses what a film never needs and the request fence cannot follow everywhere:
+ * dedicated and shared workers, service workers and WebRTC (each refused at construction, and reported as a
+ * fence refusal), and every kind of storage (localStorage, sessionStorage, IndexedDB, the Cache API, cookies:
+ * unavailable, so no state can outlive a page).
+ */
+const PAGE_GUARD = `(() => {
+  const refuse = (what) => { try { window.__vfRefuse && window.__vfRefuse(what); } catch (e) {} return new DOMException(what + ' is not allowed in a film (the render fence)', 'SecurityError'); };
+  const block = (obj, name) => { try { if (!(name in obj)) return; Object.defineProperty(obj, name, { value: function () { throw refuse(name); }, writable: false, configurable: false }); } catch (e) {} };
+  for (const n of ['Worker', 'SharedWorker', 'RTCPeerConnection', 'webkitRTCPeerConnection', 'RTCIceTransport', 'RTCSctpTransport']) block(window, n);
+  try { Object.defineProperty(Navigator.prototype, 'serviceWorker', { get() { throw refuse('ServiceWorker'); }, configurable: false }); } catch (e) {}
+  for (const n of ['localStorage', 'sessionStorage', 'indexedDB', 'caches', 'cookieStore']) {
+    try { Object.defineProperty(window, n, { get() { throw new DOMException(n + ' is not available to a film: a frame may depend only on its time', 'SecurityError'); }, configurable: false }); } catch (e) {}
+  }
+  try { Object.defineProperty(Document.prototype, 'cookie', { get() { return ''; }, set() {}, configurable: false }); } catch (e) {}
+})();`;
 
 /**
  * Opens `/engine/index.html?film=<film>` and waits until the page says it is ready.
@@ -97,29 +133,37 @@ export async function openPage({ film = '/engine/films/sample/film.js', root = r
   const { width, height } = framePixels(scale);
   const prefixes = fence ? filmPrefixes(film) : null;
   const { server, base } = await serve(root, prefixes);
+  // fontconfig and the browser's caches read nothing a job can write: in the image the browser uses the image's
+  // own font configuration (IMAGE_FONTCONFIG, or ENGINE_FONTCONFIG if set), and HOME and the XDG folders point at
+  // a fresh empty folder made for this browser and removed with it
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'vf-browser-'));
+  const env = { ...process.env, HOME: home, XDG_CONFIG_HOME: path.join(home, 'config'), XDG_CACHE_HOME: path.join(home, 'cache'), XDG_DATA_HOME: path.join(home, 'data') };
+  const fontconfig = process.env.ENGINE_FONTCONFIG || (fs.existsSync(IMAGE_FONTCONFIG) ? IMAGE_FONTCONFIG : '');
+  if (fontconfig) env.FONTCONFIG_FILE = fontconfig;
+  const opts = launchOptions(mode);
   let browser;
   try {
-    browser = await chromium.launch(launchOptions(mode));
+    browser = await chromium.launch({ ...opts, env, args: [...opts.args, ...(fence ? FENCE_ARGS : [])] });
   } catch (e) {
-    server.close();
+    server.close(); fs.rmSync(home, { recursive: true, force: true });
     throw e;
   }
   const close = async () => {
     await Promise.race([browser.close(), new Promise((r) => setTimeout(r, 5000))]).catch(() => {});
     server.close();
+    fs.rmSync(home, { recursive: true, force: true });
   };
   const requests = [], failed = [], blocked = [];
-  try {
-    const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 1, serviceWorkers: fence ? 'block' : 'allow' });
-    let reject;
-    const broken = new Promise((_, r) => { reject = r; });
-    broken.catch(() => {});
-    const outside = (url) => {
-      blocked.push(url);
-      reject(Object.assign(new Error(`the film asked for ${url}, which is outside the film's folder and the engine (allowed: ${prefixes.join(', ')} on ${base})`), { blocked }));
-    };
+  let reject = () => {};
+  const outside = (url) => {
+    blocked.push(url);
+    reject(Object.assign(new Error(`the film asked for ${url}, which is outside the film's folder and the engine (allowed: ${prefixes.join(', ')} on ${base})`), { blocked }));
+  };
+
+  /** A page in a new browser context (nothing shared with any other: no storage, no cache), fenced, not yet loaded. */
+  const newPage = async () => {
+    const ctx = await browser.newContext({ viewport: { width: W, height: H }, deviceScaleFactor: 1, serviceWorkers: fence ? 'block' : 'allow' });
     if (fence) {
-      const ctx = page.context();
       await ctx.route('**/*', (route) => {
         const url = route.request().url();
         let ok = false;
@@ -129,7 +173,10 @@ export async function openPage({ film = '/engine/films/sample/film.js', root = r
         return route.abort('blockedbyclient');
       });
       await ctx.routeWebSocket(() => true, (ws) => { outside(ws.url()); ws.close({ code: 1008, reason: 'refused by the render fence' }); });
+      await ctx.exposeBinding('__vfRefuse', (_src, what) => outside(`${what} (refused in the page)`));
+      await ctx.addInitScript(PAGE_GUARD);
     }
+    const page = await ctx.newPage();
     page.on('request', (req) => requests.push(req.url()));
     page.on('requestfailed', (req) => { failed.push(req.url()); reject(new Error(`the page could not load ${req.url()}: ${req.failure()?.errorText}`)); });
     page.on('response', (res) => { if (res.status() >= 400) { failed.push(res.url()); reject(new Error(`the page asked for a file the server does not have: ${res.url()} (${res.status()})`)); } });
@@ -139,15 +186,37 @@ export async function openPage({ film = '/engine/films/sample/film.js', root = r
       if (log && (m.type() === 'error' || m.type() === 'warning')) log(`[${m.type()}] ${m.text()}`);
     });
     if (onPage) await onPage(page, base);
-    await page.goto(`${base}/engine/index.html?film=${encodeURIComponent(film)}${scale === 1 ? '' : `&scale=${scale}`}`);
+    return page;
+  };
+
+  /** Loads the film into `page` and waits until it is ready; fails at once on the page's own error. */
+  const load = async (page, sc = scale) => {
+    const broken = new Promise((_, r) => { reject = r; });
+    broken.catch(() => {});
+    await Promise.race([page.goto(`${base}/engine/index.html?film=${encodeURIComponent(film)}${sc === 1 ? '' : `&scale=${sc}`}`), broken]);
     const ready = page.waitForFunction('window.ready === true || !!window.engineError', null, { timeout, polling: 100 })
       .then(() => page.evaluate(() => window.engineError || null))
       .then((err) => { if (err) throw new Error(`[engine] ${err}`); });
     await Promise.race([ready, broken]);
     // from here a failed or refused request is recorded, not thrown: the caller checks `failed` and `blocked`
     reject = () => {};
+  };
+
+  try {
+    const page = await newPage();
+    await load(page);
     const renderer = await page.evaluate(() => window.engineRenderer);
-    return { page, browser, base, renderer, requests, failed, blocked, scale, width, height, close };
+    /**
+     * The film loaded again in a new browser context: a really fresh page (no storage, no history), in the same
+     * browser, at `scale` (default: this page's). Returns { page, close }. Refusals and failures go to the same lists.
+     */
+    const fresh = async ({ scale: sc = scale } = {}) => {
+      framePixels(sc);
+      const p2 = await newPage();
+      try { await load(p2, sc); } catch (e) { await p2.context().close().catch(() => {}); throw e; }
+      return { page: p2, close: () => p2.context().close().catch(() => {}) };
+    };
+    return { page, browser, base, renderer, requests, failed, blocked, scale, width, height, fresh, close };
   } catch (e) {
     await close();
     if (blocked.length && !e.blocked) e.blocked = blocked;
@@ -155,9 +224,14 @@ export async function openPage({ film = '/engine/films/sample/film.js', root = r
   }
 }
 
-/** The frame on screen as PNG bytes (to `file` too, if given), at the page's drawing size. No time limit: a frame in software can take many seconds. */
+/**
+ * The frame on screen as PNG bytes (to `file` too, if given): the drawing-size rectangle at the page's top-left
+ * corner, where the stage and its canvases are laid out (the window itself stays 1080 x 1920 at every scale). No
+ * time limit: a frame in software can take many seconds.
+ */
 export async function still(page, file = undefined) {
-  const { width, height } = page.viewportSize() || { width: W, height: H };
+  const scale = await page.evaluate(() => window.engineScale ?? 1);
+  const { width, height } = framePixels(scale);
   return page.screenshot({ path: file, type: 'png', clip: { x: 0, y: 0, width, height }, timeout: 0 });
 }
 

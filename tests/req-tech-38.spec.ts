@@ -4,7 +4,8 @@
 import { describe, it, expect, afterAll } from 'vitest';
 import fs from 'node:fs';
 import net from 'node:net';
-import { openPage } from '../engine/tools/page.mjs';
+import { openPage, launchOptions, FENCE_ARGS } from '../engine/tools/page.mjs';
+import { chromium } from 'playwright-core';
 import { render } from '../worker/index.mjs';
 import { SAMPLE, fixtureFilm, tempDir } from './helpers/worker-media';
 
@@ -53,6 +54,38 @@ describe('REQ-TECH-38 no requests outside the job folder and the engine', () => 
       expect(await status('/engine/..%2fpackage.json')).toBe(404);
       expect(await status('/node_modules/playwright-core/package.json')).toBe(404);
     } finally { await p.close(); }
+  });
+
+  it('workers, shared workers, service workers and WebRTC are refused in the page; a film that makes one fails the render', async () => {
+    const p = await openPage({ film: SAMPLE });
+    try {
+      const got = await p.page.evaluate(() => {
+        const tryIt = (f: () => unknown) => { try { f(); return 'made'; } catch (e: any) { return e.name; } };
+        return {
+          worker: tryIt(() => new Worker('data:text/javascript,')),
+          shared: tryIt(() => new (window as any).SharedWorker('data:text/javascript,')),
+          rtc: tryIt(() => new RTCPeerConnection()),
+          sw: tryIt(() => navigator.serviceWorker),
+        };
+      });
+      expect(got).toEqual({ worker: 'SecurityError', shared: 'SecurityError', rtc: 'SecurityError', sw: 'SecurityError' });
+      await new Promise((r) => setTimeout(r, 300));                         // the reports travel to Node
+      expect(p.blocked.length).toBe(4);                                     // each refusal is reported
+    } finally { await p.close(); }
+  });
+
+  it('the second line of defence, without any request interception: the browser resolves no host name', async () => {
+    const got: string[] = [];
+    const server = net.createServer((sock) => { got.push('connected'); sock.destroy(); });
+    await new Promise<void>((r) => server.listen(47402, '127.0.0.1', () => r()));
+    const o = launchOptions();
+    const browser = await chromium.launch({ ...o, args: [...o.args, ...FENCE_ARGS] });
+    try {
+      const page = await browser.newPage();
+      const r = await page.evaluate(async () => { try { await fetch('http://localhost:47402/'); return 'reached'; } catch (e: any) { return 'failed'; } });
+      expect(r).toBe('failed');
+      expect(got).toEqual([]);
+    } finally { await browser.close(); await new Promise<void>((r) => server.close(() => r())); }
   });
 
   it('the sample film, which loads only the engine, three.js and its own folder, renders and records what it loaded', async () => {

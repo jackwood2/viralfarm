@@ -35,7 +35,9 @@ export async function build(E) {                       // E holds every helper b
 }
 ```
 
-`words.json` is the voice's timings, in the order spoken:
+`words.json` is the voice's timings, in the order spoken (before there is a voice, write your own estimate at
+about 2.6 words a second with short pauses at commas; the pipeline replaces it with the voice's real timings,
+so time every cue with `words.at(...)`, never with a number):
 `[{ "w": "You", "s": 0.05, "e": 0.26 }, { "w": "jump,", "s": 0.28, "e": 0.62 }, ...]` — `w` the word as
 written (punctuation allowed), `s` and `e` its start and end in seconds. `words.at('phrase')` is when a
 phrase starts, `words.atEnd('phrase')` when it ends, `words.end` when the last word ends. Phrases and the
@@ -49,15 +51,26 @@ saying what is wrong and what the right shape is.
 
 **A shot starts with a cut unless you say otherwise.** The render checks the picture: at each shot's start
 it must change sharply (a new angle, a new place), and not on the frames just before or after. A shot the
-camera moves into without a cut is written `[T2, 'rise', 'continuous']`. The film may load files only from
-its own folder (`words.json`, …) and the engine; anything else stops the render.
+camera moves into without a cut is written `[T2, 'rise', 'continuous']`; then there must be no hard cut near
+it (within a second), and what the shot is about must be on screen from its first frame. The film may load
+files only from its own folder (`words.json`, …) and the engine, may not start workers, WebRTC or service
+workers, and has no storage (`localStorage` and the rest throw): anything else stops the render.
 
-Check a film: `node engine/tools/still.mjs --film /<folder>/film.js --out out/<name> 0.5 3.0` writes stills
-(only at the times you give: the default folder `out/stills/` is shared, so name your own);
+Check a film, from the repository's top folder (`--film` is the film's URL path under it, e.g.
+`/films/taxi/film.js` for `films/taxi/film.js`; `--out` is an ordinary folder path):
+`node engine/tools/still.mjs --film /<folder>/film.js --out out/<name> 0.5 3.0` writes stills (only at the
+times you give: the default folder `out/stills/` is shared, so name your own);
 `node engine/tools/check.mjs --film /<folder>/film.js --things "you,the car"` checks the named things'
-framing every 0.25 s (`--step 0.1` for finer) and that frames do not depend on order. Stills show four
-moments; check sees forty in ten seconds, so it finds the framing slips between your stills. Run it before
-you call a film done.
+framing every 0.25 s (`--step 0.1` for finer), that frames do not depend on order, and the shot list against
+the picture exactly as the render does (every cut really cuts; a `'continuous'` shot hides no cut). Stills show
+four moments; check sees forty in ten seconds, so it finds the slips between your stills. It also prints, per
+shot, advice: **fill** (the share of the safe area with detail in it, and the share covered by named things)
+and **motion** (how much the picture's big shapes change per second, and the slowest quarter-second), and the
+first second's motion. Aim for: fill at least 0.4 with detail and 0.1 named things; motion at least 60 on
+average in every shot, never below 30 for a quarter-second except a deliberate held last beat, and at least
+80 in the first second. These are advice, not faults: a weak opening (a still first second, half the frame
+empty field) measured 51 and 0.25 there; the sample measures 100 and 0.42. They do not judge a slow drift
+over a busy city, which reads as motion. Run check before you call a film done.
 
 ## What makes a short hold attention
 
@@ -93,6 +106,12 @@ side-on fills the safe area's width (860 px) at about 14 m; a person beside it i
 the distance and everything doubles; a wider fov shrinks it. *Aim below the subject*: the safe area's
 centre is y 845, about 115 px above the frame's centre, so to put a subject there aim the camera at a point
 about 0.06 × 0.73 d m below it (0.6 m at 14 m).
+
+*A camera rising with a subject* keeps its distance: move `from` and `to` up together. *Looking down* at a
+subject from height h, the subject's on-screen size follows the straight-line distance √(h² + d²), not d, and
+the ground behind it fills the frame: tilt no steeper than about 45° unless the ground is the point. *Angled
+subjects*: a thing turned towards the camera, rolling or tumbling, has a box up to about 1.4 times its side-on
+size (a 4.6 m car seen corner-on spans about 6 m): frame it with that margin, or the box leaves `SAFE`.
 
 **Sky and ground.** `E.skyDome(stops)`: each stop is `[elevation, colour]`, elevation from -1 (straight
 down) through 0 (the horizon) to 1 (straight up), in rising order, at least two. Avoid going from blue to

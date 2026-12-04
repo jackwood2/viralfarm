@@ -113,21 +113,39 @@ puts it), for a page that opens a WebSocket to an outside host (`wss://example.c
 for a grade carried from one shot into later frames (2,040,441 px differ); an unbroken copy passes.
 
 **The drawing scale.** `/engine/index.html?film=…&scale=0.5` (and `openPage({ scale })`) draws the frame
-at that share of 1080 × 1920 (rounded to even pixels): the WebGL canvas, every render target of the
-finishing pass and the lettering canvas are that size. Everything a film sees stays in 1080 × 1920 units
+at that share of 1080 × 1920 (rounded to even pixels): the WebGL canvas's and the lettering canvas's drawing
+buffers and every render target of the finishing pass are that size, and the stage and canvases are laid out at
+that size in the page's top-left corner. The window itself stays 1080 × 1920 at every scale (`innerWidth`,
+`innerHeight`, `devicePixelRatio` 1), and a frame (`still`) is the drawing-size rectangle of the screen at the
+top-left corner. Everything a film sees stays in 1080 × 1920 units
 (`E.W`, `E.H`, `SAFE`, the things' and letters' boxes, `E.project`), blur sizes are fractions of the frame,
 and lettering is drawn through a scaled transform with its shadows scaled to match, so the composition is
 the same at any scale. Drafts use it (`REQ-TECH-39`). Grain and one-pixel lines are per pixel, so they are
 relatively coarser in a smaller drawing.
 
 **The fence** (`REQ-TECH-38`, on by default in `openPage`). The local server serves only `/engine/`,
-`/node_modules/three/` and the film's own folder (the folder of its URL path), and answers everything else
-404. In the browser, every request to anything else (from the page, a worker or a beacon; to the local
-server or another address) is refused before it is sent, every WebSocket is refused, and service workers
-are blocked. Before the page is ready a refusal fails `openPage` with the address; after it, the address
-is added to the returned `blocked` list. Not covered: WebRTC, whose connections do not pass through the
-browser tool's interception; the worker container's lack of any network (`REQ-TECH-43`) closes that.
-`openPage({ fence: false })` turns the fence off, for tools only.
+`/node_modules/three/` and the film's own folder (the folder of its URL path), resolving links to their real
+paths, and answers everything else 404. In the browser, every request to anything else (from the page, an
+iframe or a beacon; to the local server or another address) is refused before it is sent, and every
+WebSocket is refused. A script run before the film in every frame refuses what the interception cannot follow
+everywhere: dedicated and shared workers, service workers and WebRTC (`RTCPeerConnection`) are refused at
+construction, and storage (`localStorage`, `sessionStorage`, IndexedDB, the Cache API, cookies) is unavailable,
+so no state outlives a page. Behind that, Chromium is started so it resolves no host name
+(`--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1`), uses no proxy, and lets WebRTC use no
+unproxied UDP. Before the page is ready a refusal fails `openPage` with the address (or the refused
+constructor); after it, it is added to the returned `blocked` list. What remains: a connection to an IP
+literal by a channel none of the above sees (none of the 28 the Verifier tried); WebRTC's lower layers if a
+film could reach them without `RTCPeerConnection`. The worker container's lack of any network (`REQ-TECH-43`)
+is what closes those. `openPage({ fence: false })` turns the fence off, for tools only.
+
+**A fresh page.** `openPage(...).fresh({ scale })` loads the film again in a new browser context (no storage,
+no cache, nothing shared with the first page), in the same browser: what the render pipeline's time check uses
+as "drawn first by a fresh browser".
+
+**Fonts in the image.** When the worker image's font configuration exists (`IMAGE_FONTCONFIG`,
+`/opt/viralfarm/fontconfig/fonts.conf`: the system's with every user source left out), every browser uses it,
+and `HOME` and the XDG folders point at a fresh empty folder made for that browser, so nothing a job writes
+can change which fonts are drawn.
 
 ## Running it
 

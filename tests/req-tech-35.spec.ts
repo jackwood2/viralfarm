@@ -5,7 +5,8 @@
 // this test: the voice's onset lands on its own sample (not 21 ms late, the AAC priming of a second encode),
 // both streams start at 0, and the track holds exactly the packets of one encode over the whole length.
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { render, join, AAC_PRIMING } from '../worker/index.mjs';
+import fs from 'node:fs';
+import { render, join, AAC_PRIMING, editLists } from '../worker/index.mjs';
 import { SAMPLE, tempDir, makeTone, makeVoiceWithOnset, onsetOf, packets, audioSamples, probeJson } from './helpers/worker-media';
 
 const tmp = tempDir('tech35');
@@ -66,6 +67,55 @@ describe('REQ-TECH-35 one audio track, encoded once, within a frame of the pictu
     const { a, vSec, aSec } = streams(out);
     expect(a).toHaveLength(1);
     expect(Math.abs(aSec - vSec)).toBeLessThanOrEqual(1 / FPS);
+  });
+
+  // decision 42 (Yesh and Jack) as a setting: what each AUDIO_START gives, decoded by ffmpeg, for a voice of 2 ms
+  // clicks at known times (the measurement of tests/render-verify2-audio.spec.ts)
+  const CLICKS = [0, 5, 10, 15, 20, 25, 30, 50, 100, 500, 1000];
+  const clicks = () => {
+    const SR = 48000, N = Math.round(1.45 * SR), b = Buffer.alloc(44 + N * 2);
+    b.write('RIFF', 0); b.writeUInt32LE(36 + N * 2, 4); b.write('WAVEfmt ', 8); b.writeUInt32LE(16, 16); b.writeUInt16LE(1, 20); b.writeUInt16LE(1, 22);
+    b.writeUInt32LE(SR, 24); b.writeUInt32LE(SR * 2, 28); b.writeUInt16LE(2, 32); b.writeUInt16LE(16, 34); b.write('data', 36); b.writeUInt32LE(N * 2, 40);
+    for (const ms of CLICKS) { const s0 = Math.round((ms / 1000) * SR); for (let i = 0; i < 96; i++) b.writeInt16LE(Math.round(0.8 * 32767 * Math.sin((2 * Math.PI * 1000 * i) / SR)), 44 + (s0 + i) * 2); }
+    const f = tmp.file('clicks.wav'); fs.writeFileSync(f, b); return f;
+  };
+  const heard = (file: string) => {
+    const x = audioSamples(file), found: number[] = []; let last = -1e9;
+    for (let i = 0; i < x.length; i++) if (Math.abs(x[i]) > 0.2) { if (i - last > 48) found.push(Math.round((i / 48000) * 10000) / 10); last = i; }
+    return found;
+  };
+  const withMode = async (mode: string) => {
+    const old = process.env.AUDIO_START;
+    process.env.AUDIO_START = mode;
+    try { const out = tmp.file(`mode-${mode}.mp4`); const rec = await join({ segments: segs, audio: clicks(), out }); return { out, rec, got: heard(out) }; }
+    finally { if (old === undefined) delete process.env.AUDIO_START; else process.env.AUDIO_START = old; }
+  };
+
+  it('AUDIO_START=trim-priming-silent-start (the default, as built): no edit lists; every click from 25 ms on exactly on time, the first 21.3 ms gone', async () => {
+    const { out, rec, got } = await withMode('trim-priming-silent-start');
+    expect(rec.audioStart).toBe('trim-priming-silent-start');
+    expect(editLists(out)).toBe(0);
+    expect(got[0]).toBeCloseTo((AAC_PRIMING / 48000) * 1000, 1);              // the 20 ms click's tail, from the 1,024th sample
+    expect(got.slice(1)).toEqual([25, 30, 50, 100, 500, 1000]);
+  });
+
+  it('AUDIO_START=late-21ms: no edit lists; every click heard, each 21.3 ms late', async () => {
+    const { out, rec, got } = await withMode('late-21ms');
+    expect(rec.audioStart).toBe('late-21ms');
+    expect(editLists(out)).toBe(0);
+    expect(got.length).toBe(CLICKS.length);
+    got.forEach((ms, i) => expect(Math.abs(ms - CLICKS[i] - (AAC_PRIMING / 48000) * 1000)).toBeLessThanOrEqual(0.1));
+  });
+
+  it('AUDIO_START=edit-list: edit lists in the file; every click heard, on time', async () => {
+    const { out, rec, got } = await withMode('edit-list');
+    expect(rec.audioStart).toBe('edit-list');
+    expect(editLists(out)).toBeGreaterThan(0);
+    expect(got.length).toBe(CLICKS.length);
+    got.forEach((ms, i) => expect(Math.abs(ms - CLICKS[i])).toBeLessThanOrEqual(0.1));
+    const { v, a } = streams(out);
+    expect(Number(v[0].start_time)).toBe(0);
+    expect(Number(a[0].start_time)).toBe(0);
   });
 
   it('a voice longer than the picture by more than a frame is refused, not cut', async () => {

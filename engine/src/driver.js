@@ -38,7 +38,11 @@ async function start() {
   THREE.ColorManagement.enabled = false;
   need(isNum(S) && S > 0 && S <= 1, 'the page', `?scale= must be a number above 0 and at most 1, not ${S}`);
   const canvas = document.getElementById('c'), oc = document.getElementById('o'), o = oc.getContext('2d');
-  document.getElementById('stage').style.width = `${PW}px`; document.getElementById('stage').style.height = `${PH}px`;
+  // the page (the window: innerWidth, innerHeight, devicePixelRatio) stays 1080 x 1920 at every scale, so a film
+  // reading the page's size sees the same numbers; the stage and the canvases are laid out at the drawing size
+  // PW x PH in its top-left corner (what lib/pipeline/probe.ts checks), and a frame is that rectangle of the screen
+  const stage = document.getElementById('stage');
+  stage.style.width = `${PW}px`; stage.style.height = `${PH}px`;
   for (const c of [canvas, oc]) { c.width = PW; c.height = PH; c.style.width = `${PW}px`; c.style.height = `${PH}px`; }
   const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, preserveDrawingBuffer: true });
   renderer.setSize(PW, PH, false); renderer.outputColorSpace = THREE.LinearSRGBColorSpace; renderer.autoClear = false;
@@ -115,7 +119,8 @@ async function start() {
     window.things = seen;
     return { t, shot: shotAt(t), drawn: !noDraw, things: seen, letters: noDraw ? [] : L.boxes.map((b) => ({ ...b })), offLayer: offLayer(r.scene), ...(r.info || {}) };
   };
-  window.filmEnd = F.end; window.shotTimes = shots; window.shotKinds = shotKinds; window.engineScale = S;
+  window.filmEnd = F.end; window.shotTimes = shots; window.shotKinds = shotKinds;
+  Object.defineProperty(window, 'engineScale', { value: S, writable: false, configurable: false });
   window.renderAt({ t: 0 });
   window.ready = true;
 }

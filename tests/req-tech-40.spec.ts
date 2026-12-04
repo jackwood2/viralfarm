@@ -6,7 +6,7 @@
 // must really change sharply at that frame (worker/cuts.mjs), so the shot times the check rests on are true.
 import { describe, it, expect, afterAll } from 'vitest';
 import fs from 'node:fs';
-import { syncReport, checkSync, renderFilm, config } from '../worker/index.mjs';
+import { syncReport, checkSync, renderFilm, config, measureCuts } from '../worker/index.mjs';
 import { SAMPLE, SAMPLE_BEATS, sampleWords, fixtureFilm, tempDir, makeTone } from './helpers/worker-media';
 
 const tmp = tempDir('tech40');
@@ -25,7 +25,7 @@ describe('REQ-TECH-40 the voice is in sync with the beats', () => {
     expect(r.beats[1]).toMatchObject({ firstFrame: 74, narrationStart: 2.56 });
     for (const b of r.beats) expect(Math.abs(b.offsetMs)).toBeLessThanOrEqual(100);
     // the landing is a declared cut and the picture cuts there; the rise is declared continuous, so not measured
-    expect(r.cuts!.map((c: any) => [c.shot, c.frame, c.ok])).toEqual([['land', 149, true]]);
+    expect(r.cuts!.map((c: any) => [c.shot, c.kind, c.frame, c.ok])).toEqual([['rise', 'continuous', 74, true], ['land', 'cut', 149, true]]);
   });
 
   it('the same film shifted 0.2 s late fails, naming the beat', async () => {
@@ -71,11 +71,29 @@ describe('REQ-TECH-40 the voice is in sync with the beats', () => {
     const out = tmp.file('late.mp4');
     const err = await renderFilm({ film: fixtureFilm('cut-late'), draft: true, audio: makeTone(tmp.file('v3.wav'), 1.9), out, beats, words }).catch((e: any) => e);
     expect(err.code).toBe('sync');
-    expect(err.message).toMatch(/shot "two" is declared to cut at frame 15, but the picture changes by [0-9.]+ there/);
+    expect(err.message).toMatch(/shot "two" is declared to cut at frame 15, but the picture changes by [0-9.]+ there, against [0-9.]+ before/);
     expect(fs.existsSync(out)).toBe(false);
     const honest = await syncReport({ film: '/tests/fixtures/films/cut-late/honest.js', beats, words: words.map((w, i) => (i === 2 ? { ...w, s: 1.3, e: 1.5 } : w)), fps: 30, scale: 0.25 });
     expect(honest.ok).toBe(true);
     expect(honest.cuts![0]).toMatchObject({ shot: 'two', frame: 39, ok: true });
+  });
+
+  it('a shot marked continuous may not hide a hard cut near its start, and its subjects must be on screen from its first frame', async () => {
+    const shots = [[0, 'one'], [1.0, 'two', 'continuous']];
+    const p = { page: null, end: 2, shots, kinds: { one: 'cut', two: 'continuous' } } as any;
+    // a stand-in page whose "pictures" are one brightness each (the byte drawn), so the guard's measure is exact:
+    // a picture that cuts hard at frame 39 (1.3 s), unchanged everywhere else
+    const pic = (n: number) => Buffer.from(String(n >= 39 ? 1 : 0));
+    const page = { evaluate: async (_f: unknown, [b64]: [string]) => Array(54 * 96).fill(30 * Number(Buffer.from(b64, 'base64').toString())) };
+    const fake = async (draw: any, pose: any) => measureCuts({ p: { ...p, page }, fps: 30, ratio: 1.5, floor: 1, contRatio: 3, window: 1, draw, pose });
+    const cuts = await fake(async (n: number) => pic(n), null);
+    expect(cuts[0]).toMatchObject({ shot: 'two', kind: 'continuous', ok: false });
+    expect(cuts[0].why).toMatch(/hard cut at frame 39/);
+    // no cut, but its subject appears only later
+    const flat = async () => Buffer.from('0');
+    const things = async (n: number) => ({ things: n >= 40 ? [{ name: 'the car', frac: 1 }] : [] });
+    const late = await fake(flat, things);
+    expect(late[0].why).toMatch(/"the car" on screen half a second into the shot but not at its first frame 30/);
   });
 
   it('a render without beats and word timings is refused unless the sync check is explicitly skipped', async () => {
