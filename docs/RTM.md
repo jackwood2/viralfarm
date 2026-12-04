@@ -90,7 +90,7 @@ table's Status column until you've seen it pass yourself.
 | `REQ-TECH-09` | `tests/req-tech-09.smoke.*` — against the deployed URL: the sign-in page loads over HTTPS and an API route answers | planned |
 | `REQ-TECH-10` | n/a — platform choice, not independently testable; exercised by `REQ-PROD-38`'s and `REQ-PROD-45`'s tests | n/a |
 | `REQ-TECH-11` | `tests/req-tech-11.spec.*` — a rendered video in Storage can be fetched by its owner and is refused to another creator and to an anonymous request that carries no signed link | planned |
-| `REQ-TECH-12` | `tests/req-tech-12.spec.*` — given a sample three.js scene and a voiceover file, the pipeline produces one valid vertical video file | planned |
+| `REQ-TECH-12` | `tests/req-tech-12.spec.*` — given a sample three.js scene and a voiceover file, the pipeline produces one valid vertical video file | passing |
 | `REQ-TECH-13` | `tests/req-tech-13.spec.*` — a job runs in its own container; from inside it, another job's files and non-job secrets are unreachable | planned |
 | `REQ-TECH-14` | n/a — model/engine choice, not independently testable; exercised by `REQ-PROD-46`'s test | n/a |
 | `REQ-TECH-15` | `tests/req-tech-15.spec.*` — a channel has one manual and one autopilot cap record; a reservation on one leaves the other's remaining budget unchanged | passing |
@@ -109,20 +109,20 @@ table's Status column until you've seen it pass yourself.
 | `REQ-TECH-28` | `tests/req-tech-28.spec.*` — spend-vs-cap read straight after each of reserve, settle, release and a cap change returns the cap, spend, reserved and remaining that the ledger implies; after a long random sequence of operations any stored total still equals the sum of the entries | passing |
 | `REQ-TECH-29` | `tests/req-tech-29.spec.*` — a cap change taking the creator's caps over the allowance is refused, also when two changes race; lowering a cap is accepted even when the creator's total is over the allowance, and below spend it leaves remaining at zero | passing |
 | `REQ-TECH-30` | `tests/req-tech-30.spec.*` — with a creator's own database role, inserts, updates and deletes on the ledger tables are refused and another creator's rows are not readable | failing |
-| `REQ-TECH-31` | `tests/req-tech-31.spec.*` — the final file's container, codec, size, frame rate, pixel format and audio codec are as stated, and the index is at the front of the file | planned |
-| `REQ-TECH-32` | `tests/req-tech-32.spec.*` — rendering frames 10 to 24 of the sample film yields a segment of exactly 15 frames whose first frame equals a still drawn at time 10 ÷ frame rate | planned |
-| `REQ-TECH-33` | `tests/req-tech-33.spec.*` — a frame drawn first by a fresh browser equals the same frame drawn mid-run; a deliberately history-dependent fixture film fails the render | planned |
-| `REQ-TECH-34` | `tests/req-tech-34.spec.*` — the sample film rendered in three chunks and joined has the same frame count and the same decoded frames as the film rendered in one piece | planned |
-| `REQ-TECH-35` | `tests/req-tech-35.spec.*` — the joined file has one audio track whose length is within one frame of the video's | planned |
-| `REQ-TECH-36` | `tests/req-tech-36.spec.*` — each segment's record names its renderer and image; joining two segments with different records is refused | planned |
-| `REQ-TECH-37` | `tests/req-tech-37.spec.*` — a film whose page throws, and one whose frame never finishes, each fail within the configured limit with the page's error in the message | planned |
-| `REQ-TECH-38` | `tests/req-tech-38.spec.*` — a film that fetches an outside address fails the render and names the address | planned |
-| `REQ-TECH-39` | `tests/req-tech-39.spec.*` — a draft render of the sample film has the draft size and frame rate and the same length in seconds as the final | planned |
-| `REQ-TECH-40` | `tests/req-tech-40.spec.*` — for the sample film and its word timings, every beat's first frame is within the tolerance of its narration's start; a film shifted by more fails | planned |
+| `REQ-TECH-31` | `tests/req-tech-31.spec.*` — the final file's container, codec, size, frame rate, pixel format and audio codec are as stated, and the index is at the front of the file | failing |
+| `REQ-TECH-32` | `tests/req-tech-32.spec.*` — rendering frames 10 to 24 of the sample film yields a segment of exactly 15 frames whose first frame equals a still drawn at time 10 ÷ frame rate | passing |
+| `REQ-TECH-33` | `tests/req-tech-33.spec.*` — a frame drawn first by a fresh browser equals the same frame drawn mid-run; a deliberately history-dependent fixture film fails the render | failing |
+| `REQ-TECH-34` | `tests/req-tech-34.spec.*` — the sample film rendered in three chunks and joined has the same frame count and the same decoded frames as the film rendered in one piece | failing |
+| `REQ-TECH-35` | `tests/req-tech-35.spec.*` — the joined file has one audio track whose length is within one frame of the video's | failing |
+| `REQ-TECH-36` | `tests/req-tech-36.spec.*` — each segment's record names its renderer and image; joining two segments with different records is refused | failing |
+| `REQ-TECH-37` | `tests/req-tech-37.spec.*` — a film whose page throws, and one whose frame never finishes, each fail within the configured limit with the page's error in the message | passing |
+| `REQ-TECH-38` | `tests/req-tech-38.spec.*` — a film that fetches an outside address fails the render and names the address | failing |
+| `REQ-TECH-39` | `tests/req-tech-39.spec.*` — a draft render of the sample film has the draft size and frame rate and the same length in seconds as the final | failing |
+| `REQ-TECH-40` | `tests/req-tech-40.spec.*` — for the sample film and its word timings, every beat's first frame is within the tolerance of its narration's start; a film shifted by more fails | failing |
 | `REQ-TECH-41` | `tests/req-tech-41.spec.*` — a file written outside the work folder during a stage is absent from the next container; the stage's changed files are present | planned |
 | `REQ-TECH-42` | `tests/req-tech-42.spec.*` — inside a job's container no environment variable or file holds a database, storage or provider credential | planned |
 | `REQ-TECH-43` | `tests/req-tech-43.spec.*` — from inside the container a request to an address off the allow-list fails, the process is not root, and a run over the time limit is stopped | planned |
-| `REQ-TECH-44` | `tests/req-tech-44.spec.*` — the image file pins every version (no floating tags); two containers from the image draw an identical frame | planned |
+| `REQ-TECH-44` | `tests/req-tech-44.spec.*` — the image file pins every version (no floating tags); two containers from the image draw an identical frame | failing |
 | `REQ-TECH-45` | `tests/req-tech-45.spec.*` — a job record carries every listed field; each allowed move succeeds and a disallowed one (for example `done` to `running`) is refused by the code and by the database | failing |
 | `REQ-TECH-46` | `tests/req-tech-46.spec.*` — two workers claiming at once: one gets the job; after the holder stops renewing, the lease runs out and another worker can claim | passing |
 | `REQ-TECH-47` | `tests/req-tech-47.spec.*` — finishing a stage records the result, settles the reservation and advances the job together; a finish from a worker whose lease ran out is refused and changes nothing | passing |
