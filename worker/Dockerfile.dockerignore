@@ -1,0 +1,7 @@
+# Build context for worker/Dockerfile: only what the image needs.
+*
+!package.json
+!package-lock.json
+!engine
+!worker
+worker/**/*.partial.mp4

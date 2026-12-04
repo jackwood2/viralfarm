@@ -1,0 +1,80 @@
+// Types for the render pipeline's public API (worker/index.mjs). See worker/README.md.
+
+export interface Config {
+  DRAFT_SCALE: number; DRAFT_FPS: number; SYNC_TOLERANCE_MS: number; PAGE_READY_TIMEOUT: number; FRAME_TIMEOUT: number;
+  MIN_VIDEO_SECONDS: number; MAX_VIDEO_SECONDS: number; FINAL_FPS: number; ENCODE_QP: number; ENCODE_THREADS: number;
+  TIME_CHECK_FRAMES: number;
+}
+export function config(): Config;
+export const CONFIG_NAMES: string[];
+
+export type RenderErrorCode = 'bad-input' | 'page-not-ready' | 'page-error' | 'frame-timeout' | 'outside-request' | 'renderer'
+  | 'time-dependence' | 'encode' | 'join-mismatch' | 'join-gap' | 'audio' | 'length' | 'sync';
+export class RenderError extends Error {
+  constructor(code: RenderErrorCode, message: string, details?: unknown);
+  code: RenderErrorCode;
+  details?: unknown;
+}
+
+export type Mode = 'chrome' | 'swiftshader';
+export interface RenderOptions {
+  film: string; first: number; count: number; scale?: number; fps?: number; out: string; mode?: Mode;
+  pageReadyTimeout?: number; frameTimeout?: number; timeCheckFrames?: number; keepFrames?: string | null;
+  log?: ((line: string) => void) | null;
+}
+export interface SegmentRecord {
+  kind: 'segment'; version: number; film: string; first: number; count: number; fps: number; scale: number;
+  width: number; height: number; seconds: number; renderer: string; browser: string; mode: Mode; image: string;
+  encoder: { ffmpeg: string; args: string[] }; timeCheck: { frame: number; differing: number }[];
+  loaded: string[]; blocked: string[]; file: string; drawMsPerFrame: number; totalMs: number;
+}
+export function render(opts: RenderOptions): Promise<SegmentRecord>;
+export function readRecord(file: string): any;
+export function recordPath(file: string): string;
+export function timeCheckSamples(first: number, count: number, k: number): number[];
+
+export interface FilmRecord {
+  kind: 'film'; version: number; film: string; frames: number; fps: number; width: number; height: number;
+  seconds: number; audioSeconds: number; videoSeconds: number; renderer: string; browser: string; mode: Mode;
+  image: string; encoder: { ffmpeg: string; args: string[] }; segments: { file: string; first: number; count: number }[];
+  audio: string[]; file: string; [extra: string]: unknown;
+}
+export interface JoinOptions {
+  segments: string[]; audio: string | string[]; out: string; lengthBounds?: { min: number; max: number } | null;
+  expectFrames?: number | null; extra?: Record<string, unknown>;
+}
+export function join(opts: JoinOptions): Promise<FilmRecord>;
+export const MUST_MATCH: string[];
+
+export interface Chunk { first: number; count: number }
+export function plan(opts: { frames: number; chunkFrames: number; fps?: number }): Chunk[];
+export function filmFrames(end: number, fps: number): number;
+export function filmInfo(opts: { film: string; mode?: Mode; timeout?: number }): Promise<{ end: number; shots: [number, string][]; renderer: string; browser: string }>;
+
+export interface Word { w: string; s: number; e: number }
+export interface Beat { shot: string; word: number }
+export interface SyncBeat { shot: string; word: number; text: string; shotStart: number; narrationStart: number; firstFrame: number; frameTime: number; offsetMs: number; ok: boolean }
+export interface SyncResult { ok: boolean; fps: number; toleranceMs: number; beats: SyncBeat[]; failures: SyncBeat[] }
+export function checkSync(opts: { shots: [number, string][]; beats: Beat[]; words: Word[] | string; fps: number; toleranceMs?: number }): SyncResult;
+export function syncReport(opts: { film: string; beats: Beat[]; words: Word[] | string; fps?: number; toleranceMs?: number; mode?: Mode; timeout?: number }): Promise<SyncResult>;
+export function firstFrameAt(start: number, fps: number): number;
+export function describeSyncFailures(r: SyncResult): string;
+
+export interface RenderFilmOptions {
+  film: string; audio: string | string[]; out: string; draft?: boolean; scale?: number; fps?: number; chunkFrames?: number;
+  concurrency?: number; beats?: Beat[]; words?: Word[] | string; skipSync?: boolean; keepSegments?: boolean;
+  lengthBounds?: { min: number; max: number }; mode?: Mode; pageReadyTimeout?: number; frameTimeout?: number;
+  timeCheckFrames?: number; log?: ((line: string) => void) | null;
+}
+export function renderFilm(opts: RenderFilmOptions): Promise<{ file: string; record: FilmRecord; segments: string[]; segmentRecords: SegmentRecord[]; sync: SyncResult | null }>;
+
+export function encodeFrames(opts: { pattern: string; first: number; count: number; fps: number; scale: number; out: string; qp?: number; threads?: number; single?: boolean }): Promise<string[]>;
+export function encodeSettings(opts: { fps: number; scale: number; qp: number; threads: number }): string[];
+export function probe(file: string, opts?: { count?: boolean; data?: boolean }): Promise<any>;
+export function topLevelBoxes(file: string): { type: string; offset: number; size: number }[];
+export function sizeFor(scale: number): { width: number; height: number };
+export function gopFor(fps: number): number;
+export function ffmpegVersion(): string;
+export function imageIdentity(): string;
+export function openFilm(opts: { film: string; mode?: Mode; timeout?: number }): Promise<any>;
+export function allowedPrefixes(film: string): string[];

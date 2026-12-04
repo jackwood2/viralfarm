@@ -71,3 +71,41 @@ What it shows:
   repeats, the finishing pass), and what the 0.7 s of scene preparation is.
 - Half-size frames for drafts.
 - A rented x86 machine, and a rented machine with an NVIDIA card passed into the container.
+
+## llvmpipe against SwiftShader, inside the worker image (2026-12-04)
+
+An experiment (BUILD-PLAN task 8); the image's renderer stays SwiftShader. Script:
+`worker/bench/renderers.mjs` (it launches Chromium itself, since it needs flags the engine's `openPage`
+does not offer; the page, the server and the pixel comparison are the engine's). Same developer machine
+as above (Docker Desktop, arm64), the worker image built from `worker/Dockerfile` (Playwright 1.63.0's
+Chromium 153, Mesa 25.2.8 with LLVM 20 from the base image, Xvfb from the base image). **What was drawn:**
+frames 90 to 119 (3.0 to 4.0 s) of the engine's sample film, the middle of its fast move (motion blur, six
+pictures a frame), 1080 × 1920; one Chrome; `--memory=7g --shm-size=2g`; time per frame is `renderAt` plus
+the PNG screenshot. llvmpipe: `--use-gl=angle --use-angle=gl --ignore-gpu-blocklist --no-sandbox`,
+`LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe`, under `xvfb-run`; SwiftShader: the image's flags.
+Every run read the browser's own renderer string and stopped unless it named the renderer asked for.
+
+| Cores (`--cpus`) | SwiftShader | llvmpipe | llvmpipe faster by |
+|---|---|---|---|
+| 4 (30 frames each) | 2.51 s a frame (2.31 to 3.93) | 1.50 s (1.35 to 1.60) | 1.7 times |
+| 2 (15 frames each) | 4.01 s (3.59 to 5.43) | 3.53 s (2.97 to 3.98) | 1.1 times |
+
+What it shows:
+
+- **The silent fallback is real.** Asked for llvmpipe with no display, Chromium reported
+  `ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device ...))`, that is, SwiftShader, and drew without
+  complaint. With Xvfb it reported `ANGLE (Mesa, llvmpipe (LLVM 20.1.2 128 bits), OpenGL 4.5)`, headless
+  or not. The renderer must be asserted, as the pipeline does.
+- **`xvfb-run` hangs as the container's first process**: run without `docker run --init`, it never started
+  the command and the container sat idle until killed. With `--init` it works.
+- **The gain is smaller than Microlink's** (their about 4 times alone, 2 under load, for their page): 1.7
+  times on 4 cores, 1.1 times on 2. Not explained here: one guess is that llvmpipe starts one thread per
+  core it sees (`LP_NUM_THREADS`, Mesa's documentation), and `nproc` in the container said 11 while
+  `--cpus` capped it at 2 or 4, so its threads competed for a small share. Setting `LP_NUM_THREADS` to the
+  core count was not tried.
+- **The pictures differ a lot**: the middle frame (105) drawn by each differs in 93% of its pixels, by up
+  to 214 of 255 (the whole frame; not looked at by eye). One film must be drawn by one renderer.
+- SwiftShader here (2.5 s a frame on 4 cores) is faster than the 7.4 s measured earlier on 4 cores for
+  the heavy second of the source film: a different, lighter film; not comparable.
+
+Not tried: `LP_NUM_THREADS`, several Chromes at once, the whole film, an x86 machine, a rented one.
