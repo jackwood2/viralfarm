@@ -1,7 +1,9 @@
 // REQ-PROD-64 (the refund part only): the team can give credits back by hand; a refund is its own
 // entry on the creator's balance, recording who gave it and why.
-// RTM: a refund by the team is one entry with who and why and raises the balance. (The automatic crash
-// report, the row's second half, is not built here and not tested here.)
+// RTM: a refund by the team is one entry with who and why and raises the balance; a worker killed mid-work
+// produces one report to the team carrying the cost the creator was charged for the lost work.
+// The refund half is lib/credits'; the crash report and the team's refund from it are lib/projects' (the
+// second describe below, with a worker process killed by SIGKILL: tests/helpers/projects-child-worker.ts).
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { createLedgerTestDb, newCreator, project, key, env, CREDIT, entryCount, type LedgerTestDb } from './helpers/credits-db';
 import { balance, charge, refund } from '../lib/credits';
@@ -57,5 +59,71 @@ describe('REQ-PROD-64 a refund by the team', () => {
     expect(b.duplicate).toBe(true);
     expect(b.entry.id).toBe(a.entry.id);
     expect(await balance(t.pool, creatorId)).toBe(2 * CREDIT);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------
+// The crash report (lib/projects)
+// ---------------------------------------------------------------------------------------------------
+import { createProject, crashReports, refundCrash } from '../lib/projects';
+import {
+  projectWorld, creatorWithCredits, projectEnv, runAndKillWorker, waitForLeaseToLapse, ScriptedRunner, PROJECT_ENV,
+  type ProjectWorld,
+} from './helpers/projects-fakes';
+import { expectedMicroCredits } from './helpers/credits-db';
+
+describe('REQ-PROD-64 every crash of a worker is reported to the team, with what the creator was charged for the lost work', () => {
+  let w: ProjectWorld;
+  beforeAll(async () => (w = await projectWorld('cprod64crash')));
+  afterAll(async () => w?.drop());
+  const COVERS = Number(PROJECT_ENV.CREDIT_COVERS_USD_MICROS);
+
+  it('a killed worker produces one report carrying the turn\'s cost and the cost after its last save; the team refunds from it', async () => {
+    const { creatorId } = await creatorWithCredits(w.t.pool, 100);
+    const { projectId } = await createProject(w.t.pool, { creatorId });
+    await w.send(projectId, creatorId, { kind: 'idea', text: 'x', wants: 'video' });
+    // the dead worker's agent spends $0.003 before its save and $0.002 after it
+    await runAndKillWorker(w, { workerId: 'dies', env: projectEnv({ PROJECT_LEASE_MS: '1500' }), costBeforeSave: 3_000, costAfterSave: 2_000 });
+    expect(await crashReports(w.t.pool, { projectId })).toEqual([]); // not known until the lease lapses
+    await waitForLeaseToLapse(w.t.pool, projectId);
+
+    const runner = new ScriptedRunner(w.t.pool, w.sessions);
+    runner.then(() => ({ kind: 'question', text: 'q' }));
+    const alertsBefore = (await w.t.pool.query(`select count(*)::int as n from alerts where kind = 'project_turn_crashed'`)).rows[0].n;
+    await w.worker({ runner }).runOnce();
+    // a second worker looking finds nothing more to report
+    expect(await w.worker({ runner }).runOnce()).toEqual({ ran: false, crashed: [] });
+
+    const reports = await crashReports(w.t.pool, { projectId });
+    expect(reports).toHaveLength(1);
+    const r = reports[0];
+    expect(r).toMatchObject({
+      projectId, creatorId, worker: 'dies', savePoints: 1,
+      turnCostUsdMicros: 5_000,
+      turnMicroCredits: expectedMicroCredits(3_000, COVERS) + expectedMicroCredits(2_000, COVERS),
+      lostCostUsdMicros: 2_000,
+      lostMicroCredits: expectedMicroCredits(2_000, COVERS),
+      refund: null,
+    });
+    const alerts = (await w.t.pool.query(`select detail from alerts where kind = 'project_turn_crashed' order by id`)).rows.slice(alertsBefore);
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0].detail).toMatchObject({
+      projectId, turnId: r.turnId, creatorId, worker: 'dies',
+      providerCostUsdMicros: 5_000, lostProviderCostUsdMicros: 2_000, lostMicroCredits: r.lostMicroCredits,
+    });
+
+    // the team gives back what the lost work cost: one refund entry, naming the project, with who and why
+    const before = await balance(w.t.pool, creatorId);
+    const given = await refundCrash(w.t.pool, { turnId: r.turnId, givenBy: 'team:support', reason: 'worker crashed; lost work refunded' });
+    expect(given.entry).toMatchObject({ kind: 'refund', projectId, microCredits: r.lostMicroCredits, refundBy: 'team:support', refundReason: 'worker crashed; lost work refunded' });
+    expect(await balance(w.t.pool, creatorId)).toBe(before + r.lostMicroCredits);
+    const again = await refundCrash(w.t.pool, { turnId: r.turnId, givenBy: 'team:support', reason: 'worker crashed; lost work refunded' });
+    expect(again.duplicate).toBe(true);
+    expect(await balance(w.t.pool, creatorId)).toBe(before + r.lostMicroCredits);
+    expect((await crashReports(w.t.pool, { projectId }))[0].refund).toEqual({ entryId: given.entry.id, microCredits: r.lostMicroCredits, givenBy: 'team:support', reason: 'worker crashed; lost work refunded' });
+  });
+
+  it('a refund is given only for a crashed turn', async () => {
+    await expect(refundCrash(w.t.pool, { turnId: '00000000-0000-4000-8000-000000000000', givenBy: 'team', reason: 'x' })).rejects.toMatchObject({ code: 'not_found' });
   });
 });

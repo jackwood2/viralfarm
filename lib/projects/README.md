@@ -1,0 +1,136 @@
+# lib/projects — the control plane for a video project
+
+Built to the v1.4-proposed rows `REQ-PROD-63` to `69`, the crash-report half of `REQ-PROD-64`, `REQ-TECH-74`
+to `76` and the project parts of `REQ-TECH-77` (`docs/REQUIREMENTS.md` §3.1.5, §3.1.6, §5.3). Replaces, for
+the new design, what `lib/jobs` and `lib/pipeline` do for the old one (fixed stages, reservations); it
+imports nothing of theirs. Money is `lib/credits`' (the balance, `charge`, `refund`). Tables:
+`supabase/migrations/20261204070000_projects.sql` (additive: no existing object is touched).
+
+## The loop
+
+A project belongs to one creator. The creator **sends** (`sendInput`): an idea, an answer, notes (with
+marks on frames of the latest video), or a resume; each says what it wants back (`wants: 'video' |
+'intermediate'`). The send is screened by one charged model call (a `Screener`), stored, and queued. A
+**worker** (`ProjectWorker.runOnce` / `loop`) claims the project, runs one turn of the agent through the
+`Runner` interface, keeps what is to be kept, and records the outcome: a question, an intermediate
+result, a video, a pause for credits, or a failure. The back end has no stage list: every kind of review is
+the same send → work → show step.
+
+| Status | Meaning | The creator may (`projectState().mayDo`) |
+|---|---|---|
+| `awaiting_input` | new, or the agent stopped and showed something | send an idea, answer or notes; add a reference; mark frames (if a video exists) |
+| `queued`, `running` | work waiting or under way | wait |
+| `paused_no_credits` | the balance ran out (`REQ-PROD-63`); saved | add credits; resume (when the balance is above zero) |
+| `failed` | the last turn failed | send something new, or resume (try the same work again) |
+
+At a balance of zero or below, nothing is screened or queued and only `add_credits` is offered.
+
+## Public API (`index.ts`)
+
+- `createProject(db, {creatorId, title?})`.
+- `addReference({db, store, shrinker, env}, {projectId, creatorId, bytes})` — a PNG, JPEG, GIF or WebP,
+  reduced on arrival to at most `REFERENCE_MAX_PIXELS` (width × height, proportions kept; the result's size
+  is read again from its own header, the reducer is not trusted); refused past `REFERENCE_MAX_COUNT`
+  (counted again under the project's row lock).
+- `sendInput({db, store, screener, env}, {projectId, creatorId, input})` → `{ok: true, inputId}` or
+  `{ok: false, reason: 'refused' (with the creator-facing reason) | 'no_credits' | 'screening_failed'}`.
+- `projectState(db, {projectId, creatorId})` — status, what the agent last showed (or the pause / failure
+  message), the last refusal, the latest video's storage key, the latest code version, references, the
+  balance, and `mayDo`.
+- `codeVersion(db, projectId, n)` and `restoreVersion(store, projectId, manifest, dir)` — an earlier
+  version's files, exactly (to render it again).
+- `new ProjectWorker({pool, store, runner, sessions, workRoot, workerId, frames, env})`, `.runOnce()`,
+  `.loop({signal, idleMs})`; `purgeDeleted(pool, store)` (a sweep for replaced files whose removal failed).
+- `PostgresSessionRecordStore` — the contract's `SessionRecordStore` on Postgres.
+- The team: `crashReports(db, {since?, projectId?})`, `refundCrash(db, {turnId, givenBy, reason,
+  microCredits?})`.
+
+## Guaranteed (tested)
+
+| Row | Test | What |
+|---|---|---|
+| `REQ-PROD-63` | `tests/req-prod-63.spec.ts` | `out_of_credits` → `paused_no_credits`, not failed; files saved at the stop; no entry returned; the creator sees the pause and is offered `add_credits`; a resume at zero is refused; after credits, the same session resumes with `{kind:'resume'}` from the saved files. A project reaching a worker at zero pauses **before** the runner is called; its input, never delivered, is sent as made after the resume |
+| `REQ-PROD-64` | `tests/req-prod-64.spec.ts` (second describe) | a worker process killed with SIGKILL → exactly one `project_turn_crashed` alert and one crash report, carrying what the turn cost and what was charged after its last save (the lost work), from `credit_entries` of that project; `refundCrash` writes one `refund` entry naming the project, with who and why, once per crashed turn |
+| `REQ-PROD-65` | `tests/req-prod-65.spec.ts` | idea → question → answer → plan → notes → video → marks → video as the same step; no order enforced; one send at a time; a project is its creator's alone |
+| `REQ-PROD-66` | `tests/req-prod-66.spec.ts` | every turn after the first gets the first turn's session id and sees all earlier entries; `wants` is stored and passed (`extras.wants`, see below) |
+| `REQ-PROD-67` | `tests/req-prod-67.spec.ts` | marks (time, verdict, region, note, reference picture) reach the runner unchanged; the frame at each marked time is taken from the stored video by ffmpeg (checked by colour on a real red/green/blue video) |
+| `REQ-PROD-68` | `tests/req-prod-68.spec.ts` | one screening call per send, charged as a `screening` entry naming the project (key `screening:<inputId>`), refused or not; a refused input never reaches the runner and the creator sees why; mark notes and reference pictures go to the screener; nothing is screened at zero; a screener that throws charges nothing and queues nothing |
+| `REQ-PROD-69` | `tests/req-prod-69.spec.ts` | after three versions: three code versions, one video object (earlier ones removed from storage), the voice audio, the record, references within both limits; an earlier version restored byte for byte; the database refuses a second live video |
+| `REQ-TECH-74` | `tests/req-tech-74.spec.ts` | a video among the code, an oversized file, a binary, a link and stray files are not stored; a version over the count or total limit is not stored at all; save points make versions only when the code changed; a render replaces the stored video; a video outcome outside the workspace, through a link, not an mp4, among the code, too large or missing is not stored (the turn fails, ours) |
+| `REQ-TECH-75` | `tests/req-tech-75.spec.ts` | a killed worker: another goes on from the last save in the same conversation with `{kind:'resume'}`, every charge on the balance; with `load` throwing, a new conversation starts from the saved files with a recap in the input's text; a worker cut off from its lease writes nothing; one open turn per project in the database |
+| `REQ-TECH-76` | `tests/req-tech-76.spec.ts` | a project paused on worker A resumes on worker B (fresh runner, empty disk) from the stored record; repeated entries kept once; a failed write raises `session_record_write_failed`, marks the record incomplete, and the turn finishes |
+| `REQ-TECH-77` (project) | `tests/projects-db.spec.ts` | a project's screening and model entries name it; `lib/credits`' `projectReport` shows each kind; the turn's recorded cost matches |
+| grants, RLS, guards | `tests/projects-db.spec.ts` | under plain Postgres and both Supabase default-privilege set-ups: private trigger functions, no sequence privilege for API roles, service_role without DELETE/TRUNCATE/REFERENCES/TRIGGER, the library working as service_role; a creator reads only their own projects and never a cost, a watermark, a lease token, an internal reason or the record; closed turns, inputs, versions and files change only as allowed; nothing deleted or truncated, the owner included |
+
+Media helpers: `tests/projects-media.spec.ts`.
+
+## Workspace layout (the runner and its tools must agree)
+
+Per turn, `<workRoot>/<projectId>/<turnId>/workspace`, deleted when the turn ends:
+
+- `film/` — the video's code. Copied out at every save point and at the stop: text files with an allowed
+  extension (`CODE_EXTENSIONS`), each within `CODE_MAX_FILE_BYTES`, never through a link; a version over
+  `CODE_MAX_FILES` or `CODE_MAX_TOTAL_BYTES` is not stored at all (the last good one stands).
+- `voice/` — voice audio (`VOICE_EXTENSIONS`), within `VOICE_MAX_FILES` and `VOICE_MAX_FILE_BYTES`, kept
+  with the version.
+- `references/<id>.<ext>`, `frames/mark-<i>.png` — put there before the turn; never copied out.
+- A video is kept only if it is the file the `video` outcome names: inside the workspace, not under `film/`
+  or `voice/`, not a link, an mp4 (`ftyp` box), within `VIDEO_MAX_BYTES`; copied privately before it is
+  hashed and stored. Any other file anywhere is discarded.
+
+Code and voice objects are content-addressed per project (`projects/<id>/code/<sha256>`), so an unchanged
+file costs nothing in a new version.
+
+## Settings (no defaults; tests state their own)
+
+`REFERENCE_MAX_PIXELS`, `REFERENCE_MAX_COUNT` (named in `REQ-PROD-69`); `CODE_MAX_FILES`,
+`CODE_MAX_FILE_BYTES`, `CODE_MAX_TOTAL_BYTES`, `VOICE_MAX_FILES`, `VOICE_MAX_FILE_BYTES`, `VIDEO_MAX_BYTES`
+(the "limits on size and number of files" of `REQ-TECH-74`; names are this module's); `PROJECT_LEASE_MS`.
+Plus `lib/credits`' `CREDIT_COVERS_USD_MICROS` and `CREDITS_PER_USD` for the screening charge.
+
+## Stand-ins (not the real thing)
+
+- **The agent**: `ScriptedRunner` (`tests/helpers/projects-fakes.ts`); the real one is `lib/runner`'s.
+- **Screening**: `StandInScreener` refuses text containing `HARMFUL`. That brands pass is proved only for our
+  plumbing; what the real model call refuses is the real `Screener`'s to prove. The real one must report the
+  provider cost of its call; it is charged as `screening`, not through the gateway (which charges `model`).
+- **Storage**: `LocalDirProjectStore` (a folder). Supabase Storage is another `ProjectStore`.
+- **Picture reducing and frame taking**: `FfmpegMedia` runs `ffmpeg` on the control plane's machine.
+- **Model charges** in tests are written by the fake through `lib/credits`' `charge`, as the gateway's
+  Charger would.
+
+## What the runner contract lacks
+
+`types.ts` holds the agreed contract unchanged. What the rows need beyond it travels as
+`input.extras: ProposedTurnExtras` (a runner built to the contract alone ignores it):
+
+1. **`wants`** (`REQ-PROD-66`): the contract's `CreatorInput` cannot say whether the creator wants the video
+   or an intermediate result first. Proposed: `wants: 'video' | 'intermediate'` on `idea`, `answer`, `notes`.
+2. **The frames at the marks** (`REQ-PROD-67`): no field carries them. Proposed:
+   `frames: {markIndex, seconds, path}[]` on `RunTurnInput`. Until then they are only files in `frames/`.
+3. **A reference picture per mark** (`REQ-PROD-67`): the contract's mark has no `referenceId`. It is passed
+   on the mark object anyway (an extra property) and the picture is in `references`.
+4. **Resume failed**: no way for the runner to say "this session could not be resumed" (as opposed to any
+   other failure), so the control plane can only judge beforehand (record missing, marked incomplete, or
+   `load` throws). Proposed: an outcome or error code `resume_failed`, on which the worker retries at once
+   with a new conversation and a recap.
+5. **Provenance of the video**: nothing proves the named mp4 is the render tool's and not the agent's.
+   Proposed: the render tool reports each output's sha256 to the control plane (e.g. a hook
+   `onRender(path, sha256)`), and the worker stores only a file whose hash it was told. The same holds for
+   voice audio and the voice tool.
+6. **A fresh conversation after a lost record** is told what was being done inside the input's `text`
+   (`withRecap`); a `resume` is turned into `notes` for this. `extras.freshConversationAfterLoss` says so.
+
+## Not built / not checked
+
+- The real `Runner`, `Screener`, render and voice tools; the agent's gateway credential being ended when a
+  worker dies (a dead worker's still-running container could make calls; that is `lib/runner`/`lib/host`'s).
+- Supabase Storage; signed URLs for the creator to fetch the video (`latestVideo.storageKey` only).
+- Deleting a reference or a project; retention of the conversation record (it grows for ever).
+- A sweep that reports a crashed turn when no worker claims anything: a crash is found when the next
+  claim runs (any worker's `runOnce` claims a project whose lease ran out), so a project is reported as
+  soon as any worker is running.
+- Content-addressed objects written before a refused (fenced) save are left in storage unrecorded.
+- `claim` reads the record through a second pool connection while it holds the project's row: the pool needs
+  at least two connections per concurrent claim.
+- Frames for marks beyond the video's end fail the turn's preparation (the turn fails, ours).

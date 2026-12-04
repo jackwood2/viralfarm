@@ -1,0 +1,579 @@
+// The worker (REQ-PROD-63 to 67, REQ-TECH-74 to 76): claims a project with work waiting, runs one turn of
+// the agent through the Runner, keeps what the turn leaves that is to be kept, and records the outcome.
+//
+// - A claim is one short transaction; the lease (projects.lease_expires_at), not a held lock, marks the
+//   project as taken, and is renewed while the turn runs. Every write the worker makes afterwards carries
+//   the fence and token it claimed with and is refused unless they are still the project's and the lease
+//   has not run out; on a refused renewal the runner's signal is aborted and nothing more is written.
+// - A project whose lease ran out while a turn was open was being worked on by a worker that died: the next
+//   claim closes that turn as `crashed`, with what the creator was charged during it and after its last
+//   save, raises it to the team (an `alerts` row, kind project_turn_crashed), and goes on from the last save
+//   in the same conversation (REQ-PROD-64, REQ-TECH-75).
+// - Before a turn: the latest saved version of the code and voice audio is put into a fresh workspace, with
+//   the cited reference pictures and the frames at the creator's marks. During it, at each save point the
+//   runner reports, and when it stops: the code is copied out as a new version (workspace.ts). After it, the
+//   workspace is deleted.
+import fs from 'node:fs';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import type pg from 'pg';
+import { balance } from '../credits';
+import { copyOutLimits, readProjectSetting, type Env } from './config';
+import { atomically, int, raiseAlert, type Tx } from './db';
+import { ProjectsError } from './errors';
+import type { FrameExtractor } from './media';
+import { sessionResumable } from './sessions';
+import { keys, type ProjectStore } from './store';
+import { copyOut, restoreVersion, takeVideo, type ManifestEntry } from './workspace';
+import {
+  WORKSPACE,
+  type CreatorInput,
+  type FrameMark,
+  type ProposedTurnExtras,
+  type Runner,
+  type RunTurnInputWithExtras,
+  type RunTurnResult,
+  type SessionRecordStore,
+  type TurnOutcome,
+  type Wants,
+} from './types';
+
+export interface ProjectWorkerOptions {
+  pool: pg.Pool;
+  store: ProjectStore;
+  runner: Runner;
+  /** The conversation's record (the same store the runner mirrors the SDK's transcript to). */
+  sessions: SessionRecordStore;
+  /** A folder on this machine for the turns' workspaces; each turn's is deleted when it ends. */
+  workRoot: string;
+  workerId: string;
+  /** Takes the frames at the creator's marks out of the latest video (REQ-PROD-67). */
+  frames: FrameExtractor;
+  env?: Env;
+  log?: (entry: Record<string, unknown>) => void;
+}
+
+export type RunOnceResult =
+  | { ran: false; crashed: string[] }
+  | {
+      ran: true;
+      projectId: string;
+      turnId: string;
+      /** The outcome recorded; `paused_before_run` when the balance was already at zero; `lease_lost` when nothing was recorded. */
+      outcome: TurnOutcome['kind'] | 'paused_before_run' | 'lease_lost';
+      /** Turns of dead workers closed as crashed by this claim. */
+      crashed: string[];
+    };
+
+interface Claim {
+  projectId: string;
+  creatorId: string;
+  turnId: string;
+  fence: number;
+  token: string;
+  workInput: { id: string; kind: CreatorInput['kind']; wants: Wants | null; payload: CreatorInput & Record<string, unknown>; marksVideoId: string | null };
+  sessionId: string | null;
+  runnerInput: CreatorInput;
+  freshAfterLoss: boolean;
+}
+
+export class ProjectWorker {
+  private readonly env: Env;
+  private readonly leaseMs: number;
+  constructor(private readonly o: ProjectWorkerOptions) {
+    this.env = o.env ?? process.env;
+    this.leaseMs = readProjectSetting('PROJECT_LEASE_MS', this.env);
+    copyOutLimits(this.env); // every setting checked before any work is claimed
+    fs.mkdirSync(o.workRoot, { recursive: true });
+  }
+
+  private log(entry: Record<string, unknown>) {
+    this.o.log?.({ worker: this.o.workerId, ...entry });
+  }
+
+  /** Runs until the signal is aborted: a turn when one is waiting, otherwise a pause of idleMs. */
+  async loop(opts: { signal: AbortSignal; idleMs: number }): Promise<void> {
+    while (!opts.signal.aborted) {
+      let r: RunOnceResult;
+      try {
+        r = await this.runOnce();
+      } catch (e) {
+        this.log({ event: 'worker.error', error: String((e as Error)?.message ?? e) });
+        r = { ran: false, crashed: [] };
+      }
+      if (!r.ran) await sleep(opts.idleMs, opts.signal);
+    }
+  }
+
+  /** Claims one project with work waiting and runs one turn of it. */
+  async runOnce(): Promise<RunOnceResult> {
+    const claimed = await this.claim();
+    if (!claimed) return { ran: false, crashed: [] };
+    if ('paused' in claimed) return { ran: true, projectId: claimed.projectId, turnId: claimed.turnId, outcome: 'paused_before_run', crashed: claimed.crashed };
+    const outcome = await this.runTurn(claimed.claim);
+    return { ran: true, projectId: claimed.claim.projectId, turnId: claimed.claim.turnId, outcome, crashed: claimed.crashed };
+  }
+
+  // -------------------------------------------------------------------------------------------------
+  // The claim
+  // -------------------------------------------------------------------------------------------------
+
+  private async claim(): Promise<null | { claim: Claim; crashed: string[] } | { paused: true; projectId: string; turnId: string; crashed: string[] }> {
+    return atomically(this.o.pool, async (tx) => {
+      const { rows } = await tx.query(
+        `select id, creator_id, status, work_input_id, session_id, fence, lease_holder from public.projects
+          where status = 'queued' or (status = 'running' and lease_expires_at < now())
+          order by queued_at nulls last, updated_at
+          limit 1 for update skip locked`,
+      );
+      if (!rows.length) return null;
+      const p = rows[0];
+      const crashed: string[] = [];
+      if (p.status === 'running') {
+        const t = await this.closeCrashedTurn(tx, p.id, p.lease_holder);
+        if (t) crashed.push(t);
+      }
+
+      const wi = (await tx.query(`select id, kind, wants, payload, marks_video_id, delivered from public.project_inputs where id = $1`, [p.work_input_id])).rows[0];
+      const workInput = { id: wi.id, kind: wi.kind, wants: wi.wants, payload: wi.payload, marksVideoId: wi.marks_video_id };
+      const creditMark = int((await tx.query(`select coalesce(max(id), 0) as m from public.credit_entries`)).rows[0].m);
+      const sessionMark = int((await tx.query(`select coalesce(max(seq), 0) as m from public.project_session_entries where project_id = $1`, [p.id])).rows[0].m);
+      const turnId = randomUUID();
+
+      // REQ-PROD-62 / 63: no model call is sent at zero; the work pauses before it starts.
+      if ((await balance(tx, p.creator_id)) <= 0) {
+        await tx.query(
+          `insert into public.project_turns (id, project_id, creator_id, input_id, fence, worker, runner_input_kind, credit_mark, session_mark,
+                                             ended_at, outcome, outcome_detail, cost_usd_micros, micro_credits)
+           values ($1, $2, $3, $4, $5, $6, 'none', $7, $8, now(), 'out_of_credits', '{}'::jsonb, 0, 0)`,
+          [turnId, p.id, p.creator_id, wi.id, int(p.fence), this.o.workerId, creditMark, sessionMark],
+        );
+        await tx.query(
+          `update public.projects set status = 'paused_no_credits', lease_token = null, lease_holder = null, lease_expires_at = null where id = $1`,
+          [p.id],
+        );
+        this.log({ event: 'turn.paused_before_run', projectId: p.id, turnId });
+        return { paused: true as const, projectId: p.id, turnId, crashed };
+      }
+
+      // The conversation: the session of the record's latest entry (it may have begun in a turn that crashed
+      // before returning its id), else the project's.
+      const latest = (await tx.query(
+        `select session_id from public.project_session_entries where project_id = $1 order by seq desc limit 1`,
+        [p.id],
+      )).rows[0]?.session_id as string | undefined;
+      const candidate = latest ?? p.session_id ?? null;
+      let sessionId: string | null = null;
+      let freshAfterLoss = false;
+      let runnerInput: CreatorInput;
+      if (candidate) {
+        const r = await sessionResumable(this.o.pool, this.o.sessions, p.id, candidate);
+        if (r.resumable) sessionId = candidate;
+        else {
+          freshAfterLoss = true;
+          await raiseAlert(tx, 'session_record_unresumable', { projectId: p.id, sessionId: candidate, why: r.why });
+          this.log({ event: 'session.unresumable', projectId: p.id, sessionId: candidate, why: r.why });
+        }
+      }
+      if (sessionId) runnerInput = wi.delivered ? { kind: 'resume' } : contractInput(workInput.payload);
+      else if (freshAfterLoss) runnerInput = withRecap(contractInput(workInput.payload), await recap(tx, p.id, wi.id));
+      else runnerInput = contractInput(workInput.payload);
+
+      const fence = int(p.fence) + 1;
+      const token = randomUUID();
+      await tx.query(
+        `update public.projects set status = 'running', fence = $2, lease_token = $3, lease_holder = $4,
+                lease_expires_at = now() + ($5::double precision / 1000) * interval '1 second', session_id = coalesce($6, session_id)
+          where id = $1`,
+        [p.id, fence, token, this.o.workerId, this.leaseMs, sessionId],
+      );
+      await tx.query(
+        `insert into public.project_turns (id, project_id, creator_id, input_id, fence, worker, runner_input_kind, session_id_in, fresh_after_loss,
+                                           credit_mark, session_mark)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+        [turnId, p.id, p.creator_id, wi.id, fence, this.o.workerId, runnerInput.kind, sessionId, freshAfterLoss, creditMark, sessionMark],
+      );
+      this.log({ event: 'turn.claimed', projectId: p.id, turnId, fence, sessionId, input: runnerInput.kind, freshAfterLoss });
+      return {
+        claim: { projectId: p.id, creatorId: p.creator_id, turnId, fence, token, workInput, sessionId, runnerInput, freshAfterLoss },
+        crashed,
+      };
+    });
+  }
+
+  /** Closes the open turn of a project whose worker stopped renewing its lease, as crashed, and reports it. */
+  private async closeCrashedTurn(tx: Tx, projectId: string, holder: string | null): Promise<string | null> {
+    const t = (await tx.query(`select * from public.project_turns where project_id = $1 and ended_at is null for update`, [projectId])).rows[0];
+    if (!t) return null;
+    const cost = await chargedSince(tx, projectId, int(t.credit_mark));
+    const lost = await chargedSince(tx, projectId, int(t.last_save_credit_mark ?? t.credit_mark));
+    // Did the input reach the conversation before the worker died? If the record grew during the turn, yes:
+    // the next turn then resumes rather than sending it again.
+    const grew = (await tx.query(`select exists (select 1 from public.project_session_entries where project_id = $1 and seq > $2) as g`, [projectId, int(t.session_mark)])).rows[0].g;
+    if (grew) await tx.query(`update public.project_inputs set delivered = true where id = $1 and not delivered`, [t.input_id]);
+    await tx.query(
+      `update public.project_turns set ended_at = now(), outcome = 'crashed', ours = true,
+              outcome_detail = $2::jsonb, internal_reason = $3,
+              cost_usd_micros = $4, micro_credits = $5, lost_cost_usd_micros = $6, lost_micro_credits = $7
+        where id = $1`,
+      [
+        t.id,
+        JSON.stringify({ message: 'The work was interrupted on our side and carried on from the last save.' }),
+        `the lease of worker ${holder ?? t.worker} ran out while the turn was open`,
+        cost.usd, cost.credits, lost.usd, lost.credits,
+      ],
+    );
+    await raiseAlert(tx, 'project_turn_crashed', {
+      projectId, turnId: t.id, creatorId: t.creator_id, worker: t.worker, savePoints: t.save_points,
+      providerCostUsdMicros: cost.usd, microCredits: cost.credits,
+      lostProviderCostUsdMicros: lost.usd, lostMicroCredits: lost.credits,
+    });
+    this.log({ event: 'turn.crashed', projectId, turnId: t.id, deadWorker: t.worker, cost, lost });
+    return t.id;
+  }
+
+  // -------------------------------------------------------------------------------------------------
+  // The turn
+  // -------------------------------------------------------------------------------------------------
+
+  private async runTurn(c: Claim): Promise<TurnOutcome['kind'] | 'lease_lost'> {
+    const dir = path.join(path.resolve(this.o.workRoot), c.projectId, c.turnId);
+    const ws = path.join(dir, 'workspace');
+    const scratch = path.join(dir, 'scratch');
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.mkdirSync(ws, { recursive: true });
+    fs.mkdirSync(scratch, { recursive: true });
+
+    const abort = new AbortController();
+    let lost = false;
+    const renew = async () => {
+      if (lost) return;
+      try {
+        const r = await this.o.pool.query(
+          `update public.projects set lease_expires_at = now() + ($4::double precision / 1000) * interval '1 second'
+            where id = $1 and fence = $2 and lease_token = $3 and status = 'running' and lease_expires_at > now() returning 1`,
+          [c.projectId, c.fence, c.token, this.leaseMs],
+        );
+        if (!r.rows.length) {
+          lost = true;
+          abort.abort(new ProjectsError('the worker lost the project\'s lease', 'lease_lost'));
+          this.log({ event: 'lease.lost', projectId: c.projectId, turnId: c.turnId });
+        }
+      } catch (e) {
+        this.log({ event: 'lease.renew_failed', projectId: c.projectId, error: String((e as Error)?.message ?? e) });
+      }
+    };
+    const timer = setInterval(() => void renew(), Math.max(10, Math.floor(this.leaseMs / 3)));
+
+    try {
+      let prepared: { references: { id: string; path: string }[]; frames: ProposedTurnExtras['frames'] };
+      try {
+        prepared = await this.prepare(c, ws, scratch);
+      } catch (e) {
+        return await this.finish(c, ws, scratch, null, { kind: 'failed', reason: `the workspace could not be prepared: ${errText(e)}`, ours: true }, () => lost);
+      }
+      const input: RunTurnInputWithExtras = {
+        projectId: c.projectId,
+        creatorId: c.creatorId,
+        turnId: c.turnId,
+        sessionId: c.sessionId,
+        input: c.runnerInput,
+        workspaceDir: ws,
+        references: prepared.references,
+        signal: abort.signal,
+        extras: { wants: c.runnerInput.kind === 'resume' ? null : c.workInput.wants, frames: prepared.frames, freshConversationAfterLoss: c.freshAfterLoss },
+      };
+      const hooks = {
+        onSavePoint: async (label: string) => {
+          if (lost) throw new ProjectsError('the worker lost the project\'s lease; nothing was saved', 'lease_lost');
+          await this.save(c, ws, label);
+        },
+      };
+      let result: RunTurnResult | null = null;
+      let outcome: TurnOutcome;
+      try {
+        result = await this.o.runner.runTurn(input, hooks);
+        outcome = result.outcome;
+      } catch (e) {
+        outcome = { kind: 'failed', reason: `the runner threw: ${errText(e)}`, ours: true };
+      }
+      if (lost) return 'lease_lost';
+      return await this.finish(c, ws, scratch, result, outcome, () => lost);
+    } finally {
+      clearInterval(timer);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  /** The latest saved version, the cited references and the frames at the marks, into the workspace. */
+  private async prepare(c: Claim, ws: string, scratch: string) {
+    const v = (await this.o.pool.query(
+      `select version, manifest from public.project_code_versions where project_id = $1 order by version desc limit 1`,
+      [c.projectId],
+    )).rows[0];
+    if (v) await restoreVersion(this.o.store, c.projectId, v.manifest as ManifestEntry[], ws);
+
+    const payload = c.workInput.payload as { referenceIds?: string[]; frameMarks?: FrameMark[] };
+    const ids = new Set<string>([...(payload.referenceIds ?? []), ...(payload.frameMarks ?? []).flatMap((m) => (m.referenceId ? [m.referenceId] : []))]);
+    const references: { id: string; path: string }[] = [];
+    if (ids.size) {
+      const { rows } = await this.o.pool.query(
+        `select id, storage_key from public.project_files where project_id = $1 and kind = 'reference' and id = any($2::uuid[]) order by created_at`,
+        [c.projectId, [...ids]],
+      );
+      fs.mkdirSync(path.join(ws, WORKSPACE.references), { recursive: true });
+      for (const r of rows) {
+        const p = path.join(ws, WORKSPACE.references, `${r.id}${path.extname(r.storage_key)}`);
+        await this.o.store.getToFile(r.storage_key, p);
+        references.push({ id: r.id, path: p });
+      }
+    }
+
+    const frames: ProposedTurnExtras['frames'] = [];
+    const marks = payload.frameMarks ?? [];
+    if (marks.length && c.workInput.marksVideoId) {
+      const video = (await this.o.pool.query(`select storage_key from public.project_files where id = $1`, [c.workInput.marksVideoId])).rows[0];
+      if (!video) throw new ProjectsError('the video the marks were made on is not recorded', 'not_found');
+      const local = path.join(scratch, 'marked.mp4');
+      await this.o.store.getToFile(video.storage_key, local);
+      fs.mkdirSync(path.join(ws, WORKSPACE.frames), { recursive: true });
+      for (let i = 0; i < marks.length; i++) {
+        const out = path.join(ws, WORKSPACE.frames, `mark-${i}.png`);
+        await this.o.frames.frameAt(local, marks[i].seconds, out);
+        frames.push({ markIndex: i, seconds: marks[i].seconds, path: out });
+      }
+      fs.rmSync(local, { force: true });
+    }
+    return { references, frames };
+  }
+
+  /**
+   * A save: the workspace's code and voice audio copied out, a new version recorded if anything changed.
+   * Fenced: refused (lease_lost) if the project is no longer this claim's.
+   */
+  private async save(c: Claim, ws: string, label: string): Promise<{ version: number | null; skipped: { path: string; why: string }[]; refused: string | null }> {
+    const out = copyOut(ws, copyOutLimits(this.env));
+    if (out.skipped.length || out.refused) this.log({ event: 'save.skipped', projectId: c.projectId, turnId: c.turnId, label, skipped: out.skipped, refused: out.refused });
+    // Objects first (content-addressed, so a repeat is harmless), then the record, under the claim.
+    for (const f of out.files) {
+      const key = f.role === 'code' ? keys.codeBlob(c.projectId, f.sha256) : keys.voiceBlob(c.projectId, f.sha256);
+      if (!(await this.o.store.has(key))) await this.o.store.put(key, { bytes: f.data });
+    }
+    const version = await atomically(this.o.pool, async (tx) => {
+      await this.assertClaim(tx, c);
+      let v: number | null = null;
+      if (!out.refused) {
+        for (const f of out.files) {
+          const kind = f.role === 'code' ? 'code_blob' : 'voice_blob';
+          const key = f.role === 'code' ? keys.codeBlob(c.projectId, f.sha256) : keys.voiceBlob(c.projectId, f.sha256);
+          await tx.query(
+            `insert into public.project_files (project_id, kind, storage_key, sha256, bytes, turn_id) values ($1, $2, $3, $4, $5, $6)
+             on conflict (project_id, kind, sha256) where kind in ('code_blob', 'voice_blob') do nothing`,
+            [c.projectId, kind, key, f.sha256, f.bytes, c.turnId],
+          );
+        }
+        const manifest: ManifestEntry[] = out.files.map(({ path: p, sha256, bytes, role }) => ({ path: p, sha256, bytes, role }));
+        const last = (await tx.query(`select version, manifest from public.project_code_versions where project_id = $1 order by version desc limit 1`, [c.projectId])).rows[0];
+        const same = last && sameManifest(last.manifest as ManifestEntry[], manifest);
+        if (manifest.length && !same) {
+          v = (last?.version ?? 0) + 1;
+          await tx.query(
+            `insert into public.project_code_versions (project_id, version, turn_id, label, manifest, file_count, total_bytes) values ($1, $2, $3, $4, $5::jsonb, $6, $7)`,
+            [c.projectId, v, c.turnId, label.slice(0, 200), JSON.stringify(manifest), manifest.length, manifest.reduce((s, f) => s + f.bytes, 0)],
+          );
+        } else if (last) v = last.version;
+      }
+      const mark = int((await tx.query(`select coalesce(max(id), 0) as m from public.credit_entries`)).rows[0].m);
+      await tx.query(
+        `update public.project_turns set save_points = save_points + 1, last_save_at = now(), last_save_credit_mark = $2 where id = $1`,
+        [c.turnId, mark],
+      );
+      return v;
+    });
+    this.log({ event: 'save', projectId: c.projectId, turnId: c.turnId, label, version });
+    return { version, skipped: out.skipped, refused: out.refused };
+  }
+
+  private async assertClaim(tx: Tx, c: Claim): Promise<void> {
+    const { rows } = await tx.query(
+      `select 1 from public.projects where id = $1 and fence = $2 and lease_token = $3 and status = 'running' and lease_expires_at > now() for update`,
+      [c.projectId, c.fence, c.token],
+    );
+    if (!rows.length) throw new ProjectsError('the worker no longer holds the project; nothing was written', 'lease_lost');
+  }
+
+  /** At the stop: a last save, the video (if any) stored in place of the previous one, the outcome recorded. */
+  private async finish(
+    c: Claim,
+    ws: string,
+    scratch: string,
+    result: RunTurnResult | null,
+    outcome: TurnOutcome,
+    isLost: () => boolean,
+  ): Promise<TurnOutcome['kind'] | 'lease_lost'> {
+    try {
+      if (isLost()) return 'lease_lost';
+      let version: number | null = null;
+      try {
+        version = (await this.save(c, ws, 'stop')).version;
+      } catch (e) {
+        if ((e as ProjectsError).code === 'lease_lost') throw e;
+        this.log({ event: 'save.failed', projectId: c.projectId, turnId: c.turnId, error: errText(e) });
+      }
+
+      let video: { file: string; bytes: number; sha256: string } | null = null;
+      if (outcome.kind === 'video') {
+        try {
+          video = takeVideo(ws, outcome.mp4Path, copyOutLimits(this.env).videoMaxBytes, scratch);
+        } catch (e) {
+          outcome = { kind: 'failed', reason: `the video could not be kept: ${errText(e)}`, ours: true };
+        }
+      }
+      const fileId = randomUUID();
+      const videoKey = keys.video(c.projectId, fileId);
+      if (video) await this.o.store.put(videoKey, { path: video.file });
+
+      const replaced = await atomically(this.o.pool, async (tx) => {
+        await this.assertClaim(tx, c);
+        let old: { id: string; storage_key: string }[] = [];
+        if (video) {
+          // REQ-PROD-69: the latest video only. The previous one is marked deleted in the same transaction
+          // as the new one is recorded (the database refuses two live videos), and removed from storage after.
+          old = (await tx.query(
+            `update public.project_files set deleted_at = now() where project_id = $1 and kind = 'video' and deleted_at is null returning id, storage_key`,
+            [c.projectId],
+          )).rows;
+          await tx.query(
+            `insert into public.project_files (id, project_id, kind, storage_key, sha256, bytes, code_version, turn_id) values ($1, $2, 'video', $3, $4, $5, $6, $7)`,
+            [fileId, c.projectId, videoKey, video.sha256, video.bytes, version, c.turnId],
+          );
+        }
+        const t = (await tx.query(`select credit_mark from public.project_turns where id = $1`, [c.turnId])).rows[0];
+        const cost = await chargedSince(tx, c.projectId, int(t.credit_mark));
+        const shown = shownToCreator(outcome);
+        await tx.query(
+          `update public.project_turns set ended_at = now(), outcome = $2, outcome_detail = $3::jsonb, ours = $4, internal_reason = $5,
+                  session_id_out = $6, cost_usd_micros = $7, micro_credits = $8
+            where id = $1`,
+          [c.turnId, outcome.kind, JSON.stringify(shown), outcome.kind === 'failed' ? outcome.ours : null,
+           outcome.kind === 'failed' ? outcome.reason.slice(0, 4000) : null, result?.sessionId ?? null, cost.usd, cost.credits],
+        );
+        if (result) await tx.query(`update public.project_inputs set delivered = true where id = $1 and not delivered`, [c.workInput.id]);
+        const status = outcome.kind === 'out_of_credits' ? 'paused_no_credits' : outcome.kind === 'failed' ? 'failed' : 'awaiting_input';
+        await tx.query(
+          `update public.projects set status = $2, work_input_id = case when $2 = 'awaiting_input' then null else work_input_id end,
+                  session_id = coalesce($3, session_id), lease_token = null, lease_holder = null, lease_expires_at = null
+            where id = $1`,
+          [c.projectId, status, result?.sessionId ?? null],
+        );
+        if (outcome.kind === 'failed' && outcome.ours) {
+          await raiseAlert(tx, 'project_turn_failed', { projectId: c.projectId, turnId: c.turnId, creatorId: c.creatorId, providerCostUsdMicros: cost.usd, microCredits: cost.credits });
+        }
+        return old;
+      });
+      for (const f of replaced) await this.purge(f.id, f.storage_key);
+      this.log({ event: 'turn.ended', projectId: c.projectId, turnId: c.turnId, outcome: outcome.kind, version });
+      return outcome.kind;
+    } catch (e) {
+      if ((e as ProjectsError).code === 'lease_lost') return 'lease_lost';
+      throw e;
+    }
+  }
+
+  /** Removes a replaced file's object and marks it removed. If this fails, purgeDeleted finds it later. */
+  private async purge(fileId: string, key: string): Promise<void> {
+    try {
+      await this.o.store.delete(key);
+      await this.o.pool.query(`update public.project_files set purged_at = now() where id = $1 and purged_at is null`, [fileId]);
+    } catch (e) {
+      this.log({ event: 'purge.failed', fileId, error: errText(e) });
+    }
+  }
+}
+
+/** Removes from storage every object recorded as no longer kept and not yet removed. For a sweep. */
+export async function purgeDeleted(pool: pg.Pool, store: ProjectStore): Promise<number> {
+  const { rows } = await pool.query(`select id, storage_key from public.project_files where deleted_at is not null and purged_at is null`);
+  for (const r of rows) {
+    await store.delete(r.storage_key);
+    await pool.query(`update public.project_files set purged_at = now() where id = $1 and purged_at is null`, [r.id]);
+  }
+  return rows.length;
+}
+
+/** What the creator was charged for the project after an entry id: provider cost and credits (positive). */
+async function chargedSince(tx: Tx, projectId: string, mark: number): Promise<{ usd: number; credits: number }> {
+  const { rows } = await tx.query(
+    `select coalesce(sum(provider_cost_usd_micros), 0)::bigint as usd, coalesce(sum(-micro_credits), 0)::bigint as credits
+       from public.credit_entries
+      where project_id = $1 and id > $2 and kind in ('model', 'screening', 'voice', 'renderer', 'voice_return')`,
+    [projectId, mark],
+  );
+  return { usd: int(rows[0].usd), credits: int(rows[0].credits) };
+}
+
+function shownToCreator(o: TurnOutcome): Record<string, unknown> {
+  switch (o.kind) {
+    case 'question': return { text: o.text };
+    case 'intermediate': return { title: o.title, markdown: o.markdown };
+    case 'video': return { summary: o.summary };
+    case 'out_of_credits': return {};
+    case 'failed': return { message: o.ours ? 'Something went wrong on our side. You can try again.' : o.reason };
+  }
+}
+
+/** The contract's input from a stored one (the marks as the creator made them, their pictures included). */
+function contractInput(payload: CreatorInput & Record<string, unknown>): CreatorInput {
+  return payload;
+}
+
+/** REQ-TECH-75: a new conversation is told what was being done, inside the text the contract carries. */
+function withRecap(input: CreatorInput, recapText: string): CreatorInput {
+  if (input.kind === 'resume') return { kind: 'notes', text: recapText };
+  return { ...input, text: `${recapText}\n\nThe creator's message to act on now:\n${input.text}` };
+}
+
+async function recap(tx: Tx, projectId: string, currentInputId: string): Promise<string> {
+  const inputs = (await tx.query(
+    `select id, kind, payload, created_at from public.project_inputs where project_id = $1 and screening = 'allowed' order by created_at`,
+    [projectId],
+  )).rows;
+  const turns = (await tx.query(
+    `select outcome, outcome_detail, ended_at from public.project_turns where project_id = $1 and outcome in ('question', 'intermediate', 'video') order by ended_at`,
+    [projectId],
+  )).rows;
+  const events = [
+    ...inputs.filter((i) => i.id !== currentInputId).map((i) => ({ at: i.created_at as Date, line: `The creator sent ${i.kind === 'idea' ? 'an idea' : i.kind === 'answer' ? 'an answer' : 'notes'}: ${String(i.payload.text ?? '')}` })),
+    ...turns.map((t) => ({
+      at: t.ended_at as Date,
+      line: t.outcome === 'question' ? `You asked: ${t.outcome_detail.text}` : t.outcome === 'intermediate' ? `You showed "${t.outcome_detail.title}":\n${t.outcome_detail.markdown}` : `You made a video: ${t.outcome_detail.summary}`,
+    })),
+  ].sort((a, b) => a.at.getTime() - b.at.getTime());
+  return [
+    'This project\'s earlier conversation could not be restored, so this is a new conversation. What happened before, in order:',
+    ...events.map((e, i) => `${i + 1}. ${e.line}`),
+    `The project's saved files (the video's code in ${WORKSPACE.code}/ and the voice audio in ${WORKSPACE.voice}/) are in your workspace as last saved; carry on from them.`,
+  ].join('\n');
+}
+
+function sameManifest(a: ManifestEntry[], b: ManifestEntry[]): boolean {
+  const flat = (m: ManifestEntry[]) => JSON.stringify(m.map((f) => [f.role, f.path, f.sha256, f.bytes]));
+  return flat(a) === flat(b);
+}
+
+function errText(e: unknown): string {
+  return String((e as Error)?.message ?? e).slice(0, 500);
+}
+
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) return resolve();
+    const t = setTimeout(done, ms);
+    function done() {
+      clearTimeout(t);
+      signal.removeEventListener('abort', done);
+      resolve();
+    }
+    signal.addEventListener('abort', done);
+  });
+}

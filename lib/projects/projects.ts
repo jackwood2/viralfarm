@@ -1,0 +1,503 @@
+// The creator's and the team's side of a project: create one, add a reference picture, send an input
+// (screened, stored, queued), read the project's state, and, for the team, the crash list and the refund.
+// The worker's side (claiming a project and running a turn) is worker.ts.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import type pg from 'pg';
+import { balance, charge, refund, type Written } from '../credits';
+import { readProjectSetting, type Env } from './config';
+import { atomically, int, isUuid, type Db, type Tx } from './db';
+import { ProjectsError } from './errors';
+import { fitWithin, imageInfo, type ImageShrinker } from './media';
+import { keys, type ProjectStore } from './store';
+import { sha256, type ManifestEntry } from './workspace';
+import type { FrameMark, ProjectStatus, SendInput, Wants } from './types';
+
+// ---------------------------------------------------------------------------------------------------
+// Screening (REQ-PROD-68)
+// ---------------------------------------------------------------------------------------------------
+
+export interface ScreeningRequest {
+  projectId: string;
+  creatorId: string;
+  inputId: string;
+  /** Every piece of text the creator sent with this input (the message, each mark's note). */
+  texts: string[];
+  /** The reference pictures the input cites, as local files. */
+  images: { id: string; path: string }[];
+}
+
+/**
+ * One cheap model call that refuses harmful content only; brands, films and other named things are allowed.
+ * The real one is not built here. It reports what the provider was paid for the call, and the control plane
+ * charges that to the creator as a `screening` entry naming the project, whether the input is allowed or not.
+ */
+export interface Screener {
+  screen(req: ScreeningRequest): Promise<{ allowed: true; providerCostUsdMicros: number } | { allowed: false; reason: string; providerCostUsdMicros: number }>;
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Projects
+// ---------------------------------------------------------------------------------------------------
+
+export async function createProject(db: Db, input: { creatorId: string; title?: string }): Promise<{ projectId: string }> {
+  if (!isUuid(input.creatorId)) throw new ProjectsError('creatorId must be a UUID', 'invalid');
+  const { rows } = await db.query(`insert into public.projects (creator_id, title) values ($1, $2) returning id`, [input.creatorId, input.title ?? null]);
+  return { projectId: rows[0].id };
+}
+
+interface ProjectRow {
+  id: string;
+  creator_id: string;
+  status: ProjectStatus;
+  work_input_id: string | null;
+  session_id: string | null;
+}
+
+async function lockProject(tx: Tx, projectId: string, creatorId: string): Promise<ProjectRow> {
+  if (!isUuid(projectId) || !isUuid(creatorId)) throw new ProjectsError('projectId and creatorId must be UUIDs', 'invalid');
+  const { rows } = await tx.query(`select id, creator_id, status, work_input_id, session_id from public.projects where id = $1 for update`, [projectId]);
+  if (!rows.length || rows[0].creator_id !== creatorId) throw new ProjectsError('no such project for this creator', 'not_found');
+  return rows[0];
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Reference pictures (REQ-PROD-69)
+// ---------------------------------------------------------------------------------------------------
+
+export interface AddReferenceDeps {
+  db: pg.Pool;
+  store: ProjectStore;
+  shrinker: ImageShrinker;
+  env?: Env;
+  /** Where pictures are reduced; a fresh folder under the system's temporary folder if not given. */
+  scratchDir?: string;
+}
+
+/**
+ * Stores a reference picture, reduced on arrival to at most REFERENCE_MAX_PIXELS; refused if the project
+ * already keeps REFERENCE_MAX_COUNT, or if it is not a PNG, JPEG, GIF or WebP. A GIF or WebP that needs
+ * reducing is stored as a PNG.
+ */
+export async function addReference(
+  deps: AddReferenceDeps,
+  input: { projectId: string; creatorId: string; bytes: Buffer },
+): Promise<{ referenceId: string; width: number; height: number; originalWidth: number; originalHeight: number; reduced: boolean }> {
+  const env = deps.env ?? process.env;
+  const maxPixels = readProjectSetting('REFERENCE_MAX_PIXELS', env);
+  const maxCount = readProjectSetting('REFERENCE_MAX_COUNT', env);
+  const info = imageInfo(input.bytes);
+  if (!info) throw new ProjectsError('a reference must be a PNG, JPEG, GIF or WebP picture', 'refused_file');
+  await assertOwner(deps.db, input.projectId, input.creatorId);
+  if ((await liveReferenceCount(deps.db, input.projectId)) >= maxCount) {
+    throw new ProjectsError(`the project already keeps ${maxCount} reference pictures (REFERENCE_MAX_COUNT)`, 'limit');
+  }
+
+  let bytes = input.bytes;
+  let stored = info;
+  const target = fitWithin(info.width, info.height, maxPixels);
+  const reduced = target.width !== info.width || target.height !== info.height;
+  if (reduced) {
+    const dir = fs.mkdtempSync(path.join(deps.scratchDir ?? os.tmpdir(), 'vf-ref-'));
+    try {
+      const format = info.format === 'jpeg' ? 'jpeg' : 'png';
+      const src = path.join(dir, `in.${info.format}`);
+      const out = path.join(dir, `out.${format === 'jpeg' ? 'jpg' : 'png'}`);
+      fs.writeFileSync(src, input.bytes);
+      await deps.shrinker.shrink(src, out, target, format);
+      bytes = fs.readFileSync(out);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+    // Never trust the reducer: read the size again from the result's own header.
+    const got = imageInfo(bytes);
+    if (!got || got.width * got.height > maxPixels) {
+      throw new ProjectsError('the reduced picture is not within REFERENCE_MAX_PIXELS; nothing was stored', 'refused_file');
+    }
+    stored = got;
+  }
+
+  const id = randomUUID();
+  const ext = stored.format === 'jpeg' ? 'jpg' : stored.format;
+  const key = keys.reference(input.projectId, id, ext);
+  await deps.store.put(key, { bytes });
+  try {
+    await atomically(deps.db, async (tx) => {
+      await lockProject(tx, input.projectId, input.creatorId);
+      // Counted again under the project's lock, so two uploads at once cannot both take the last place.
+      if ((await liveReferenceCount(tx, input.projectId)) >= maxCount) {
+        throw new ProjectsError(`the project already keeps ${maxCount} reference pictures (REFERENCE_MAX_COUNT)`, 'limit');
+      }
+      await tx.query(
+        `insert into public.project_files (id, project_id, kind, storage_key, sha256, bytes, width, height, original_width, original_height)
+         values ($1, $2, 'reference', $3, $4, $5, $6, $7, $8, $9)`,
+        [id, input.projectId, key, sha256(bytes), bytes.length, stored.width, stored.height, info.width, info.height],
+      );
+    });
+  } catch (e) {
+    await deps.store.delete(key).catch(() => {});
+    throw e;
+  }
+  return { referenceId: id, width: stored.width, height: stored.height, originalWidth: info.width, originalHeight: info.height, reduced };
+}
+
+async function liveReferenceCount(db: Db, projectId: string): Promise<number> {
+  const { rows } = await db.query(`select count(*)::int as n from public.project_files where project_id = $1 and kind = 'reference' and deleted_at is null`, [projectId]);
+  return rows[0].n;
+}
+
+async function assertOwner(db: Db, projectId: string, creatorId: string): Promise<void> {
+  if (!isUuid(projectId) || !isUuid(creatorId)) throw new ProjectsError('projectId and creatorId must be UUIDs', 'invalid');
+  const { rows } = await db.query(`select creator_id from public.projects where id = $1`, [projectId]);
+  if (!rows.length || rows[0].creator_id !== creatorId) throw new ProjectsError('no such project for this creator', 'not_found');
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Sending (REQ-PROD-65, 66, 67, 68)
+// ---------------------------------------------------------------------------------------------------
+
+export interface SendDeps {
+  db: pg.Pool;
+  store: ProjectStore;
+  screener: Screener;
+  /** lib/credits' settings (CREDIT_COVERS_USD_MICROS, CREDITS_PER_USD), for the screening charge. */
+  env?: Env;
+  scratchDir?: string;
+}
+
+export type SendResult =
+  | { ok: true; inputId: string; status: ProjectStatus }
+  | { ok: false; reason: 'refused'; inputId: string; message: string }
+  | { ok: false; reason: 'no_credits' }
+  | { ok: false; reason: 'screening_failed'; inputId: string };
+
+/**
+ * The creator sends something. Checked, screened by one charged model call (a resume carries nothing to
+ * screen), stored, and queued for a worker. What screening refuses never reaches the agent; the creator
+ * sees why. Nothing is screened or queued when the balance is zero or below (REQ-PROD-62).
+ *
+ * When: an idea, an answer or notes while the project awaits the creator (or after a failed turn); a resume
+ * after a pause for credits or a failed turn. Never while a turn is queued or running.
+ */
+export async function sendInput(deps: SendDeps, input: { projectId: string; creatorId: string; input: SendInput }): Promise<SendResult> {
+  const env = deps.env ?? process.env;
+  const send = normalise(input.input);
+  const { projectId, creatorId } = input;
+  const inputId = randomUUID();
+
+  // 1. May the creator send this now? (Nothing written.)
+  const pre = await atomically(deps.db, async (tx) => {
+    const p = await lockProject(tx, projectId, creatorId);
+    allowed(p.status, send.kind);
+    if ((await balance(tx, creatorId)) <= 0) return { noCredits: true as const };
+    const refs = await citedReferences(tx, projectId, send);
+    let marksVideoId: string | null = null;
+    if (send.kind === 'notes' && send.frameMarks?.length) {
+      const v = await tx.query(`select id from public.project_files where project_id = $1 and kind = 'video' and deleted_at is null`, [projectId]);
+      if (!v.rows.length) throw new ProjectsError('marks are made on a video, and this project has none yet', 'not_allowed');
+      marksVideoId = v.rows[0].id;
+    }
+    return { noCredits: false as const, refs, marksVideoId };
+  });
+  if (pre.noCredits) return { ok: false, reason: 'no_credits' };
+
+  // 2. A resume carries nothing to screen.
+  if (send.kind === 'resume') {
+    return atomically(deps.db, async (tx) => {
+      const p = await lockProject(tx, projectId, creatorId);
+      allowed(p.status, 'resume');
+      await tx.query(
+        `insert into public.project_inputs (id, project_id, creator_id, kind, wants, payload, screening) values ($1, $2, $3, 'resume', null, $4::jsonb, 'not_needed')`,
+        [inputId, projectId, creatorId, JSON.stringify({ kind: 'resume' })],
+      );
+      await tx.query(`update public.projects set status = 'queued', queued_at = now() where id = $1`, [projectId]);
+      return { ok: true as const, inputId, status: 'queued' as const };
+    });
+  }
+
+  // 3. Screening: one model call, charged whatever it decides (REQ-PROD-58, 68).
+  const dir = fs.mkdtempSync(path.join(deps.scratchDir ?? os.tmpdir(), 'vf-screen-'));
+  let verdict: Awaited<ReturnType<Screener['screen']>>;
+  try {
+    const images: { id: string; path: string }[] = [];
+    for (const r of pre.refs) {
+      const p = path.join(dir, `${r.id}${path.extname(r.storage_key)}`);
+      await deps.store.getToFile(r.storage_key, p);
+      images.push({ id: r.id, path: p });
+    }
+    const texts = [send.text, ...(send.kind === 'notes' ? (send.frameMarks ?? []).map((m) => m.note ?? '').filter(Boolean) : [])];
+    try {
+      verdict = await deps.screener.screen({ projectId, creatorId, inputId, texts, images });
+    } catch {
+      await recordInput(deps.db, { inputId, projectId, creatorId, send, screening: 'failed', refusal: null, marksVideoId: pre.marksVideoId });
+      return { ok: false, reason: 'screening_failed', inputId };
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  await charge(deps.db, { creatorId, projectId, kind: 'screening', providerCostUsdMicros: verdict.providerCostUsdMicros, idempotencyKey: `screening:${inputId}` }, { env });
+
+  if (!verdict.allowed) {
+    const message = String(verdict.reason || 'refused').slice(0, 2000);
+    await recordInput(deps.db, { inputId, projectId, creatorId, send, screening: 'refused', refusal: message, marksVideoId: pre.marksVideoId });
+    return { ok: false, reason: 'refused', inputId, message };
+  }
+
+  // 4. Stored, and queued if the project still awaits it (another send may have been queued meanwhile: this
+  // one is then kept, screened and charged, but not queued, and the caller is told).
+  const r = await atomically(deps.db, async (tx) => {
+    const p = await lockProject(tx, projectId, creatorId);
+    await insertInput(tx, { inputId, projectId, creatorId, send, screening: 'allowed', refusal: null, marksVideoId: pre.marksVideoId });
+    try {
+      allowed(p.status, send.kind);
+    } catch (e) {
+      return { stale: e as ProjectsError };
+    }
+    await tx.query(`update public.projects set status = 'queued', queued_at = now(), work_input_id = $2 where id = $1`, [projectId, inputId]);
+    return { stale: null };
+  });
+  if (r.stale) throw r.stale;
+  return { ok: true, inputId, status: 'queued' };
+}
+
+type Normalised = Exclude<SendInput, { kind: 'resume' }> | { kind: 'resume' };
+
+function normalise(raw: SendInput): Normalised {
+  if (!raw || typeof raw !== 'object') throw new ProjectsError('an input must be an object', 'invalid');
+  if (raw.kind === 'resume') return { kind: 'resume' };
+  if (!['idea', 'answer', 'notes'].includes(raw.kind)) throw new ProjectsError(`unknown input kind ${String((raw as { kind?: unknown }).kind)}`, 'invalid');
+  if (typeof raw.text !== 'string' || !raw.text.trim()) throw new ProjectsError('an input needs text', 'invalid');
+  const wants = raw.wants as Wants;
+  if (wants !== 'video' && wants !== 'intermediate') throw new ProjectsError('say what is wanted back: video or intermediate', 'invalid');
+  const refs = 'referenceIds' in raw && raw.referenceIds !== undefined ? raw.referenceIds : undefined;
+  if (refs !== undefined && (!Array.isArray(refs) || refs.some((r) => !isUuid(r)))) throw new ProjectsError('referenceIds must be UUIDs', 'invalid');
+  if (raw.kind === 'notes' && raw.frameMarks !== undefined) {
+    if (!Array.isArray(raw.frameMarks)) throw new ProjectsError('frameMarks must be a list', 'invalid');
+    raw.frameMarks.forEach(checkMark);
+  }
+  return raw;
+}
+
+function checkMark(m: FrameMark, i: number): void {
+  const bad = (why: string) => new ProjectsError(`mark ${i}: ${why}`, 'invalid');
+  if (!m || typeof m !== 'object') throw bad('not an object');
+  if (typeof m.seconds !== 'number' || !Number.isFinite(m.seconds) || m.seconds < 0) throw bad('seconds must be a time in the video');
+  if (m.verdict !== 'good' && m.verdict !== 'bad') throw bad('verdict must be good or bad');
+  if (m.note !== undefined && typeof m.note !== 'string') throw bad('note must be text');
+  if (m.referenceId !== undefined && !isUuid(m.referenceId)) throw bad('referenceId must be a UUID');
+  if (m.region !== undefined) {
+    // A region is given as fractions of the picture: 0 to 1 from its left and top edges.
+    const { x, y, w, h } = m.region ?? ({} as Record<string, number>);
+    const fin = [x, y, w, h].every((v) => typeof v === 'number' && Number.isFinite(v));
+    if (!fin || x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > 1 || y + h > 1) throw bad('region must lie within the picture, as fractions of it');
+  }
+}
+
+function allowed(status: ProjectStatus, kind: string): void {
+  const ok = kind === 'resume' ? status === 'paused_no_credits' || status === 'failed' : status === 'awaiting_input' || status === 'failed';
+  if (!ok) throw new ProjectsError(`a ${kind} cannot be sent while the project is ${status}`, 'not_allowed');
+}
+
+async function citedReferences(tx: Tx, projectId: string, send: Normalised): Promise<{ id: string; storage_key: string }[]> {
+  const ids = new Set<string>();
+  if (send.kind === 'idea' || send.kind === 'notes') for (const r of send.referenceIds ?? []) ids.add(r);
+  if (send.kind === 'notes') for (const m of send.frameMarks ?? []) if (m.referenceId) ids.add(m.referenceId);
+  if (!ids.size) return [];
+  const { rows } = await tx.query(
+    `select id, storage_key from public.project_files where project_id = $1 and kind = 'reference' and deleted_at is null and id = any($2::uuid[])`,
+    [projectId, [...ids]],
+  );
+  if (rows.length !== ids.size) throw new ProjectsError('a reference picture cited is not one of this project\'s', 'invalid');
+  return rows;
+}
+
+interface InputRecord {
+  inputId: string;
+  projectId: string;
+  creatorId: string;
+  send: Normalised;
+  screening: 'allowed' | 'refused' | 'failed';
+  refusal: string | null;
+  marksVideoId: string | null;
+}
+
+async function insertInput(db: Db, r: InputRecord): Promise<void> {
+  if (r.send.kind === 'resume') throw new Error('unreachable');
+  const { wants, ...payload } = r.send;
+  await db.query(
+    `insert into public.project_inputs (id, project_id, creator_id, kind, wants, payload, screening, refusal_reason, marks_video_id)
+     values ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9)`,
+    [r.inputId, r.projectId, r.creatorId, r.send.kind, wants, JSON.stringify(payload), r.screening, r.refusal, r.marksVideoId],
+  );
+}
+
+const recordInput = (db: Db, r: InputRecord) => insertInput(db, r);
+
+// ---------------------------------------------------------------------------------------------------
+// The project's state, for the creator (REQ-PROD-63, 65)
+// ---------------------------------------------------------------------------------------------------
+
+export type CreatorAction = 'send_idea' | 'send_answer' | 'send_notes' | 'mark_frames' | 'add_reference' | 'add_credits' | 'resume' | 'wait';
+
+export interface ProjectState {
+  projectId: string;
+  status: ProjectStatus;
+  /** What the agent last showed, or why the work stopped. */
+  lastOutcome:
+    | null
+    | { kind: 'question'; text: string }
+    | { kind: 'intermediate'; title: string; markdown: string }
+    | { kind: 'video'; summary: string }
+    | { kind: 'paused_no_credits'; message: string }
+    | { kind: 'failed'; message: string };
+  /** The creator's last input, if screening refused it, and why. */
+  lastRefusal: { inputId: string; reason: string } | null;
+  latestVideo: { fileId: string; storageKey: string; bytes: number; codeVersion: number | null } | null;
+  latestCodeVersion: number | null;
+  references: { id: string; width: number; height: number }[];
+  balanceMicroCredits: number;
+  mayDo: CreatorAction[];
+}
+
+export const PAUSED_MESSAGE = 'Your credit balance has run out, so the work is paused and saved. Add credits to carry on from where it stopped.';
+
+export async function projectState(db: Db, input: { projectId: string; creatorId: string }): Promise<ProjectState> {
+  await assertOwner(db, input.projectId, input.creatorId);
+  const p = (await db.query(`select id, status from public.projects where id = $1`, [input.projectId])).rows[0];
+  const turn = (await db.query(
+    `select outcome, outcome_detail, ended_at from public.project_turns where project_id = $1 and ended_at is not null and outcome <> 'crashed'
+      order by ended_at desc, started_at desc limit 1`,
+    [input.projectId],
+  )).rows[0];
+  const lastInput = (await db.query(
+    `select id, screening, refusal_reason, created_at from public.project_inputs where project_id = $1 order by created_at desc limit 1`,
+    [input.projectId],
+  )).rows[0];
+  const video = (await db.query(
+    `select id, storage_key, bytes, code_version from public.project_files where project_id = $1 and kind = 'video' and deleted_at is null`,
+    [input.projectId],
+  )).rows[0];
+  const version = (await db.query(`select max(version) as v from public.project_code_versions where project_id = $1`, [input.projectId])).rows[0].v;
+  const refs = (await db.query(
+    `select id, width, height from public.project_files where project_id = $1 and kind = 'reference' and deleted_at is null order by created_at`,
+    [input.projectId],
+  )).rows;
+  const bal = await balance(db, input.creatorId);
+
+  let lastOutcome: ProjectState['lastOutcome'] = null;
+  if (p.status === 'paused_no_credits') lastOutcome = { kind: 'paused_no_credits', message: PAUSED_MESSAGE };
+  else if (turn) {
+    const d = turn.outcome_detail ?? {};
+    if (turn.outcome === 'question') lastOutcome = { kind: 'question', text: d.text };
+    else if (turn.outcome === 'intermediate') lastOutcome = { kind: 'intermediate', title: d.title, markdown: d.markdown };
+    else if (turn.outcome === 'video') lastOutcome = { kind: 'video', summary: d.summary };
+    else if (turn.outcome === 'failed') lastOutcome = { kind: 'failed', message: d.message };
+    else if (turn.outcome === 'out_of_credits') lastOutcome = { kind: 'paused_no_credits', message: PAUSED_MESSAGE };
+  }
+  const lastRefusal =
+    lastInput && lastInput.screening === 'refused' && (!turn || lastInput.created_at > turn.ended_at)
+      ? { inputId: lastInput.id, reason: lastInput.refusal_reason }
+      : null;
+
+  const mayDo: CreatorAction[] = [];
+  const status = p.status as ProjectStatus;
+  if (status === 'queued' || status === 'running') mayDo.push('wait');
+  if (status === 'awaiting_input' || status === 'failed') {
+    mayDo.push('send_idea', 'send_answer', 'send_notes', 'add_reference');
+    if (video) mayDo.push('mark_frames');
+  }
+  // A pause may come from a step priced beforehand that the balance did not cover (a renderer block), so
+  // the balance can be above zero while paused: adding credits is always offered, resuming when above zero.
+  if (status === 'paused_no_credits') mayDo.push('add_credits');
+  if ((status === 'failed' || status === 'paused_no_credits') && bal > 0) mayDo.push('resume');
+  if (bal <= 0) mayDo.splice(0, mayDo.length, ...mayDo.filter((a) => a === 'wait'), 'add_credits');
+
+  return {
+    projectId: p.id,
+    status,
+    lastOutcome,
+    lastRefusal,
+    latestVideo: video ? { fileId: video.id, storageKey: video.storage_key, bytes: int(video.bytes), codeVersion: video.code_version } : null,
+    latestCodeVersion: version === null ? null : Number(version),
+    references: refs.map((r) => ({ id: r.id, width: r.width, height: r.height })),
+    balanceMicroCredits: bal,
+    mayDo,
+  };
+}
+
+/** A version's files, as recorded (for restoring an earlier version, REQ-PROD-69). */
+export async function codeVersion(db: Db, projectId: string, version: number): Promise<{ version: number; manifest: ManifestEntry[] } | null> {
+  const { rows } = await db.query(`select version, manifest from public.project_code_versions where project_id = $1 and version = $2`, [projectId, version]);
+  return rows.length ? { version: rows[0].version, manifest: rows[0].manifest } : null;
+}
+
+// ---------------------------------------------------------------------------------------------------
+// The team: crash reports and refunds (REQ-PROD-64)
+// ---------------------------------------------------------------------------------------------------
+
+export interface CrashReport {
+  turnId: string;
+  projectId: string;
+  creatorId: string;
+  worker: string;
+  startedAt: Date;
+  endedAt: Date;
+  savePoints: number;
+  /** What the creator was charged during the whole turn: provider cost and credits. */
+  turnCostUsdMicros: number;
+  turnMicroCredits: number;
+  /** What the creator was charged after the turn's last save: the work that was lost. */
+  lostCostUsdMicros: number;
+  lostMicroCredits: number;
+  refund: { entryId: number; microCredits: number; givenBy: string; reason: string } | null;
+}
+
+export async function crashReports(db: Db, opts: { since?: Date; projectId?: string } = {}): Promise<CrashReport[]> {
+  const { rows } = await db.query(
+    `select t.*, e.id as refund_id, e.micro_credits as refund_micro_credits, e.refund_by, e.refund_reason
+       from public.project_turns t
+       left join public.credit_entries e on e.idempotency_key = 'crash_refund:' || t.id::text
+      where t.outcome = 'crashed' and ($1::timestamptz is null or t.ended_at >= $1) and ($2::uuid is null or t.project_id = $2)
+      order by t.ended_at`,
+    [opts.since ?? null, opts.projectId ?? null],
+  );
+  return rows.map((r) => ({
+    turnId: r.id,
+    projectId: r.project_id,
+    creatorId: r.creator_id,
+    worker: r.worker,
+    startedAt: r.started_at,
+    endedAt: r.ended_at,
+    savePoints: r.save_points,
+    turnCostUsdMicros: int(r.cost_usd_micros),
+    turnMicroCredits: int(r.micro_credits),
+    lostCostUsdMicros: int(r.lost_cost_usd_micros),
+    lostMicroCredits: int(r.lost_micro_credits),
+    refund: r.refund_id ? { entryId: int(r.refund_id), microCredits: int(r.refund_micro_credits), givenBy: r.refund_by, reason: r.refund_reason } : null,
+  }));
+}
+
+/**
+ * The team gives back credits for a crashed turn: one `refund` entry on the creator's balance, naming the
+ * project, recording who and why (lib/credits' refund). By default, what the lost work cost the creator;
+ * the team may give another amount. Once per crashed turn: a second call returns the first refund.
+ */
+export async function refundCrash(db: Db, input: { turnId: string; givenBy: string; reason: string; microCredits?: number }): Promise<Written> {
+  if (!isUuid(input.turnId)) throw new ProjectsError('turnId must be a UUID', 'invalid');
+  const { rows } = await db.query(`select project_id, creator_id, outcome, lost_micro_credits from public.project_turns where id = $1`, [input.turnId]);
+  if (!rows.length || rows[0].outcome !== 'crashed') throw new ProjectsError('no crashed turn with that id', 'not_found');
+  const amount = input.microCredits ?? int(rows[0].lost_micro_credits);
+  if (!Number.isSafeInteger(amount) || amount <= 0) {
+    throw new ProjectsError('the refund must be a positive number of millionths of a credit (the lost work cost nothing; give an amount)', 'invalid');
+  }
+  return refund(db, {
+    creatorId: rows[0].creator_id,
+    projectId: rows[0].project_id,
+    microCredits: amount,
+    givenBy: input.givenBy,
+    reason: input.reason,
+    idempotencyKey: `crash_refund:${input.turnId}`,
+  });
+}
