@@ -43,6 +43,10 @@ not write product code yourself.
 - Yesh designs the back end and the product. A product decision he states is a decision: record
   it as his in `docs/DECISIONS-PENDING.md` and build on it. Raise a concrete technical risk once
   if there is one; do not send him to anyone for a second opinion.
+- How good the videos look, and what the engine can show (richer characters, effects, better
+  films), is work Yesh will lead himself at a later stage. Do not start it on your own: no
+  engine features, no tuning of the agent's instructions for style, beyond what a requirement
+  row already asks. Note ideas for it; do not build them.
 - Everything a later session needs goes in this repository (these documents), not in an
   agent's private memory.
 - When talking to Yesh: one idea at a time, plain words, say what was and was not checked, give
