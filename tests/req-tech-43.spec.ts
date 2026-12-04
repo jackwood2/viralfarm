@@ -8,7 +8,11 @@
 // and is checked to be unharmed.
 // Needs Docker and the worker image; skipped, saying why, when either is missing.
 import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest';
-import { HostError, hostConfig } from '../lib/host';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { HostError, hostConfig, packTar, StrictTarStream, type CopyOutLimits } from '../lib/host';
 import { hostSkipReason, testHost, shIn, nodeIn, inspect, removeTestContainers, testContainers, bridgeGateway } from './helpers/host-docker';
 
 const skip = hostSkipReason();
@@ -173,19 +177,43 @@ describe.skipIf(!!skip)('REQ-TECH-43 limits, no administrator rights, no network
       expect(r.stdout.trim().split('\n')).toEqual(['150000 100000', String(768 * 1024 * 1024), '0', '99']);
     });
 
-    it('memory: a job that allocates past its limit is killed; its container and a second job carry on', async () => {
+    it('memory: a job that allocates past its limit is killed at that limit (measured); its container and a second job carry on', async () => {
       const [a, b] = await Promise.all([t.start('memA', { limits: { memoryMb: 256 } }), t.start('memB', { limits: { memoryMb: 256 } })]);
       const t0 = Date.now();
-      const r = await a.run(['node', '-e', 'const k=[]; for(;;){ k.push(Buffer.alloc(32<<20, 1)); }'], { timeoutMs: 60_000 });
+      // the job reports, synchronously, how many MiB it has allocated and touched after every 16 MiB; the last report is
+      // how far it got before it was killed. Without the limit it would get far past 256 MiB (the Docker VM's
+      // own memory) before anything stopped it.
+      const r = await a.run(['node', '-e', "const fs=require('fs'); const k=[]; for(;;){ k.push(Buffer.alloc(16<<20, 1)); fs.writeSync(1, (k.length*16)+'\\n'); }"], { timeoutMs: 60_000 });
       expect(r.timedOut).toBe(false);
       expect(r.exitCode).toBe(137);                                       // SIGKILL from the kernel's out-of-memory killer
       expect(Date.now() - t0).toBeLessThan(30_000);
-      const events = await shIn(a, 'grep -E "^oom_kill " /sys/fs/cgroup/memory.events');
-      expect(Number(events.stdout.trim().split(' ')[1])).toBeGreaterThanOrEqual(1);
+      const reached = r.stdout.trim().split('\n').map(Number);
+      const last = reached[reached.length - 1];
+      expect(last).toBeLessThanOrEqual(256);                              // never allocated more than the limit
+      expect(last).toBeGreaterThan(128);                                  // and was killed near it, not for another reason
+      const events = await shIn(a, 'grep -E "^oom_kill " /sys/fs/cgroup/memory.events; cat /sys/fs/cgroup/memory.peak');
+      expect(Number(events.stdout.trim().split('\n')[0].split(' ')[1])).toBeGreaterThanOrEqual(1);
+      expect(Number(events.stdout.trim().split('\n')[1])).toBeLessThanOrEqual(256 * 1048576);   // the container's own peak
+      console.log(`REQ-TECH-43 memory 256 MiB: the job had allocated ${last} MiB when it was killed`);
       expect(await healthy(a)).toBe(true);
       expect(await healthy(b)).toBe(true);
       const be = await shIn(b, 'grep -E "^oom_kill " /sys/fs/cgroup/memory.events');
       expect(be.stdout.trim()).toBe('oom_kill 0');
+    });
+
+    it('output: a command flooding stdout is cut at its output limit, and the control plane\'s memory does not grow with it', async () => {
+      const c = await t.start('flood');
+      const base = process.memoryUsage().rss;
+      let peak = base;
+      const timer = setInterval(() => { peak = Math.max(peak, process.memoryUsage().rss); }, 10);
+      const r = await c.run(['sh', '-c', 'yes AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA | head -c 300000000; echo done >&2'], { timeoutMs: 120_000, maxOutputBytes: 1 << 20 });
+      clearInterval(timer);
+      expect(r.exitCode).toBe(0);
+      expect(r.outputTruncated).toBe(true);
+      expect(r.stdout.length).toBeLessThanOrEqual(1 << 20);
+      expect(r.stderr.trim()).toBe('done');
+      expect(peak - base).toBeLessThan(64 * 1048576);
+      console.log(`REQ-TECH-43 300 MB stdout flood: kept ${r.stdout.length} bytes; control plane RSS growth ${((peak - base) / 1048576).toFixed(1)} MiB`);
     });
 
     it('processes: a fork bomb hits the process limit; copy-out ends every process it left; a second job carries on', async () => {
@@ -283,6 +311,169 @@ describe.skipIf(!!skip)('REQ-TECH-43 limits, no administrator rights, no network
       // two threads spinning for 3 s of wall time each would use about 6 s of processor without a limit
       expect(cpuMs / wallMs).toBeLessThan(0.8);
       console.log(`REQ-TECH-43 cpus 0.5: ${Math.round(cpuMs)} ms of processor in ${wallMs} ms (${(cpuMs / wallMs).toFixed(2)} cores)`);
+    });
+  });
+
+  describe('limits by stage', () => {
+    it('a container started for a stage takes that stage\'s own limits first (JOB_<STAGE>_<NAME>), then the general ones', async () => {
+      const keep = { a: process.env.JOB_RENDER_CPUS, b: process.env.JOB_RENDER_MAX_SECONDS, c: process.env.JOB_RENDER_MEMORY_MB };
+      process.env.JOB_RENDER_CPUS = '1.25'; process.env.JOB_RENDER_MAX_SECONDS = '1234'; process.env.JOB_RENDER_MEMORY_MB = '3000';
+      try {
+        const cfg = hostConfig();
+        const r = await t.start('stagerender', { stage: 'render' });
+        const o = await t.start('stageother', { stage: 'scene_code' });
+        const ri = inspect(r.name), oi = inspect(o.name);
+        expect(ri.HostConfig.NanoCpus).toBe(1.25e9);
+        expect(ri.HostConfig.Memory).toBe(3000 * 1048576);
+        expect(ri.Config.Cmd).toEqual(['1234']);
+        expect(ri.Config.Labels['viralfarm.stage']).toBe('render');
+        expect(r.limits).toMatchObject({ cpus: 1.25, memoryMb: 3000, maxSeconds: 1234 });
+        expect(oi.HostConfig.NanoCpus).toBe(cfg.limits.cpus * 1e9);           // another stage: the general limits
+        expect(oi.Config.Cmd).toEqual([String(cfg.limits.maxSeconds)]);
+        const bad = await t.start('stagebad', { stage: 'Render; rm' }).then(() => null, (e) => e);
+        expect((bad as HostError).code).toBe('bad-input');
+      } finally {
+        for (const [k, v] of [['JOB_RENDER_CPUS', keep.a], ['JOB_RENDER_MAX_SECONDS', keep.b], ['JOB_RENDER_MEMORY_MB', keep.c]] as const) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+      }
+    });
+  });
+
+  describe('copy-out is bounded by what the control plane will receive, not by what the container claims', () => {
+    /** Runs `fn` while sampling this process's resident memory; returns its result (or error) and the growth in MiB. */
+    async function measured<T>(fn: () => Promise<T>): Promise<{ value: T | null; error: HostError | null; growMb: number }> {
+      const base = process.memoryUsage().rss;
+      let peak = base;
+      const timer = setInterval(() => { peak = Math.max(peak, process.memoryUsage().rss); }, 5);
+      try {
+        const value = await fn();
+        return { value, error: null, growMb: (peak - base) / 1048576 };
+      } catch (e) {
+        if (!(e instanceof HostError)) throw e;
+        return { value: null, error: e, growMb: (peak - base) / 1048576 };
+      } finally { clearInterval(timer); peak = Math.max(peak, process.memoryUsage().rss); }
+    }
+    const tmpDest = () => fs.mkdtempSync(path.join(os.tmpdir(), 'vf-host-out-'));
+    const STREAM_BOUND_MB = 48;   // copyOutTo: chunks in flight only, whatever the folder holds
+
+    it('the largest allowed folder: copyOut holds at most the folder\'s size; copyOutTo holds almost nothing and writes every byte', async () => {
+      const c = await t.start('bigout', { limits: { workDiskMb: 256, memoryMb: 1024 } });
+      const mk = await shIn(c, 'for i in 1 2 3 4; do head -c 60M /dev/urandom > big$i.bin; done; mkdir s; seq 1 500 | while read n; do echo $n > s/$n; done; sha256sum big1.bin | cut -c1-64; du -sm . | cut -f1', 120_000);
+      const [sum1, used] = mk.stdout.trim().split('\n');
+      expect(Number(used)).toBeGreaterThan(235);
+      const dest = tmpDest();
+      try {
+        const to = await measured(() => c.copyOutTo(dest, { stopProcesses: false }));
+        expect(to.error).toBeNull();
+        expect(to.value!.changed.size).toBe(504);
+        expect(to.value!.changed.get('big1.bin')!.sha256).toBe(sum1);
+        expect(crypto.createHash('sha256').update(fs.readFileSync(path.join(dest, 'big1.bin'))).digest('hex')).toBe(sum1);
+        expect(to.growMb).toBeLessThan(STREAM_BOUND_MB);
+        const mem = await measured(() => c.copyOut({ stopProcesses: false }));
+        expect(mem.error).toBeNull();
+        const bytes = [...mem.value!.changed.values()].reduce((n, b) => n + b.length, 0);
+        expect(bytes).toBeGreaterThan(240 * 1048576);
+        expect(mem.growMb).toBeLessThan(256 * 1.25 + 64);                  // the folder's size, plus slack
+        console.log(`REQ-TECH-43 copy-out of a full 256 MiB work folder: copyOutTo grew the control plane by ${to.growMb.toFixed(1)} MiB, copyOut by ${mem.growMb.toFixed(1)} MiB (holding ${(bytes / 1048576).toFixed(0)} MiB)`);
+      } finally { fs.rmSync(dest, { recursive: true, force: true }); }
+    }, 240_000);
+
+    it('a sparse file whose apparent size is past the limit is refused at its header, using no memory, by both forms', async () => {
+      const c = await t.start('sparse', { limits: { workDiskMb: 64 } });
+      await shIn(c, 'echo keep > keep.txt; truncate -s 4G sparse.bin; du -k sparse.bin');
+      const dest = tmpDest();
+      try {
+        for (const [label, fn] of [['copyOut', () => c.copyOut()], ['copyOutTo', () => c.copyOutTo(dest)]] as const) {
+          const t0 = Date.now();
+          const m = await measured(fn as () => Promise<unknown>);
+          expect(m.error?.code, label).toBe('copy-out-too-large');
+          expect(m.growMb, label).toBeLessThan(16);
+          expect(Date.now() - t0, label).toBeLessThan(10_000);
+          console.log(`REQ-TECH-43 4 GB sparse file, ${label}: ${m.error?.message}; growth ${m.growMb.toFixed(1)} MiB in ${Date.now() - t0} ms`);
+        }
+        expect(fs.readdirSync(dest)).toEqual([]);                          // nothing left behind by the refused copy
+      } finally { fs.rmSync(dest, { recursive: true, force: true }); }
+    });
+
+    it('a tar bomb (many sparse files, each under the per-file limit, together far past the total) is cut when the total is passed', async () => {
+      const c = await t.start('bomb', { limits: { workDiskMb: 64 } });
+      await shIn(c, 'for i in $(seq 1 40); do truncate -s 40M f$i.bin; done');
+      const dest = tmpDest();
+      try {
+        const to = await measured(() => c.copyOutTo(dest));
+        expect(to.error?.code).toBe('copy-out-too-large');
+        expect(to.growMb).toBeLessThan(STREAM_BOUND_MB);
+        expect(fs.readdirSync(dest)).toEqual([]);
+        const mem = await measured(() => c.copyOut());
+        expect(mem.error?.code).toBe('copy-out-too-large');
+        expect(mem.growMb).toBeLessThan(64 + 32);                           // at most the total, which is the work folder's size
+        console.log(`REQ-TECH-43 tar bomb of 40 x 40 MiB sparse files in a 64 MiB folder: copyOutTo +${to.growMb.toFixed(1)} MiB, copyOut +${mem.growMb.toFixed(1)} MiB, both refused`);
+      } finally { fs.rmSync(dest, { recursive: true, force: true }); }
+    });
+
+    it('a per-file limit (JOB_COPY_OUT_MAX_FILE_MB) refuses one large real file', async () => {
+      const keep = process.env.JOB_COPY_OUT_MAX_FILE_MB;
+      process.env.JOB_COPY_OUT_MAX_FILE_MB = '4';
+      try {
+        const c = await t.start('perfile', { limits: { workDiskMb: 64 } });
+        await shIn(c, 'head -c 3M /dev/zero > ok.bin');
+        expect((await c.copyOut()).changed.get('ok.bin')!.length).toBe(3 << 20);
+        await shIn(c, 'head -c 5M /dev/zero > big.bin');
+        const e = await c.copyOut().then(() => null, (err) => err);
+        expect((e as HostError).code).toBe('copy-out-too-large');
+        expect((e as HostError).message).toMatch(/big\.bin/);
+      } finally { if (keep === undefined) delete process.env.JOB_COPY_OUT_MAX_FILE_MB; else process.env.JOB_COPY_OUT_MAX_FILE_MB = keep; }
+    });
+
+    it('millions of tiny files: the work folder itself stops at its file limit, and copy-out stays small', async () => {
+      const c = await t.start('tiny', { limits: { workFiles: 20_000 } });
+      const r = await shIn(c, 'mkdir d && cd d && seq 1 50000 | xargs touch 2>&1 | tail -1; ls | wc -l', 120_000);
+      expect(r.stdout).toMatch(/No space left on device/);
+      const made = Number(r.stdout.trim().split('\n').pop());
+      expect(made).toBeLessThan(20_000);
+      const m = await measured(() => c.copyOut());
+      expect(m.error).toBeNull();
+      expect(m.value!.changed.size).toBe(made);
+      expect(m.growMb).toBeLessThan(64);
+      console.log(`REQ-TECH-43 file limit 20,000: the job made ${made} before "No space left on device"; copy-out +${m.growMb.toFixed(1)} MiB`);
+    }, 180_000);
+
+    it('a file that grows while it is read (processes left running) never brings back more than the limit, and memory stays bounded', async () => {
+      const c = await t.start('grow', { limits: { workDiskMb: 128 } });
+      c.run(['sh', '-c', 'while :; do head -c 1M /dev/zero >> grow.bin || truncate -s 0 grow.bin; done'], { timeoutMs: 60_000 }).catch(() => {});
+      await new Promise((r) => setTimeout(r, 1500));
+      const dest = tmpDest();
+      try {
+        for (let i = 0; i < 3; i++) {
+          const to = await measured(() => c.copyOutTo(dest, { stopProcesses: false }));
+          const mem = await measured(() => c.copyOut({ stopProcesses: false }));
+          for (const [label, m, size] of [['copyOutTo', to, to.value?.changed.get('grow.bin')?.size], ['copyOut', mem, mem.value?.changed.get('grow.bin')?.length]] as const) {
+            // either tar noticed the change and the copy failed, or it read a size it had declared, under the limit
+            if (m.error) expect(['copy-out-failed', 'copy-out-too-large'], `${label}: ${m.error.message}`).toContain(m.error.code);
+            else expect(size ?? 0, label).toBeLessThanOrEqual(128 * 1048576);
+            expect(m.growMb, label).toBeLessThan(label === 'copyOutTo' ? STREAM_BOUND_MB : 128 + 64);
+          }
+        }
+      } finally { fs.rmSync(dest, { recursive: true, force: true }); }
+    }, 180_000);
+
+    it('the count limit and the per-file limit hold in the reader itself, on a crafted stream fed in small pieces', () => {
+      const files = new Map<string, Buffer>(Array.from({ length: 5 }, (_, i) => [`f${i}`, Buffer.alloc(100, i)] as [string, Buffer]));
+      const archive = packTar(files);
+      const feed = (lim: Partial<CopyOutLimits>) => {
+        const got: string[] = [];
+        const s = new StrictTarStream({ maxTotalBytes: 1e9, maxFileBytes: 1e9, maxFiles: 1e9, maxNameBytes: 1e9, ...lim }, (name) => ({ write: () => {}, end: () => { got.push(name); } }));
+        for (let i = 0; i < archive.length; i += 7) s.push(archive.subarray(i, i + 7));
+        s.finish();
+        return got;
+      };
+      expect(feed({})).toEqual(['f0', 'f1', 'f2', 'f3', 'f4']);
+      expect(() => feed({ maxFiles: 3 })).toThrow(/more than 3 files/);
+      expect(() => feed({ maxFileBytes: 99 })).toThrow(/more than 99 bytes/);
+      expect(() => feed({ maxTotalBytes: 450 })).toThrow(/more than 450 bytes/);
+      expect(() => feed({ maxNameBytes: 8 })).toThrow(/names take more than 8 bytes/);
+      const cut = new StrictTarStream({ maxTotalBytes: 1e9, maxFileBytes: 1e9, maxFiles: 1e9, maxNameBytes: 1e9 }, () => ({ write: () => {}, end: () => {} }));
+      cut.push(archive.subarray(0, 700));
+      expect(() => cut.finish()).toThrow(/ended early/);
     });
   });
 });

@@ -12,15 +12,29 @@
 //   5. No network by default. An allow-list with entries must be enforced by the host itself, at the
 //      network level, or `start` must refuse it (as the local host does).
 //   6. Nothing from the control plane's environment reaches the container: only the variables passed in
-//      `env`, after the credential guard (./secrets.ts). No credential in the image, in the host's
-//      settings for the container, or in files the host itself adds.
+//      `env`, after the credential guard (./secrets.ts). The image's own settings (environment, labels,
+//      entrypoint, command, user) and its build history are checked with the same guard before a container
+//      starts, and an image carrying a credential is refused (./docker.ts, checkImage).
+//      NOT checked at start: the files inside the image's layers. The build must not put a credential in
+//      the image; the place to prove it is the image's own test (tests/req-tech-44.spec.ts, another
+//      Implementer's), which should export the built image's files (`docker create` + `docker export`) and
+//      assert that no file is a `.env`, a private key or a credentials file, and that no text file matches
+//      the guard's credential shapes (./secrets.ts, findSecret), with any library documentation that
+//      matches named in an allow-list so a new hit fails.
 //   7. Copy-in and copy-out go through the control plane; copy-out returns regular files inside the work
 //      folder only and never follows a link (use ./tar.ts's reader, or an equivalent check, on whatever the
-//      service hands back; save with ./files.ts).
-//   8. A command's time limit kills every process the job started, not just the command.
+//      service hands back; save with ./files.ts). Sockets are left out and named; every other special file
+//      fails the copy-out.
+//   8. A command's time limit kills every process the job started, not just the command; copy-out, unless
+//      told not to, kills them first too.
+//   9. Copy-out is bounded by what the control plane will receive, not by what the container claims: a per-
+//      file, a total (by default the work folder's own size) and a file-count limit, checked against each
+//      entry's declared (apparent) size before its bytes are read, the stream cut the moment one is passed,
+//      and never the whole archive or (with copyOutTo) a whole file held in memory.
+//  10. Limits can differ by stage (a render needs more processors, memory and time than an agent's tools).
 export * from './types';
-export { hostConfig, assertValidLimits, type HostConfig } from './config';
-export { DockerHost, startArgs } from './docker';
+export { hostConfig, assertValidLimits, copyOutLimits, STAGE_NAME, type HostConfig } from './config';
+export { DockerHost, startArgs, checkImage } from './docker';
 export { findSecret, assertNoSecrets, assertSafeEnv, controlPlaneSecrets, SECRET_NAME } from './secrets';
-export { packTar, unpackTarStrict, safeRelativeName } from './tar';
-export { readFolder, saveFiles } from './files';
+export { packTar, unpackTarStrict, safeRelativeName, StrictTarStream, type CopyOutLimits, type EntrySink } from './tar';
+export { readFolder, saveFiles, openSafeFile } from './files';

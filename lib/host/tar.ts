@@ -118,69 +118,210 @@ function parsePax(data: Buffer): Record<string, string> {
 const TYPE_NAMES: Record<string, string> = { '1': 'a hard link', '2': 'a symbolic link', '3': 'a character device', '4': 'a block device', '6': 'a pipe (FIFO)', '7': 'a contiguous file', K: 'a long link name', S: 'a sparse file', V: 'a volume label', M: 'a multi-volume part', D: 'a GNU dump folder' };
 
 /**
- * Reads a tar archive made from a work folder. Returns its regular files by safe relative name. Throws
- * `copy-out-refused` on anything that is not a regular file or a folder, or on an unsafe name, and
- * `copy-out-too-large` if the files hold more than `maxBytes`.
+ * What one copy-out may bring back. Every limit is checked against the sizes the archive declares, before
+ * the bytes are read, so an entry over a limit stops the stream at its header: a sparse file of 1.9 GB that
+ * uses no disk, or a tar bomb, costs the control plane one 512-byte header. Sizes are apparent sizes (what
+ * reading the file yields), not disk blocks.
  */
-export function unpackTarStrict(archive: Buffer, maxBytes = Number.MAX_SAFE_INTEGER): Map<string, Buffer> {
-  const files = new Map<string, Buffer>();
-  let off = 0, total = 0;
-  let nextName: string | null = null, nextSize: number | null = null;
-  while (off + BLOCK <= archive.length) {
-    const h = archive.subarray(off, off + BLOCK);
-    if (h.every((b) => b === 0)) break;
+export interface CopyOutLimits {
+  /** Most bytes of file content in total. */
+  maxTotalBytes: number;
+  /** Most bytes in one file. */
+  maxFileBytes: number;
+  /** Most entries (files and folders). */
+  maxFiles: number;
+  /** Most bytes of names in total (names are kept to check for duplicates and file/folder clashes). */
+  maxNameBytes: number;
+}
+
+/** Where one file's bytes go as they arrive. `end` is called once all `size` bytes were written. */
+export interface EntrySink {
+  write(chunk: Buffer): void;
+  end(): void;
+}
+
+const META_MAX = 1024 * 1024;
+
+/**
+ * A strict tar reader that takes the archive in pieces (as it streams out of the container) and holds at
+ * most one header and one metadata record in memory; file bytes are handed to the sink `onFile` returns
+ * for that file. Every check of the whole-archive reader applies, and the limits above. Throws HostError
+ * from `push` or `finish`; after a throw the stream must be abandoned.
+ */
+export class StrictTarStream {
+  private hdr = Buffer.alloc(BLOCK);
+  private hdrFill = 0;
+  private state: 'header' | 'data' | 'meta' | 'pad' | 'done' = 'header';
+  private remaining = 0;
+  private padLeft = 0;
+  private sink: EntrySink | null = null;
+  private meta: Buffer | null = null;
+  private metaFill = 0;
+  private metaType = '';
+  private metaName = '';
+  private nextName: string | null = null;
+  private nextSize: number | null = null;
+  private files = new Set<string>();
+  private dirs = new Set<string>();
+  private nameBytes = 0;
+  private streamBytes = 0;
+  private readonly streamMax: number;
+  totalBytes = 0;
+  entries = 0;
+
+  constructor(private limits: CopyOutLimits, private onFile: (name: string, size: number) => EntrySink) {
+    // headers, pax records and padding on top of the content: generous, but finite
+    this.streamMax = limits.maxTotalBytes + limits.maxFiles * 4 * BLOCK + limits.maxNameBytes * 2 + 64 * 1024 * 1024;
+  }
+
+  get done(): boolean { return this.state === 'done'; }
+
+  /** The names of the regular files read so far. */
+  get fileNames(): ReadonlySet<string> { return this.files; }
+
+  private tooLarge(what: string): never {
+    throw new HostError('copy-out-too-large', what);
+  }
+
+  push(chunk: Buffer): void {
+    this.streamBytes += chunk.length;
+    if (this.streamBytes > this.streamMax) this.tooLarge(`the archive is longer than ${this.streamMax} bytes`);
+    let i = 0;
+    while (i < chunk.length && this.state !== 'done') {
+      if (this.state === 'header') {
+        const n = Math.min(BLOCK - this.hdrFill, chunk.length - i);
+        chunk.copy(this.hdr, this.hdrFill, i, i + n);
+        this.hdrFill += n; i += n;
+        if (this.hdrFill === BLOCK) { this.hdrFill = 0; this.header(); }
+      } else if (this.state === 'data') {
+        const n = Math.min(this.remaining, chunk.length - i);
+        this.sink!.write(chunk.subarray(i, i + n));
+        this.remaining -= n; i += n;
+        if (this.remaining === 0) { this.sink!.end(); this.sink = null; this.toPad(); }
+      } else if (this.state === 'meta') {
+        const n = Math.min(this.remaining, chunk.length - i);
+        chunk.copy(this.meta!, this.metaFill, i, i + n);
+        this.metaFill += n; this.remaining -= n; i += n;
+        if (this.remaining === 0) { this.endMeta(); this.toPad(); }
+      } else if (this.state === 'pad') {
+        const n = Math.min(this.padLeft, chunk.length - i);
+        this.padLeft -= n; i += n;
+        if (this.padLeft === 0) this.state = 'header';
+      }
+    }
+  }
+
+  /** Throws if the archive did not end properly (a cut stream is not a complete copy). */
+  finish(): void {
+    if (this.state !== 'done' && !(this.state === 'header' && this.hdrFill === 0 && this.entries === 0 && this.streamBytes === 0)) {
+      throw new HostError('copy-out-refused', 'the archive ended early; nothing was copied out');
+    }
+  }
+
+  private toPad() {
+    const size = this.lastSize;
+    this.padLeft = (BLOCK - (size % BLOCK)) % BLOCK;
+    this.state = this.padLeft ? 'pad' : 'header';
+  }
+
+  private lastSize = 0;
+
+  private header() {
+    const h = this.hdr;
+    if (h.every((b) => b === 0)) { this.state = 'done'; return; }
     let sum = 0;
-    for (let i = 0; i < BLOCK; i++) sum += i >= 148 && i < 156 ? 32 : h[i];
-    if (sum !== readOctal(h, 148, 8)) throw new HostError('copy-out-refused', `a tar header's checksum is wrong at byte ${off}`);
+    for (let k = 0; k < BLOCK; k++) sum += k >= 148 && k < 156 ? 32 : h[k];
+    if (sum !== readOctal(h, 148, 8)) throw new HostError('copy-out-refused', `a tar header's checksum is wrong at byte ${this.streamBytes}`);
     const type = String.fromCharCode(h[156] || 0x30);
     let size = readOctal(h, 124, 12);
     const magic = h.subarray(257, 263).toString('ascii');
     const prefix = magic.startsWith('ustar') ? cstr(h, 345, 155) : '';
     let name = (prefix ? prefix + '/' : '') + cstr(h, 0, 100);
-    const dataStart = off + BLOCK;
+    this.lastSize = size;
     if (type === 'x' || type === 'g' || type === 'L') {
-      if (dataStart + size > archive.length) throw new HostError('copy-out-refused', 'the archive ends inside a header');
-      const data = archive.subarray(dataStart, dataStart + size);
-      if (type === 'x') {
-        const pax = parsePax(data);
-        if ('linkpath' in pax) throw new HostError('copy-out-refused', `${JSON.stringify(pax.path ?? name)} is a link; nothing was copied out`);
-        if ('path' in pax) nextName = pax.path;
-        if ('size' in pax) {
-          if (!/^\d+$/.test(pax.size)) throw new HostError('copy-out-refused', 'a bad pax size');
-          nextSize = Number(pax.size);
-        }
-      } else if (type === 'L') {
-        nextName = data.toString('utf8').replace(/\0+$/, '');
-      } // 'g': global settings; nothing in them changes what is accepted
-      off = dataStart + size + ((BLOCK - (size % BLOCK)) % BLOCK);
-      continue;
+      if (size > META_MAX) throw new HostError('copy-out-refused', `a tar metadata record of ${size} bytes`);
+      this.meta = Buffer.alloc(size); this.metaFill = 0; this.metaType = type; this.metaName = name; this.remaining = size;
+      if (size === 0) { this.endMeta(); this.toPad(); } else this.state = 'meta';
+      return;
     }
-    if (nextName !== null) name = nextName;
-    if (nextSize !== null) size = nextSize;
-    nextName = null; nextSize = null;
+    if (this.nextName !== null) name = this.nextName;
+    if (this.nextSize !== null) size = this.nextSize;
+    this.nextName = null; this.nextSize = null;
+    this.lastSize = size;
     if (type !== '0' && type !== '5') {
       throw new HostError('copy-out-refused', `${JSON.stringify(name)} is ${TYPE_NAMES[type] ?? `of tar type "${type}"`}; only regular files and folders are copied out, so nothing was`);
     }
     const safe = safeRelativeName(name);
+    this.entries++;
+    if (this.entries > this.limits.maxFiles) this.tooLarge(`the work folder holds more than ${this.limits.maxFiles} files and folders`);
     if (type === '5') {
       if (size !== 0) throw new HostError('copy-out-refused', `the folder ${JSON.stringify(name)} has a size`);
-      off = dataStart;
-      continue;
+      if (safe) this.addName(safe, true);
+      this.state = 'header';
+      return;
     }
     if (!safe) throw new HostError('copy-out-refused', 'a file with an empty name');
-    if (dataStart + size > archive.length) throw new HostError('copy-out-refused', `the archive ends inside ${JSON.stringify(safe)}`);
-    total += size;
-    if (total > maxBytes) throw new HostError('copy-out-too-large', `the work folder holds more than ${maxBytes} bytes`);
-    if (files.has(safe)) throw new HostError('copy-out-refused', `${JSON.stringify(safe)} appears twice in the archive`);
-    files.set(safe, Buffer.from(archive.subarray(dataStart, dataStart + size)));
-    off = dataStart + size + ((BLOCK - (size % BLOCK)) % BLOCK);
+    if (size > this.limits.maxFileBytes) this.tooLarge(`${JSON.stringify(safe)} holds ${size} bytes: more than ${this.limits.maxFileBytes} bytes, the most one file may hold`);
+    if (this.totalBytes + size > this.limits.maxTotalBytes) this.tooLarge(`the work folder holds more than ${this.limits.maxTotalBytes} bytes`);
+    this.totalBytes += size;
+    this.addName(safe, false);
+    this.sink = this.onFile(safe, size);
+    this.remaining = size;
+    if (size === 0) { this.sink.end(); this.sink = null; this.state = 'header'; } else this.state = 'data';
   }
-  // a file under a name that another entry uses as a folder cannot both be real
-  for (const name of files.keys()) {
+
+  private addName(name: string, dir: boolean) {
+    this.nameBytes += Buffer.byteLength(name);
+    if (this.nameBytes > this.limits.maxNameBytes) this.tooLarge(`the work folder's names take more than ${this.limits.maxNameBytes} bytes`);
+    if (this.files.has(name)) throw new HostError('copy-out-refused', `${JSON.stringify(name)} appears twice in the archive`);
+    if (!dir && this.dirs.has(name)) throw new HostError('copy-out-refused', `${JSON.stringify(name)} is both a file and a folder`);
     const parts = name.split('/');
-    for (let i = 1; i < parts.length; i++) {
-      if (files.has(parts.slice(0, i).join('/'))) throw new HostError('copy-out-refused', `${JSON.stringify(parts.slice(0, i).join('/'))} is both a file and a folder`);
+    for (let k = 1; k < parts.length; k++) {
+      const p = parts.slice(0, k).join('/');
+      if (this.files.has(p)) throw new HostError('copy-out-refused', `${JSON.stringify(p)} is both a file and a folder`);
+      this.dirs.add(p);
     }
+    if (dir) {
+      if (this.files.has(name)) throw new HostError('copy-out-refused', `${JSON.stringify(name)} is both a file and a folder`);
+      this.dirs.add(name);
+    } else this.files.add(name);
   }
+
+  private endMeta() {
+    const data = this.meta!;
+    this.meta = null;
+    if (this.metaType === 'x') {
+      const pax = parsePax(data);
+      if ('linkpath' in pax) throw new HostError('copy-out-refused', `${JSON.stringify(pax.path ?? this.metaName)} is a link; nothing was copied out`);
+      if ('path' in pax) this.nextName = pax.path;
+      if ('size' in pax) {
+        if (!/^\d+$/.test(pax.size)) throw new HostError('copy-out-refused', 'a bad pax size');
+        this.nextSize = Number(pax.size);
+      }
+    } else if (this.metaType === 'L') {
+      this.nextName = data.toString('utf8').replace(/\0+$/, '');
+    } // 'g': global settings; nothing in them changes what is accepted
+  }
+}
+
+/** Generous limits for a whole archive already in memory, with a byte cap. */
+function wholeLimits(maxBytes: number, limits?: Partial<CopyOutLimits>): CopyOutLimits {
+  return { maxTotalBytes: maxBytes, maxFileBytes: maxBytes, maxFiles: Number.MAX_SAFE_INTEGER, maxNameBytes: Number.MAX_SAFE_INTEGER, ...limits };
+}
+
+/**
+ * Reads a whole tar archive (already in memory) with the streaming reader. Returns its regular files by safe
+ * relative name. Throws `copy-out-refused` on anything that is not a regular file or a folder, or on an unsafe
+ * name, and `copy-out-too-large` past a limit.
+ */
+export function unpackTarStrict(archive: Buffer, maxBytes = Number.MAX_SAFE_INTEGER, limits?: Partial<CopyOutLimits>): Map<string, Buffer> {
+  const files = new Map<string, Buffer>();
+  const s = new StrictTarStream(wholeLimits(maxBytes, limits), (name, size) => {
+    const buf = Buffer.allocUnsafe(size);
+    let at = 0;
+    return { write: (c) => { c.copy(buf, at); at += c.length; }, end: () => { files.set(name, buf); } };
+  });
+  s.push(archive);
+  if (!s.done) throw new HostError('copy-out-refused', 'the archive ends inside an entry or has no end marker');
   return files;
 }

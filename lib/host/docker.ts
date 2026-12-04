@@ -27,7 +27,8 @@
 //   --cpus, --memory, --memory-swap (= memory: no swap), --pids-limit
 //                             the processor, memory and process limits (43). Temporary file systems count
 //                             against the memory limit, so filling the disk cannot take memory from others.
-//   --tmpfs <work folder>     the work folder: empty at start, size-limited, owned by the job's user, mode
+//   --tmpfs <work folder>     the work folder: empty at start, size-limited (bytes, and files by nr_inodes, so
+//                             millions of empty files cannot be made), owned by the job's user, mode
 //                             0700, nosuid, nodev, noexec (node runs scripts without the exec bit; nothing
 //                             the job writes can be run as a program).
 //   --tmpfs /tmp, --shm-size  the smallest relaxation rendering needs: Chromium writes its profile to the
@@ -46,11 +47,14 @@
 // Turning either on would mean loosening the container, which is the actual security boundary; it is not done.
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
-import { assertValidLimits, hostConfig, type HostConfig } from './config';
-import { assertNoSecrets, assertSafeEnv } from './secrets';
-import { packTar, unpackTarStrict } from './tar';
+import fs from 'node:fs';
+import path from 'node:path';
+import { assertValidLimits, copyOutLimits, hostConfig, STAGE_NAME, type HostConfig } from './config';
+import { openSafeFile, realDestination } from './files';
+import { assertNoSecrets, assertSafeEnv, SECRET_NAME } from './secrets';
+import { packTar, StrictTarStream, type EntrySink } from './tar';
 import {
-  HostError, type ContainerLimits, type CopyOutOptions, type CopyOutResult, type FileSet, type JobContainer,
+  HostError, type ContainerLimits, type CopyOutOptions, type CopyOutResult, type CopyOutToResult, type FileSet, type JobContainer, type SavedFile,
   type RunOptions, type RunResult, type StartOptions, type WorkerHost,
 } from './types';
 
@@ -105,18 +109,40 @@ function docker(args: string[], o: { input?: Buffer; timeoutMs?: number; maxByte
 
 /** The user the container's own processes run as: `nobody`, never the job's user. */
 const HOST_USER = 65534;
+/**
+ * Runs the docker client and hands its stdout to `onChunk` piece by piece, holding none of it. If `onChunk`
+ * throws, the client is killed at once and the error returned. stderr is kept up to 64 KiB.
+ */
+function dockerStream(args: string[], onChunk: (b: Buffer) => void, o: { timeoutMs: number }): Promise<{ code: number | null; stderr: string; timedOut: boolean; error: unknown }> {
+  return new Promise((resolve, reject) => {
+    const p = spawn('docker', args, { env: clientEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+    let error: unknown = null, timedOut = false, errLen = 0;
+    const err: Buffer[] = [];
+    const stop = () => { p.kill('SIGKILL'); p.stdout.destroy(); };
+    p.stdout.on('data', (b: Buffer) => {
+      if (error) return;
+      try { onChunk(b); } catch (e) { error = e; stop(); }
+    });
+    p.stderr.on('data', (b: Buffer) => { if (errLen < 65536) { err.push(b); errLen += b.length; } });
+    const timer = setTimeout(() => { timedOut = true; stop(); }, o.timeoutMs);
+    p.on('error', (e) => { clearTimeout(timer); reject(new HostError('host-unavailable', `cannot run the docker client: ${e.message}`)); });
+    p.on('close', (code) => { clearTimeout(timer); resolve({ code, stderr: Buffer.concat(err).toString(), timedOut, error }); });
+  });
+}
+
 const sha = (b: Buffer) => crypto.createHash('sha256').update(b).digest('hex');
 const JOB_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const NAME_PREFIX = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,40}$/;
 const IMAGE = /^[a-z0-9][a-z0-9._\/:@-]{0,254}$/;
 
 /** The `docker run` arguments for a job's container. Exported so a test can read exactly what is passed. */
-export function startArgs(name: string, jobId: string, image: string, limits: ContainerLimits, cfg: HostConfig, env: [string, string][]): string[] {
+export function startArgs(name: string, jobId: string, image: string, limits: ContainerLimits, cfg: HostConfig, env: [string, string][], stage?: string): string[] {
   const [uid, gid] = cfg.user.split(':');
   const fsOpts = 'rw,nosuid,nodev,noexec';
   return [
     'run', '-d', '--rm', '--name', name,
     '--label', 'viralfarm.role=job-container', '--label', `viralfarm.job=${jobId}`,
+    ...(stage ? ['--label', `viralfarm.stage=${stage}`] : []),
     '--pull', 'never',
     '--init',
     '--user', `${HOST_USER}:${HOST_USER}`,
@@ -130,7 +156,7 @@ export function startArgs(name: string, jobId: string, image: string, limits: Co
     '--memory', `${limits.memoryMb}m`, '--memory-swap', `${limits.memoryMb}m`,
     '--pids-limit', String(limits.pids),
     '--shm-size', `${limits.shmMb}m`,
-    '--tmpfs', `${cfg.workDir}:${fsOpts},size=${limits.workDiskMb}m,mode=0700,uid=${uid},gid=${gid}`,
+    '--tmpfs', `${cfg.workDir}:${fsOpts},size=${limits.workDiskMb}m,nr_inodes=${limits.workFiles},mode=0700,uid=${uid},gid=${gid}`,
     '--tmpfs', `/tmp:${fsOpts},size=${limits.tmpDiskMb}m,mode=1777`,
     '--ulimit', 'core=0',
     '--hostname', 'job',
@@ -221,27 +247,84 @@ class DockerJobContainer implements JobContainer {
     return { exitCode: r.code, stdout: r.stdout.toString(), stderr: r.stderr.toString(), timedOut: false, outputTruncated: r.truncated, durationMs: r.durationMs };
   }
 
-  async copyOut(opts: CopyOutOptions = {}): Promise<CopyOutResult> {
+  /**
+   * Streams the work folder out as tar and hands each regular file's bytes to the sink `makeSink` returns,
+   * never holding the archive. The reader (./tar.ts) checks every entry, and every limit against the size the
+   * entry declares before its bytes are read; past one, the stream is cut at once (the docker client is
+   * killed) and nothing more is read. Sockets, which tar leaves out, are returned by name.
+   */
+  private async streamOut(opts: CopyOutOptions, makeSink: (name: string, size: number) => EntrySink): Promise<{ names: ReadonlySet<string>; skipped: string[] }> {
     if (opts.stopProcesses !== false && !(await this.killAll())) {
       if (!(await this.running())) throw await this.gone('copyOut');
       throw new HostError('copy-out-failed', 'could not stop the job\'s processes before copying out');
     }
-    const max = hostConfig().copyOutMaxBytes;
-    // tar does not follow links (it records them as links, which the reader then refuses) and runs as the
-    // job's user, inside the container, over the work folder only.
-    const r = await docker(['exec', '-u', this.cfg.user, '-w', this.workDir, this.name, 'tar', '-c', '-f', '-', '--format=posix', '--numeric-owner', '--no-xattrs', '--no-acls', '--no-selinux', '.'], {
-      timeoutMs: 10 * 60_000, maxBytes: Math.ceil(max * 1.05) + 16 * 1024 * 1024, abortOnOverflow: true,
-    });
-    if (r.truncated) throw new HostError('copy-out-too-large', `the work folder holds more than about ${max} bytes (JOB_COPY_OUT_MAX_MB)`);
+    const parser = new StrictTarStream(copyOutLimits(this.cfg, this.limits), makeSink);
+    // GNU tar inside the container, as the job's user, over the work folder only. It records links as links
+    // (which the reader refuses) and opens what it reads relative to the folder it is in, without following
+    // links, so a link swapped in while it reads is either recorded as a link or not read through (measured:
+    // tests/req-tech-41.spec.ts). Even if it were read through, it could only reach a file the job itself
+    // can read inside its own container; what reaches the control plane is still checked here.
+    const r = await dockerStream(['exec', '-u', this.cfg.user, '-w', this.workDir, this.name, 'tar', '-c', '-f', '-', '--format=posix', '--numeric-owner', '--no-xattrs', '--no-acls', '--no-selinux', '.'],
+      (chunk) => parser.push(chunk), { timeoutMs: 10 * 60_000 });
+    if (r.error) throw r.error;
+    if (r.timedOut) throw new HostError('copy-out-failed', 'reading the work folder took more than 10 minutes');
     if (r.code !== 0) {
-      if (!(await this.running())) throw await this.gone('copyOut', r.stderr.toString());
-      throw new HostError('copy-out-failed', `reading the work folder failed: ${r.stderr.toString().trim().slice(0, 500)}`);
+      if (!(await this.running())) throw await this.gone('copyOut', r.stderr);
+      throw new HostError('copy-out-failed', `reading the work folder failed: ${r.stderr.trim().slice(0, 500)}`);
     }
-    const files = unpackTarStrict(r.stdout, max);
+    parser.finish();
+    const skipped = [...r.stderr.matchAll(/^tar: \.\/(.+): socket ignored$/gm)].map((m) => m[1]).sort();
+    return { names: parser.fileNames, skipped };
+  }
+
+  async copyOut(opts: CopyOutOptions = {}): Promise<CopyOutResult> {
     const changed: FileSet = new Map();
-    for (const [name, data] of files) if (this.manifest.get(name) !== sha(data)) changed.set(name, data);
-    const deleted = [...this.manifest.keys()].filter((n) => !files.has(n)).sort();
-    return { changed, deleted };
+    // Each file is read into one buffer of its declared size (already checked against the limits) and kept
+    // only if it changed: the control plane holds at most the changed files plus the one being read, which is
+    // never more than the copy-out total (the work folder's size by default).
+    const { names, skipped } = await this.streamOut(opts, (name, size) => {
+      const buf = Buffer.allocUnsafe(size);
+      const h = crypto.createHash('sha256');
+      let at = 0;
+      return {
+        write: (c) => { c.copy(buf, at); at += c.length; h.update(c); },
+        end: () => { if (this.manifest.get(name) !== h.digest('hex')) changed.set(name, buf); },
+      };
+    });
+    const deleted = [...this.manifest.keys()].filter((n) => !names.has(n)).sort();
+    return { changed, deleted, skipped };
+  }
+
+  async copyOutTo(dest: string, opts: CopyOutOptions = {}): Promise<CopyOutToResult> {
+    const root = realDestination(dest);
+    const changed = new Map<string, SavedFile>();
+    const written: string[] = [];
+    let openFd: number | null = null;
+    try {
+      const { names, skipped } = await this.streamOut(opts, (name) => {
+        const fd = openSafeFile(root, name);
+        openFd = fd;
+        const file = path.join(root, name);
+        written.push(file);
+        const h = crypto.createHash('sha256');
+        let size = 0;
+        return {
+          write: (c) => { let off = 0; while (off < c.length) off += fs.writeSync(fd, c, off, c.length - off); h.update(c); size += c.length; },
+          end: () => {
+            fs.closeSync(fd); openFd = null;
+            const sha256 = h.digest('hex');
+            if (this.manifest.get(name) === sha256) { fs.rmSync(file, { force: true }); written.pop(); }
+            else changed.set(name, { path: file, size, sha256 });
+          },
+        };
+      });
+      const deleted = [...this.manifest.keys()].filter((n) => !names.has(n)).sort();
+      return { changed, deleted, skipped };
+    } catch (e) {
+      if (openFd !== null) { try { fs.closeSync(openFd); } catch { /* already closed */ } }
+      for (const f of written) fs.rmSync(f, { force: true });
+      throw e;
+    }
   }
 
   async destroy(): Promise<void> {
@@ -250,11 +333,49 @@ class DockerJobContainer implements JobContainer {
   }
 }
 
+/**
+ * Refuses to start from an image whose own settings carry a credential (REQ-TECH-42): its configured
+ * environment (by name and by value), labels, entrypoint, command, working folder and user, and the build
+ * history Docker keeps (each step's command line, which shows ENV, ARG and RUN lines with their values).
+ *
+ * What this does NOT check: the files in the image's layers. A key written into a file by a build step
+ * (COPY .env, a RUN that downloads one) is invisible to the settings and, when the step's command line does
+ * not show it, to the history too. Keeping such files out is the build's job (worker/Dockerfile copies only
+ * the engine, the worker and the package files); a scan of the built image's files belongs with the image's
+ * own test (tests/req-tech-44.spec.ts), see ./index.ts.
+ */
+export async function checkImage(image: string): Promise<void> {
+  const r = await docker(['image', 'inspect', image], { timeoutMs: 60_000 });
+  if (r.code !== 0) throw new HostError('start-failed', `the image ${image} is not available locally (it is never pulled at start): ${r.stderr.toString().trim().slice(0, 300)}`);
+  let cfg: { Env?: string[] | null; Labels?: Record<string, string> | null; Entrypoint?: string[] | null; Cmd?: string[] | null; WorkingDir?: string; User?: string };
+  try { cfg = JSON.parse(r.stdout.toString())[0]?.Config ?? {}; } catch { throw new HostError('start-failed', `cannot read the settings of the image ${image}`); }
+  const items: [string, string][] = [];
+  for (const e of cfg.Env ?? []) {
+    const eq = e.indexOf('=');
+    const name = eq < 0 ? e : e.slice(0, eq), value = eq < 0 ? '' : e.slice(eq + 1);
+    if (SECRET_NAME.test(name) && value.length > 0) throw new HostError('secret-refused', `the image ${image} sets ${name}, named like a credential, in its own environment; a job's container gets no credential (REQ-TECH-42)`);
+    items.push([`the image's environment variable ${name}`, value]);
+  }
+  for (const [k, v] of Object.entries(cfg.Labels ?? {})) items.push([`the image's label ${k}`, `${k}=${v}`]);
+  items.push([`the image's entrypoint`, (cfg.Entrypoint ?? []).join(' ')], [`the image's command`, (cfg.Cmd ?? []).join(' ')], [`the image's working folder`, cfg.WorkingDir ?? ''], [`the image's user`, cfg.User ?? '']);
+  const h = await docker(['history', '--no-trunc', '--format', '{{.CreatedBy}}', image], { timeoutMs: 60_000 });
+  if (h.code !== 0) throw new HostError('start-failed', `cannot read the build history of the image ${image}`);
+  h.stdout.toString().split('\n').forEach((line, i) => {
+    items.push([`step ${i} of the image's build history`, line]);
+    for (const m of line.matchAll(/(?:^|\s)([A-Za-z_][A-Za-z0-9_]*)=(\S+)/g)) {
+      if (SECRET_NAME.test(m[1]) && m[2].length >= 8) throw new HostError('secret-refused', `step ${i} of the image ${image}'s build history sets ${m[1]}, named like a credential; a job's container gets no credential (REQ-TECH-42)`);
+    }
+  });
+  assertNoSecrets(items.map(([where, text]) => [`${where} (image ${image})`, text]));
+}
+
 export class DockerHost implements WorkerHost {
   readonly kind = 'docker-local';
 
   async start(opts: StartOptions): Promise<JobContainer> {
-    const cfg = hostConfig();
+    if (opts?.stage !== undefined && (typeof opts.stage !== 'string' || !STAGE_NAME.test(opts.stage))) throw new HostError('bad-input', `a stage name is lower-case letters and _, not ${JSON.stringify(opts.stage)}`);
+    let cfg: HostConfig;
+    try { cfg = hostConfig(process.env, opts?.stage); } catch (e) { throw new HostError('bad-input', (e as Error).message); }
     if (!opts || typeof opts.jobId !== 'string' || !JOB_ID.test(opts.jobId)) throw new HostError('bad-input', 'jobId must be 1 to 64 letters, digits, - or _');
     if (opts.allowList && opts.allowList.length > 0) {
       throw new HostError('allow-list-unsupported', `the local Docker host runs every job container with no network at all and cannot enforce an allow-list (${opts.allowList.length} entr${opts.allowList.length === 1 ? 'y' : 'ies'} given); use a host that enforces one, or pass none`);
@@ -268,11 +389,12 @@ export class DockerHost implements WorkerHost {
     const prefix = opts.namePrefix ?? 'vf-job-';
     if (!NAME_PREFIX.test(prefix)) throw new HostError('bad-input', `bad name prefix ${JSON.stringify(prefix)}`);
     const name = `${prefix}${opts.jobId}-${crypto.randomBytes(4).toString('hex')}`;
-    const args = startArgs(name, opts.jobId, image, limits, cfg, env);
+    const args = startArgs(name, opts.jobId, image, limits, cfg, env, opts.stage);
     assertNoSecrets(args.map((a, i) => [`docker run argument ${i}`, a]));
 
     const v = await docker(['version', '--format', '{{.Server.Version}}'], { timeoutMs: 30_000 });
     if (v.code !== 0 || !v.stdout.toString().trim()) throw new HostError('host-unavailable', `the Docker daemon does not answer: ${v.stderr.toString().trim().slice(0, 300)}`);
+    await checkImage(image);
     const r = await docker(args, { timeoutMs: 120_000 });
     if (r.code !== 0) {
       await docker(['rm', '-f', '-v', name], { timeoutMs: 60_000 }).catch(() => undefined);

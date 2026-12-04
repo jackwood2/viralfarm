@@ -41,27 +41,42 @@ export function readFolder(dir: string): FileSet {
  * link before it is entered, and every file is opened with O_NOFOLLOW, so neither a name nor a link already
  * sitting in `dest` can make a write land outside it. Existing regular files are overwritten.
  */
+/**
+ * Creates (or truncates) `name` under the real folder `root` for writing and returns its descriptor. Every
+ * folder on the way is checked not to be a link before it is entered, and the file is opened with
+ * O_NOFOLLOW, so neither a name nor a link already sitting in `root` can make a write land outside it.
+ */
+export function openSafeFile(root: string, raw: string): number {
+  const name = safeRelativeName(raw);
+  if (!name) throw new HostError('copy-out-refused', 'a file with an empty name');
+  const parts = name.split('/');
+  let cur = root;
+  for (const p of parts.slice(0, -1)) {
+    cur = path.join(cur, p);
+    const st = fs.lstatSync(cur, { throwIfNoEntry: false });
+    if (!st) fs.mkdirSync(cur, { mode: 0o755 });
+    else if (st.isSymbolicLink() || !st.isDirectory()) throw new HostError('copy-out-refused', `${path.relative(root, cur)} in the destination is not a real folder; ${name} was not written`);
+  }
+  const target = path.join(cur, parts[parts.length - 1]);
+  if (!target.startsWith(root + path.sep)) throw new HostError('copy-out-refused', `${name} resolves outside the destination`);
+  const st = fs.lstatSync(target, { throwIfNoEntry: false });
+  if (st && !st.isFile()) throw new HostError('copy-out-refused', `${name} in the destination is not a regular file; not overwritten`);
+  return fs.openSync(target, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | NOFOLLOW, 0o644);
+}
+
+/** The destination folder, checked to be a real folder (not a link); its absolute path. */
+export function realDestination(dest: string): string {
+  return realDir(dest, 'the destination');
+}
+
+/** Saves `files` under `dest` (which must be a real folder), never following a link. Existing regular files are overwritten. */
 export function saveFiles(dest: string, files: FileSet): string[] {
   const root = realDir(dest, 'the destination');
   const written: string[] = [];
   for (const [raw, data] of files) {
-    const name = safeRelativeName(raw);
-    if (!name) throw new HostError('copy-out-refused', 'a file with an empty name');
-    const parts = name.split('/');
-    let cur = root;
-    for (const p of parts.slice(0, -1)) {
-      cur = path.join(cur, p);
-      const st = fs.lstatSync(cur, { throwIfNoEntry: false });
-      if (!st) fs.mkdirSync(cur, { mode: 0o755 });
-      else if (st.isSymbolicLink() || !st.isDirectory()) throw new HostError('copy-out-refused', `${path.relative(root, cur)} in the destination is not a real folder; ${name} was not written`);
-    }
-    const target = path.join(cur, parts[parts.length - 1]);
-    if (!target.startsWith(root + path.sep)) throw new HostError('copy-out-refused', `${name} resolves outside the destination`);
-    const st = fs.lstatSync(target, { throwIfNoEntry: false });
-    if (st && !st.isFile()) throw new HostError('copy-out-refused', `${name} in the destination is not a regular file; not overwritten`);
-    const fd = fs.openSync(target, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | NOFOLLOW, 0o644);
+    const fd = openSafeFile(root, raw);
     try { fs.writeFileSync(fd, data); } finally { fs.closeSync(fd); }
-    written.push(name);
+    written.push(safeRelativeName(raw));
   }
   return written;
 }

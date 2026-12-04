@@ -12,8 +12,8 @@
 // here: it belongs to the gateway, which is not built.
 // Needs Docker and the worker image; skipped, saying why, when either is missing.
 import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest';
-import { execFileSync } from 'node:child_process';
-import { HostError, startArgs, hostConfig, findSecret, type FileSet } from '../lib/host';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { HostError, startArgs, hostConfig, findSecret, checkImage, type FileSet } from '../lib/host';
 import { hostSkipReason, testHost, shIn, inspect, removeTestContainers, testContainers, rand, TEST_IMAGE } from './helpers/host-docker';
 
 const skip = hostSkipReason();
@@ -141,5 +141,47 @@ describe.skipIf(!!skip)('REQ-TECH-42 a job container holds no credential', () =>
       const after = await shIn(c, `ls -A ${c.workDir} | wc -l`);
       expect(after.stdout.trim()).toBe('0');                             // nothing was copied in
     });
+  });
+
+  describe('the image itself is checked before a container starts', () => {
+    const built: string[] = [];
+    const build = (name: string, dockerfile: string) => {
+      const tag = `vf-test-host-img-${name}:${process.pid}`;
+      const b = spawnSync('docker', ['build', '-q', '-t', tag, '-'], { input: `FROM ${TEST_IMAGE}\n${dockerfile}\n`, encoding: 'utf8', timeout: 180_000 });
+      expect(b.status, b.stderr).toBe(0);
+      built.push(tag);
+      return tag;
+    };
+    afterAll(() => { if (built.length) spawnSync('docker', ['rmi', '-f', ...built], { encoding: 'utf8' }); });
+    const refused = async (image: string, label: string, why: RegExp) => {
+      const before = testContainers().length;
+      const e = await t.start('img', { image }).then(() => null, (err) => err);
+      expect(e, label).toBeInstanceOf(HostError);
+      expect((e as HostError).code, label).toBe('secret-refused');
+      expect((e as HostError).message, label).toMatch(why);
+      expect(leaks((e as Error).message), `${label}: the error does not repeat the value`).toEqual([]);
+      expect(testContainers().length, label).toBe(before);
+    };
+
+    it('the real worker image passes the check', async () => {
+      await expect(checkImage(TEST_IMAGE)).resolves.toBeUndefined();
+    });
+
+    it('a credential in the image\'s environment, under a harmless name, in a label, or in a build step is refused', async () => {
+      await refused(build('env', `ENV OPENAI_API_KEY=${PLANTED.OPENAI_API_KEY}`), 'a key by name', /OPENAI_API_KEY/);
+      await refused(build('envval', `ENV UPSTREAM=postgres://admin:${PLANTED.STORAGE_S3_SECRET}@10.0.0.5/prod`), 'a password URL under a harmless name', /URL with a password|STORAGE_S3_SECRET/);
+      await refused(build('label', `LABEL note="${PLANTED.ANTHROPIC_API_KEY}"`), 'a label', /label note/);
+      await refused(build('arg', `ARG STRIPE_SECRET_KEY=${PLANTED.STRIPE_SECRET_KEY}\nRUN test -n "$STRIPE_SECRET_KEY"`), 'a build argument used in a step', /build history/);
+    }, 300_000);
+
+    it('NOT checked (documented gap): a credential only inside a file in a layer, written by a step whose command line does not show it', async () => {
+      // the value is assembled inside the step, so neither the settings nor the history show it; only a scan
+      // of the image's files would (lib/host/index.ts, item 6: that belongs to the image's own test)
+      const tag = build('layer', `RUN printf '%s%s' 'sk-ant-api03-' "$(head -c 30 /dev/urandom | base64 | tr -dc A-Za-z0-9)" > /app/.leaked-key`);
+      const c = await t.start('img-layer', { image: tag });
+      const r = await shIn(c, 'cat /app/.leaked-key');
+      expect(r.stdout).toMatch(/^sk-ant-api03-/);
+      console.log('REQ-TECH-42 documented gap: a key in a layer file, invisible in the settings and history, is not caught at start');
+    }, 300_000);
   });
 });

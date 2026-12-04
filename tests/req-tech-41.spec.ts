@@ -166,6 +166,50 @@ describe.skipIf(!!skip)('REQ-TECH-41 a job container starts empty; files move on
       for (const bad of ['../x', '/etc/x', 'a/../../x']) await expectHostError(c.copyIn(files({ [bad]: 'x' })), 'bad-input');
     });
 
+    it('a link swapped in and out while copy-out reads (processes left running) is never read through', async () => {
+      const c = await t.start('swap');
+      expect((await shIn(c, 'head -1 /etc/passwd')).stdout).toMatch(/^root:x:0:0/);
+      // one loop swaps a file between a regular file and a link to /etc/passwd; another swaps a folder between
+      // a real folder and a link to /etc (whose "hostname" a read through the link would return)
+      c.run(['sh', '-c', 'while :; do ln -sf /etc/passwd sw; echo real > sw.tmp; mv -f sw.tmp sw; done'], { timeoutMs: 60_000 }).catch(() => {});
+      c.run(['sh', '-c', 'while :; do rm -rf dd; ln -sfn /etc dd; rm -f dd; mkdir dd; echo inner > dd/hostname; done'], { timeoutMs: 60_000 }).catch(() => {});
+      await new Promise((r) => setTimeout(r, 500));
+      const tally = { ok: 0, refused: 0, failed: 0 };
+      for (let i = 0; i < 25; i++) {
+        const out = await c.copyOut({ stopProcesses: false }).then((o) => o, (e: HostError) => e);
+        if (out instanceof HostError) { tally[out.code === 'copy-out-refused' ? 'refused' : 'failed']++; expect(['copy-out-refused', 'copy-out-failed']).toContain(out.code); continue; }
+        tally.ok++;
+        const sw = out.changed.get('sw'), host = out.changed.get('dd/hostname');
+        if (sw) expect(sw.toString()).toBe('real\n');
+        if (host) expect(host.toString()).toBe('inner\n');
+        for (const b of out.changed.values()) expect(b.toString()).not.toMatch(/root:x:0:0/);   // /etc/passwd's first line
+      }
+      console.log(`REQ-TECH-41 link swap race, 25 copy-outs with the job still running: ${JSON.stringify(tally)}; none read through a link`);
+    }, 120_000);
+
+    it('a socket is left out on purpose and named; copyOutTo writes changed files as they stream and leaves nothing behind when it refuses', async () => {
+      const c = await t.start('sock');
+      await c.copyIn(files({ 'same.txt': 'unchanged' }));
+      await c.run(['node', '-e', "require('net').createServer().listen(process.cwd()+'/sock', () => process.exit(0))"], { timeoutMs: 20_000 });
+      await shIn(c, 'echo new > new.txt && mkdir -p d/e && printf deep > d/e/f.txt && test -S sock && echo ok');
+      const out = await c.copyOut();
+      expect([...out.changed.keys()].sort()).toEqual(['d/e/f.txt', 'new.txt']);
+      expect(out.skipped).toEqual(['sock']);
+      const dest = fs.mkdtempSync(path.join(os.tmpdir(), 'vf-host-to-'));
+      try {
+        const to = await c.copyOutTo(dest);
+        expect([...to.changed.keys()].sort()).toEqual(['d/e/f.txt', 'new.txt']);
+        expect(to.skipped).toEqual(['sock']);
+        expect(fs.readFileSync(path.join(dest, 'd/e/f.txt'), 'utf8')).toBe('deep');
+        expect(to.changed.get('new.txt')).toMatchObject({ path: path.join(path.resolve(dest), 'new.txt'), size: 4 });
+        expect(fs.existsSync(path.join(dest, 'same.txt'))).toBe(false);    // unchanged: not left behind
+        fs.rmSync(path.join(dest, 'd'), { recursive: true }); fs.rmSync(path.join(dest, 'new.txt'));
+        await shIn(c, 'head -c 100000 /dev/zero > zz_big.bin && ln -s /etc/passwd zz_link');
+        await expectHostError(c.copyOutTo(dest), 'copy-out-refused');
+        expect(fs.readdirSync(dest)).toEqual([]);                          // what it wrote before the refusal is gone
+      } finally { fs.rmSync(dest, { recursive: true, force: true }); }
+    });
+
     it('odd but legal names come out unchanged; names that only look like ".." are not treated as ".."', async () => {
       const c = await t.start('names');
       const r = await shIn(c, `cd ${c.workDir} && printf 1 > '..evil' && printf 2 > 'a..b' && mkdir '...' && printf 3 > '.../x' && printf 4 > 'sp ace' && printf 5 > "$(printf 'new\\nline')" && echo made`);

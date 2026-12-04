@@ -3,9 +3,18 @@
 // PLACEHOLDERS: none of the default values below is a decision. They are sized so the sample film renders
 // in the local image (docs/research/render-benchmark-2026-12-04.md measured 1 GB or more per Chromium) and
 // wait on a measured job and on the host chosen under A4. Set the real ones through the environment:
-//   JOB_CPUS, JOB_MEMORY_MB, JOB_PIDS, JOB_WORK_DISK_MB, JOB_TMP_DISK_MB, JOB_SHM_MB, JOB_MAX_SECONDS,
-//   JOB_COPY_OUT_MAX_MB, WORKER_IMAGE, WORKER_USER, WORKER_WORK_DIR
+//   JOB_CPUS, JOB_MEMORY_MB, JOB_PIDS, JOB_WORK_DISK_MB, JOB_WORK_FILES, JOB_TMP_DISK_MB, JOB_SHM_MB,
+//   JOB_MAX_SECONDS, JOB_COPY_OUT_MAX_MB, JOB_COPY_OUT_MAX_FILE_MB, JOB_COPY_OUT_MAX_NAME_MB,
+//   WORKER_IMAGE, WORKER_USER, WORKER_WORK_DIR
+// Each JOB_ limit may also be set for one stage: JOB_<STAGE>_<NAME>, e.g. JOB_RENDER_MAX_SECONDS, which wins
+// over JOB_<NAME> for a container started with `stage: 'render'`.
+//
+// What a measurement says about these placeholders (Verifier, 2026-12-04, the whole 7-second sample film at
+// full size in the hardened container, 2 processors and 4 GiB): 488 s, peak memory 3.1 GiB. At that rate a
+// 60-second film takes about 70 minutes, over the 3,600 s placeholder, and two browsers leave little memory
+// spare. A render stage will need its own, larger JOB_RENDER_* values; an agent's tools need far less.
 import type { ContainerLimits } from './types';
+import type { CopyOutLimits } from './tar';
 
 /** PLACEHOLDER limits, not decided. */
 const PLACEHOLDER_LIMITS: ContainerLimits = {
@@ -13,6 +22,7 @@ const PLACEHOLDER_LIMITS: ContainerLimits = {
   memoryMb: 4096,
   pids: 512,
   workDiskMb: 1024,
+  workFiles: 262_144,
   tmpDiskMb: 1024,
   shmMb: 1024,
   maxSeconds: 3600,
@@ -20,8 +30,17 @@ const PLACEHOLDER_LIMITS: ContainerLimits = {
 
 export interface HostConfig {
   limits: ContainerLimits;
-  /** Most bytes one copy-out may bring back (PLACEHOLDER 2048 MiB). */
+  /**
+   * Most bytes one copy-out may bring back: JOB_COPY_OUT_MAX_MB, but never more than the work folder can
+   * hold (workDiskMb), which is also the default. Use copyOutLimits() for the limits of one container.
+   */
   copyOutMaxBytes: number;
+  /** JOB_COPY_OUT_MAX_MB in bytes if set, else null (then a container's own work folder size is the cap). */
+  copyOutCapBytes: number | null;
+  /** Most bytes in one file copied out (JOB_COPY_OUT_MAX_FILE_MB; default: no lower than the total). */
+  copyOutMaxFileBytes: number | null;
+  /** Most bytes of names in one copy-out (PLACEHOLDER 64 MiB). */
+  copyOutMaxNameBytes: number;
   /** The worker image (worker/Dockerfile). PLACEHOLDER tag: the one worker/README.md builds. */
   image: string;
   /**
@@ -41,6 +60,7 @@ const ENV_LIMITS: Record<keyof ContainerLimits, string> = {
   memoryMb: 'JOB_MEMORY_MB',
   pids: 'JOB_PIDS',
   workDiskMb: 'JOB_WORK_DISK_MB',
+  workFiles: 'JOB_WORK_FILES',
   tmpDiskMb: 'JOB_TMP_DISK_MB',
   shmMb: 'JOB_SHM_MB',
   maxSeconds: 'JOB_MAX_SECONDS',
@@ -66,11 +86,19 @@ export function assertValidLimits(l: ContainerLimits): void {
   if (l.pids < 8) throw new Error('limits: pids below 8 cannot run a command');
 }
 
-/** The host config, from the environment where set. Read on every call so a test or a job can set it. */
-export function hostConfig(env: Record<string, string | undefined> = process.env): HostConfig {
+/** A stage name as it may appear in a variable name. */
+export const STAGE_NAME = /^[a-z][a-z_]{0,31}$/;
+
+/**
+ * The host config, from the environment where set. Read on every call so a test or a job can set it.
+ * With `stage`, each limit is read from JOB_<STAGE>_<NAME> first.
+ */
+export function hostConfig(env: Record<string, string | undefined> = process.env, stage?: string): HostConfig {
+  if (stage !== undefined && !STAGE_NAME.test(stage)) throw new Error(`config: a stage name is lower-case letters and _, not "${stage}"`);
   const limits = {} as ContainerLimits;
   for (const [k, name] of Object.entries(ENV_LIMITS) as [keyof ContainerLimits, string][]) {
-    limits[k] = num(env, name, PLACEHOLDER_LIMITS[k], { whole: k !== 'cpus' });
+    const general = num(env, name, PLACEHOLDER_LIMITS[k], { whole: k !== 'cpus' });
+    limits[k] = stage ? num(env, name.replace(/^JOB_/, `JOB_${stage.toUpperCase()}_`), general, { whole: k !== 'cpus' }) : general;
   }
   assertValidLimits(limits);
   const user = env.WORKER_USER?.trim() || '1001:1001';
@@ -82,9 +110,27 @@ export function hostConfig(env: Record<string, string | undefined> = process.env
   }
   return {
     limits,
-    copyOutMaxBytes: num(env, 'JOB_COPY_OUT_MAX_MB', 2048) * 1024 * 1024,
+    copyOutMaxBytes: Math.min(num(env, 'JOB_COPY_OUT_MAX_MB', limits.workDiskMb), limits.workDiskMb) * 1024 * 1024,
+    copyOutCapBytes: env.JOB_COPY_OUT_MAX_MB ? num(env, 'JOB_COPY_OUT_MAX_MB', 1) * 1024 * 1024 : null,
+    copyOutMaxFileBytes: env.JOB_COPY_OUT_MAX_FILE_MB ? num(env, 'JOB_COPY_OUT_MAX_FILE_MB', 1) * 1024 * 1024 : null,
+    copyOutMaxNameBytes: num(env, 'JOB_COPY_OUT_MAX_NAME_MB', 64) * 1024 * 1024,
     image: env.WORKER_IMAGE?.trim() || 'viralfarm-worker',
     user,
     workDir,
+  };
+}
+
+/**
+ * What one copy-out from a container with `limits` may bring back. The total is never more than the work
+ * folder can hold, whatever the files claim (a sparse file's apparent size counts in full).
+ */
+export function copyOutLimits(cfg: HostConfig, limits: ContainerLimits): CopyOutLimits {
+  const work = limits.workDiskMb * 1024 * 1024;
+  const total = Math.min(cfg.copyOutCapBytes ?? work, work);
+  return {
+    maxTotalBytes: total,
+    maxFileBytes: Math.min(cfg.copyOutMaxFileBytes ?? total, total),
+    maxFiles: limits.workFiles,
+    maxNameBytes: cfg.copyOutMaxNameBytes,
   };
 }

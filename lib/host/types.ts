@@ -13,8 +13,10 @@ export interface ContainerLimits {
   memoryMb: number;
   /** Most processes and threads alive at once. */
   pids: number;
-  /** Size of the work folder in MiB. */
+  /** Size of the work folder in MiB. Also the most one copy-out brings back, by default. */
   workDiskMb: number;
+  /** Most files and folders the work folder can hold (and one copy-out may bring back). */
+  workFiles: number;
   /** Size of the scratch space (`/tmp`) in MiB: the browser's profile, caches. */
   tmpDiskMb: number;
   /** Size of shared memory (`/dev/shm`) in MiB: Chromium uses it between its processes. */
@@ -39,6 +41,12 @@ export interface StartOptions {
   image?: string;
   /** Prefix of the container's name, so a host's listing shows whose it is (tests use their own). */
   namePrefix?: string;
+  /**
+   * The stage this container is for (letters and `_`, e.g. `render`, `scene_code`). Limits are then read
+   * from the stage's own variables first (`JOB_RENDER_CPUS`, ...), so a render container can be given more
+   * processors, memory and time than an agent's tools. `limits` still overrides both.
+   */
+  stage?: string;
 }
 
 export interface RunOptions {
@@ -72,6 +80,23 @@ export interface CopyOutResult {
   changed: FileSet;
   /** Files that were copied in and are gone. */
   deleted: string[];
+  /** Sockets in the work folder: they hold no content, so they are left out, by name. */
+  skipped?: string[];
+}
+
+/** One file `copyOutTo` wrote. */
+export interface SavedFile {
+  /** Absolute path on the control plane's side. */
+  path: string;
+  size: number;
+  sha256: string;
+}
+
+export interface CopyOutToResult {
+  /** New or changed files, written under the destination as they arrived. */
+  changed: Map<string, SavedFile>;
+  deleted: string[];
+  skipped: string[];
 }
 
 export interface CopyOutOptions {
@@ -104,6 +129,12 @@ export interface JobContainer {
    * copy with code `copy-out-refused`, and nothing is returned.
    */
   copyOut(opts?: CopyOutOptions): Promise<CopyOutResult>;
+  /**
+   * The same, but each file is written under `dest` (a real folder on the control plane's side) as it
+   * streams out, hashed on the way, so the control plane holds no whole file in memory. Unchanged files are
+   * not left behind. On any failure the files this call wrote are removed. Prefer it for large outputs.
+   */
+  copyOutTo(dest: string, opts?: CopyOutOptions): Promise<CopyOutToResult>;
   /** Stops the container and destroys it with everything in it. Safe to call twice. */
   destroy(): Promise<void>;
 }
