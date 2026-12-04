@@ -1,0 +1,130 @@
+# lib/runner — the real agent for one turn of a video project
+
+Implements the project-turn contract (`contract.ts`; the same types lib/projects is getting, to be merged) on
+Anthropic's Agent SDK (`@anthropic-ai/claude-agent-sdk` 0.3.336), for `REQ-PROD-65` to `67`, `70`, `71` and
+`REQ-TECH-69`, `71`, `75`, `76` (v1.4-proposed). Built 2026-12-04 by an Implementer; nothing here is verified.
+
+```ts
+const runner = createSdkRunner({ gateway, sessions, tools: { renderer, voice, viewer, balanceOf } });
+const { sessionId, outcome, savePoints } = await runner.runTurn(
+  { projectId, creatorId, turnId, sessionId, input, workspaceDir, references, signal },
+  { onSavePoint: async (label) => copyOutAndStore(label) });
+```
+
+## What a turn does
+
+1. Reads the settings (below), checks the input; a bad one is `failed` (ours) before anything starts.
+2. Issues a run credential for (creator, project, turn) at the gateway (`runId` = `turnId`) and builds the SDK's whole
+   environment with `gateway.agentEnvironment(token, baseEnv, extra)`. `extra` is only `HOME` and `CLAUDE_CONFIG_DIR`
+   (a scratch folder made for this turn, deleted after it), `ENABLE_TOOL_SEARCH=false`, and, when set,
+   `CLAUDE_CODE_MAX_OUTPUT_TOKENS` and `ENABLE_PROMPT_CACHING_1H`. The gateway forces quiet traffic and no auto memory.
+3. Starts (no `sessionId`) or resumes (`resume: sessionId`) the project's one SDK conversation, with: our system prompt;
+   `tools: []` (no built-in tool); `settingSources: []`; `strictMcpConfig: true`; only our in-process MCP server
+   (`viralfarm`, 10 tools, `alwaysLoad`), pre-approved by `allowedTools`; `title` set; `cwd` the workspace;
+   `sessionStore` = the host's `SessionRecordStore` (flush `eager`); `maxTurns` (`AGENT_MAX_TURNS`); `effort`.
+4. Sends the creator's input as the user message, in streaming-input mode (needed for images), marked
+   `client_composed` so text such as "/compact" is words, not a command.
+5. Ends the run as soon as the agent calls `ask_creator`, `show_plan` or `deliver_video`: the tool records the outcome
+   and a `PostToolBatch` hook returns `continue: false`, so no further model request is sent (measured:
+   `terminal_reason: "hook_stopped"`). If the agent stops without one, it is sent one prompt to choose (same run);
+   if it stops again, `failed` (ours, `no_ending`).
+6. Ends the run credential and deletes the scratch folder, whatever happened.
+
+## Outcomes
+
+| Outcome | When |
+|---|---|
+| `question`, `intermediate`, `video` | the agent called `ask_creator`, `show_plan`, `deliver_video` (the last only after a `render_final` in this turn and no write since; `mp4Path` absolute, inside the workspace) |
+| `out_of_credits` | the gateway refused a request (result `is_error` with `api_error_status` 402, or the refusal marker in its text; `query()` then throws, which is caught), or a tool refused for lack of credits and the agent then stopped (not prompted). The session is intact: `{ kind: 'resume' }` with the same `sessionId` goes on |
+| `failed`, ours | `aborted` (the signal: the SDK run is aborted, the credential ended); `api_error <status>: …` (any other API error); `max_turns: …`; `session_not_found` (the store had no record to resume); `no_ending`; `configuration: …`; `invalid turn: …`; `sdk: …` (no result at all) |
+
+`failed` with `ours: false` is never returned: nothing here can tell that a failure is the creator's.
+
+## The tools (`tools.ts`)
+
+`write_file`, `read_file`, `list_files` (the workspace only); `make_voice`; `render_draft`, `render_final`;
+`look_at_frames`; `ask_creator`, `show_plan`, `deliver_video`. Each acts through `RunnerTools`:
+
+- `renderer.render({kind, film, audio, words, beats, …})` → a video with `reports` (`CheckReport`: what was measured,
+  where, how much; told to the agent to judge, never a refusal, `REQ-PROD-71`), or `refused: 'technical'` with
+  `faults` (shown as REFUSED, not to be argued with), `'credits'`, or `'error'`. Always with `costMicroCredits`.
+- `voice.speak({text, …})` → audio and word-timings paths and length, or `refused: 'credits' | 'failed'`. Charging
+  before the call and retrying the provider are the voice tool's business (`REQ-PROD-61`).
+- `viewer.frames({videoPath, seconds})` → PNG/JPEG/WebP/GIF frames, returned to the model as images.
+- `balanceOf(creatorId)` → the balance in millionths of a credit.
+
+**Every reply** (success or refusal, the turn-ending ones included) ends with `This step cost X credits. Balance: N
+credits.`, the balance read at that moment, and below `LOW_CREDITS_THRESHOLD` the `LOW_CREDITS_NOTICE` (`REQ-PROD-70`).
+The step's cost is the tool's own; model calls are charged by the gateway and are not a step. A save point
+(`onSavePoint`) follows each write and each render (a refused render too); a failed save is logged and told to the
+agent, and the turn goes on; `savePoints` counts the saves that succeeded.
+
+**Paths**: relative to the workspace; refused if absolute, with `..`, a NUL or a backslash, or passing through a
+symbolic link at any part (the file itself included); files opened with `O_NOFOLLOW`. Writes of media files (`.mp4`,
+`.wav`, …) are refused: those come only from our tools (`REQ-TECH-74`). Limits: 512 KiB a write, 256 KiB a read, 500
+entries listed.
+
+**Conventions the real renderer must keep**: it writes `draft.mp4` / `final.mp4` in the workspace root and returns
+those paths; the voice writes the audio and `words.json` there. A notes turn takes its marked frames from `final.mp4`,
+else `draft.mp4` (the contract names no video for the marks).
+
+## The creator's message (`message.ts`)
+
+Idea, answer, notes or resume in words; each frame mark as "At 1.50 s: BAD (change this), about the region x … px, y …
+px of the 1080 x 1920 frame: "note"" with the frame attached (a region whose values are all within 0..1 is read as
+fractions of the frame, otherwise as pixels: the contract does not say); references named in `referenceIds` attached
+as images (recognised by their bytes; anything else is named as not attached); then the balance, with the low notice.
+
+## The instructions (`instructions.md`)
+
+The system prompt is `instructions.md` followed by `engine/GUIDE.md` verbatim (the whole engine API; one source, no
+copy to drift). Measured on the smoke run (`docs/research/runner-smoke-2026-12-04.md`): the first request's whole
+prefix (the CLI's own lines, our prompt, the ten tool definitions, the CLI's environment message, the idea) is
+**9,556 tokens**; by characters, about 1,600 of them are `instructions.md` and 5,700 the guide.
+
+**Caching**: the SDK marks the prompt for caching itself. The default five-minute cache is kept: within a turn the
+calls are seconds apart, so every call after the first reads the prefix at 0.1x; a one-hour cache would make every
+write 2x instead of 1.25x and pays off only if more than about 4 in 10 of a project's turns start 5 to 60 minutes after
+the last (unmeasured). `AGENT_PROMPT_CACHE_1H=1` switches it; the gateway prices 1-hour writes. The prompt holds no
+per-project text, so it does not break the cache between projects.
+
+## Settings (read at each turn; `config.ts`)
+
+| Setting | Required | Meaning |
+|---|---|---|
+| `AGENT_MODEL` | yes | the model id (must be in the gateway's price table) |
+| `LOW_CREDITS_THRESHOLD` | yes | whole credits; its value is open (`DECISIONS-PENDING` 79) |
+| `AGENT_EFFORT` | no | `low` … `max`; unset: the CLI's default (it sent `medium`) |
+| `AGENT_MAX_OUTPUT_TOKENS` | no | `max_tokens` per request (measured: the CLI sends it; unset it sends 128,000) |
+| `AGENT_MAX_TURNS` | no, 200 | model round trips per turn before `failed` (a loop guard; proposed, no row sets it) |
+| `AGENT_PROMPT_CACHE_1H` | no, off | above |
+
+## Stand-ins (`standin.ts`)
+
+`StandInRenderer`, `StandInVoice`, `StandInViewer` write placeholder files and report what a test tells them (reports,
+faults, credit refusals, costs); `MemorySessionRecordStore` keeps records in memory, de-duplicated by entry `uuid`.
+Nothing in them renders, speaks or decodes.
+
+## Tested (each runs the real SDK through the real gateway against a scripted stand-in model; no cost)
+
+`tests/runner-turns.spec.ts`, `tests/req-prod-70.spec.ts`, `tests/req-tech-71.spec.ts` (its three formerly-todo
+tests), `tests/runner-units.spec.ts` (no SDK). Helpers: `tests/helpers/runner-upstream.ts` (the scripted Messages
+API), `tests/helpers/runner-harness.ts`.
+
+## Not built, not known
+
+- **The real renderer, voice and viewer**: interfaces only. Wiring `worker/` (in a job container), a voice provider
+  charged through `lib/credits`' `chargeUpfront`/`returnCharge`, and a frame extractor is later work. The check reports'
+  kinds are names in text; `lib/pipeline`'s check stage still gates on them (old rows).
+- **Where the runner runs.** It spawns the CLI on the machine it runs on, with the workspace as `cwd`; under
+  `REQ-TECH-13`/`74` the agent's files are in the job's container. Which side runs the SDK, and how the workspace is
+  shared, is open (`DECISIONS-PENDING` 39, 51).
+- **The CLI adds its own text**: a block "You are a Claude agent, built on Anthropic's Claude Agent SDK." before our
+  prompt, and a system message describing the environment (working folder, OS, shell, advice about curl) after the
+  user message, about 400 tokens. No option found to remove it.
+- **A record that cannot be resumed** returns `failed` (`session_not_found`); starting a new conversation from the saved
+  files (`REQ-TECH-75`) is the host's.
+- **Subagent transcripts** (a store key with a `subpath`) are dropped: the agent has no tool that starts one.
+- **Screening** (`REQ-PROD-68`) happens before the runner; not here.
+- Images that pile up in a long conversation are dropped by the CLI (evidence section 9): not handled.
+- Only tested on Linux x64, SDK 0.3.336; the CLI changes often.

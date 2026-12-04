@@ -1,0 +1,272 @@
+// The agent's tools (REQ-PROD-65, 70, 71; REQ-TECH-74). Only these reach the model: the SDK's built-in tools are off
+// (`tools: []`). Each acts through an injected interface (`RunnerTools`), so the real renderer (worker/ in a job
+// container), the real voice provider and the real frame viewer are wired in later; ./standin.ts is the stand-in.
+//
+// EVERY reply, success or refusal, ends with the creator's balance at that moment and what the step cost, and, below
+// LOW_CREDITS_THRESHOLD, the notice to stop quickly (REQ-PROD-70). The step's cost is the tool's own (a render's blocks,
+// the voice's price); a model call's cost is the gateway's and is not part of any step.
+import fs from 'node:fs';
+import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk';
+import { z } from 'zod';
+import { formatCredits } from '../credits/money';
+import type { TurnOutcome } from './contract';
+import { WorkspaceError, existingFile, listFiles, readText, relativeName, resolveInside, writeText } from './workspace';
+
+// ---------------------------------------------------------------------------------------------
+// The injected interfaces
+// ---------------------------------------------------------------------------------------------
+
+/** Something about a video the agent should judge against what the creator asked for (REQ-PROD-71). Never refuses. */
+export interface CheckReport {
+  /** e.g. 'bands', 'still', 'subject_out_of_frame', 'missing_hook_text', 'undeclared_cut' */
+  check: string;
+  /** What was measured, in words, with how much. */
+  message: string;
+  /** Where, in seconds of the video. */
+  from?: number;
+  to?: number;
+}
+
+/** A fault no creator wants (REQ-PROD-71): the video is refused and the agent cannot overrule it. */
+export interface TechnicalFault {
+  /** e.g. 'does_not_play', 'wrong_size', 'wrong_length', 'no_sound', 'frames_depend_on_order' */
+  check: string;
+  message: string;
+}
+
+export interface Beat { shot: string; word: number }
+
+export interface RenderRequest {
+  kind: 'draft' | 'final';
+  projectId: string; creatorId: string; turnId: string;
+  workspaceDir: string;
+  /** Relative to the workspace. */
+  film: string; audio: string; words: string;
+  beats: Beat[];
+  signal: AbortSignal;
+}
+
+/** `costMicroCredits`: what the step deducted from the creator's balance (renderer blocks), whatever the outcome. */
+export type RenderResult =
+  | { ok: true; mp4Path: string; seconds: number; reports: CheckReport[]; costMicroCredits: number }
+  | { ok: false; refused: 'technical'; faults: TechnicalFault[]; costMicroCredits: number }
+  | { ok: false; refused: 'credits'; message: string; costMicroCredits: number }
+  | { ok: false; refused: 'error'; message: string; costMicroCredits: number };
+
+export interface Renderer { render(r: RenderRequest): Promise<RenderResult> }
+
+export interface VoiceRequest {
+  projectId: string; creatorId: string; turnId: string;
+  workspaceDir: string;
+  text: string;
+  signal: AbortSignal;
+}
+
+/**
+ * The voice tool charges before the call and retries the provider itself (REQ-PROD-61): `refused: 'credits'` when the
+ * balance did not cover the price (nothing charged), `refused: 'failed'` when every try failed (the charge returned).
+ * `audioPath` and `wordsPath` are relative to the workspace (the word timings replace the agent's estimate).
+ */
+export type VoiceResult =
+  | { ok: true; audioPath: string; wordsPath: string; seconds: number; costMicroCredits: number }
+  | { ok: false; refused: 'credits' | 'failed'; message: string; costMicroCredits: number };
+
+export interface VoiceTool { speak(r: VoiceRequest): Promise<VoiceResult> }
+
+export interface Frame { seconds: number; mimeType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'; data: Buffer }
+
+export interface FrameViewer {
+  /** Frames of a video file (absolute path) at the given times. */
+  frames(r: { videoPath: string; seconds: number[]; signal: AbortSignal }): Promise<{ frames: Frame[]; costMicroCredits: number }>;
+}
+
+export interface RunnerTools {
+  renderer: Renderer;
+  voice: VoiceTool;
+  viewer: FrameViewer;
+  /** The creator's balance now, in millionths of a credit (lib/credits' balance). */
+  balanceOf(creatorId: string): Promise<number>;
+}
+
+// ---------------------------------------------------------------------------------------------
+// One turn's tools
+// ---------------------------------------------------------------------------------------------
+
+export const SERVER_NAME = 'viralfarm';
+export const TERMINAL_TOOLS = ['ask_creator', 'show_plan', 'deliver_video'] as const;
+export const TOOL_NAMES = ['write_file', 'read_file', 'list_files', 'make_voice', 'render_draft', 'render_final', 'look_at_frames', ...TERMINAL_TOOLS] as const;
+/** The conventional names a renderer writes in the workspace; used to find the latest video when none was rendered this turn. */
+export const VIDEO_NAMES = { draft: 'draft.mp4', final: 'final.mp4' } as const;
+export const MAX_FRAMES_PER_LOOK = 6;
+
+/** What the turn's tools have done, read by the runner when the SDK run ends. */
+export interface TurnState {
+  outcome: TurnOutcome | null;
+  /** A tool refused for lack of credits during this turn. */
+  creditRefused: boolean;
+  savePoints: number;
+  lastVideo: { draft: string | null; final: string | null };
+  voice: { audio: string; words: string } | null;
+  /** Increases with every write; a final rendered before the last write is stale. */
+  writeSeq: number;
+  finalWriteSeq: number;
+  toolCalls: { name: string; ok: boolean }[];
+}
+
+export function newTurnState(): TurnState {
+  return { outcome: null, creditRefused: false, savePoints: 0, lastVideo: { draft: null, final: null }, voice: null, writeSeq: 0, finalWriteSeq: -1, toolCalls: [] };
+}
+
+export interface TurnContext {
+  projectId: string; creatorId: string; turnId: string;
+  workspaceDir: string;
+  signal: AbortSignal;
+  tools: RunnerTools;
+  lowCreditsThresholdMicroCredits: number;
+  onSavePoint(label: string): Promise<void>;
+  log?: (e: { level: 'info' | 'warn' | 'error'; event: string; detail?: string }) => void;
+}
+
+type Block = { type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string };
+type Reply = { content: Block[]; isError?: boolean };
+
+/** The low-credits notice (REQ-PROD-70). Its words are what the instructions tell the agent to act on. */
+export const LOW_CREDITS_NOTICE = 'LOW CREDITS: the creator is close to running out. Stop quickly: save your work, start nothing new, and end the turn now by showing what you have (show_plan, or deliver_video if a final is ready) or asking the creator.';
+
+/** The balance line every reply ends with. */
+export async function balanceFooter(ctx: TurnContext, stepCostMicroCredits: number): Promise<string> {
+  const cost = `This step cost ${formatCredits(Math.max(0, Math.round(stepCostMicroCredits)), 2)} credits.`;
+  let bal: number;
+  try { bal = await ctx.tools.balanceOf(ctx.creatorId); } catch (e) {
+    ctx.log?.({ level: 'error', event: 'balance.unreadable', detail: (e as Error)?.message?.slice(0, 200) });
+    return `${cost} Balance: could not be read just now.`;
+  }
+  const line = `${cost} Balance: ${formatCredits(Math.round(bal), 0)} credits.`;
+  return bal < ctx.lowCreditsThresholdMicroCredits ? `${line}\n${LOW_CREDITS_NOTICE}` : line;
+}
+
+const fmtS = (s: number) => `${(Math.round(s * 100) / 100).toFixed(2)} s`;
+const where = (r: CheckReport) => (r.from !== undefined ? ` (${fmtS(r.from)}${r.to !== undefined && r.to !== r.from ? ` to ${fmtS(r.to)}` : ''})` : '');
+
+/** Builds the in-process MCP server for one turn, closed over the turn's state. */
+export function turnServer(ctx: TurnContext, state: TurnState) {
+  const reply = async (text: string, cost: number, isError = false, images: Block[] = []): Promise<Reply> => {
+    const footer = await balanceFooter(ctx, cost);
+    return { content: [...images, { type: 'text', text: `${text}\n${footer}` }], ...(isError ? { isError: true } : {}) };
+  };
+  /** Runs a handler; any throw becomes a refusal the agent reads (with the balance), never a fault of the run. */
+  const guarded = <A>(name: string, fn: (a: A) => Promise<Reply>) => async (a: A): Promise<Reply> => {
+    try {
+      if (ctx.signal.aborted) return await reply('The turn was stopped.', 0, true);
+      if (state.outcome && name !== 'list_files') return await reply('The turn has already ended (you asked, showed or delivered); do nothing more.', 0, true);
+      const r = await fn(a);
+      state.toolCalls.push({ name, ok: !r.isError });
+      return r;
+    } catch (e) {
+      state.toolCalls.push({ name, ok: false });
+      const msg = e instanceof WorkspaceError ? e.message : `${name} failed: ${(e as Error)?.message?.slice(0, 300) ?? 'unknown error'}`;
+      if (!(e instanceof WorkspaceError)) ctx.log?.({ level: 'error', event: 'tool.fault', detail: `${name}: ${(e as Error)?.message?.slice(0, 300)}` });
+      return reply(msg, 0, true);
+    }
+  };
+  const save = async (label: string): Promise<string> => {
+    try { await ctx.onSavePoint(label); state.savePoints += 1; return ''; } catch (e) {
+      ctx.log?.({ level: 'error', event: 'save.failed', detail: `${label}: ${(e as Error)?.message?.slice(0, 200)}` });
+      return ' (The host could not save this point; your file is written. Carry on.)';
+    }
+  };
+  const videoOf = (which: 'draft' | 'final'): string | null => state.lastVideo[which] ?? existingFile(ctx.workspaceDir, VIDEO_NAMES[which]);
+
+  const beatsSchema = z.array(z.object({ shot: z.string().min(1), word: z.number().int().min(0) })).min(1);
+  const render = (kind: 'draft' | 'final') => guarded<{ beats: { shot: string; word: number }[]; film?: string }>(`render_${kind}`, async (a) => {
+    const film = a.film ?? 'film.js';
+    resolveInside(ctx.workspaceDir, film);
+    const audio = state.voice?.audio ?? 'voice.wav';
+    const words = state.voice?.words ?? 'words.json';
+    const seqAtStart = state.writeSeq;
+    const r = await ctx.tools.renderer.render({ kind, projectId: ctx.projectId, creatorId: ctx.creatorId, turnId: ctx.turnId, workspaceDir: ctx.workspaceDir, film, audio, words, beats: a.beats, signal: ctx.signal });
+    if (!r.ok) {
+      if (r.refused === 'credits') { state.creditRefused = true; return reply(`Not rendered: ${r.message}`, r.costMicroCredits, true); }
+      if (r.refused === 'technical') {
+        const saved = await save(`render_${kind}:refused`);
+        return reply(`The ${kind} was REFUSED; no video was kept. Technical faults (these must be fixed; they cannot be accepted):\n${r.faults.map((f) => `- ${f.check}: ${f.message}`).join('\n')}${saved}`, r.costMicroCredits, true);
+      }
+      return reply(`The ${kind} failed: ${r.message}`, r.costMicroCredits, true);
+    }
+    const abs = resolveInside(ctx.workspaceDir, r.mp4Path);
+    state.lastVideo[kind] = abs;
+    if (kind === 'final') state.finalWriteSeq = seqAtStart;
+    const saved = await save(`render_${kind}`);
+    const reports = r.reports.length
+      ? `Reports (not faults: judge each against what the creator asked for, then fix it or leave it):\n${r.reports.map((x) => `- ${x.check}${where(x)}: ${x.message}`).join('\n')}`
+      : 'Reports: none.';
+    return reply(`${kind === 'draft' ? 'Draft' : 'Final'} rendered: ${relativeName(ctx.workspaceDir, abs)}, ${fmtS(r.seconds)}.\n${reports}${saved}`, r.costMicroCredits);
+  });
+
+  const tools = [
+    tool('write_file', 'Write a text file of the film (path relative to the project folder). Replaces the whole file.', { path: z.string(), content: z.string() },
+      guarded<{ path: string; content: string }>('write_file', async (a) => {
+        const w = writeText(ctx.workspaceDir, a.path, a.content);
+        state.writeSeq += 1;
+        const saved = await save(`write_file:${w.path}`);
+        return reply(`Wrote ${w.path} (${w.bytes} bytes).${saved}`, 0);
+      })),
+    tool('read_file', 'Read a text file of the project folder.', { path: z.string() },
+      guarded<{ path: string }>('read_file', async (a) => {
+        const r = readText(ctx.workspaceDir, a.path);
+        return reply(`${r.path}:\n${r.text}`, 0);
+      })),
+    tool('list_files', 'List the files of the project folder with their sizes.', {},
+      guarded<Record<string, never>>('list_files', async () => {
+        const l = listFiles(ctx.workspaceDir);
+        const lines = l.entries.map((e) => (e.link ? `${e.path} (link, not followed)` : `${e.path} ${e.bytes} B`));
+        return reply(`${lines.length ? lines.join('\n') : '(no files)'}${l.truncated ? '\n(more files not listed)' : ''}`, 0);
+      })),
+    tool('make_voice', 'Make the voiceover from the narration text. Writes the audio and words.json (real word timings, replacing your estimate). Costs credits.', { text: z.string().min(1) },
+      guarded<{ text: string }>('make_voice', async (a) => {
+        const r = await ctx.tools.voice.speak({ projectId: ctx.projectId, creatorId: ctx.creatorId, turnId: ctx.turnId, workspaceDir: ctx.workspaceDir, text: a.text, signal: ctx.signal });
+        if (!r.ok) {
+          if (r.refused === 'credits') state.creditRefused = true;
+          return reply(`No voice made: ${r.message}`, r.costMicroCredits, true);
+        }
+        resolveInside(ctx.workspaceDir, r.audioPath);
+        resolveInside(ctx.workspaceDir, r.wordsPath);
+        state.voice = { audio: r.audioPath, words: r.wordsPath };
+        return reply(`Voice made: ${r.audioPath}, ${fmtS(r.seconds)}; word timings in ${r.wordsPath}.`, r.costMicroCredits);
+      })),
+    tool('render_draft', 'Render a small, cheap draft of the film with the voice, and get check reports. beats: [{shot, word}] = each shot name and the index in words.json of its first word.', { beats: beatsSchema, film: z.string().optional() }, render('draft')),
+    tool('render_final', 'Render the full-size final video. Costs more than a draft: only when the draft is right.', { beats: beatsSchema, film: z.string().optional() }, render('final')),
+    tool('look_at_frames', `See frames of the latest draft or final at the given seconds (at most ${MAX_FRAMES_PER_LOOK}).`, { seconds: z.array(z.number().min(0)).min(1).max(MAX_FRAMES_PER_LOOK), video: z.enum(['draft', 'final']).optional() },
+      guarded<{ seconds: number[]; video?: 'draft' | 'final' }>('look_at_frames', async (a) => {
+        const which = a.video ?? (videoOf('final') ? 'final' : 'draft');
+        const v = videoOf(which);
+        if (!v) return reply(`There is no ${which} yet: render one first.`, 0, true);
+        const r = await ctx.tools.viewer.frames({ videoPath: v, seconds: a.seconds, signal: ctx.signal });
+        const images: Block[] = [];
+        for (const f of r.frames) {
+          images.push({ type: 'text', text: `Frame of the ${which} at ${fmtS(f.seconds)}:` });
+          images.push({ type: 'image', data: f.data.toString('base64'), mimeType: f.mimeType });
+        }
+        return reply(`${r.frames.length} frame(s) of the ${which}.`, r.costMicroCredits, false, images);
+      })),
+    tool('ask_creator', 'Ask the creator a question. ENDS the turn; their answer starts the next one.', { question: z.string().min(1) },
+      guarded<{ question: string }>('ask_creator', async (a) => {
+        state.outcome = { kind: 'question', text: a.question };
+        return reply('Your question goes to the creator. The turn ends here.', 0);
+      })),
+    tool('show_plan', 'Show the creator an intermediate result (a plan, a script, a storyboard) as Markdown. ENDS the turn.', { title: z.string().min(1), markdown: z.string().min(1) },
+      guarded<{ title: string; markdown: string }>('show_plan', async (a) => {
+        state.outcome = { kind: 'intermediate', title: a.title, markdown: a.markdown };
+        return reply('Shown to the creator. The turn ends here.', 0);
+      })),
+    tool('deliver_video', 'Deliver the latest final render to the creator, with a short summary. ENDS the turn.', { summary: z.string().min(1) },
+      guarded<{ summary: string }>('deliver_video', async (a) => {
+        const v = state.lastVideo.final;
+        if (!v || !fs.existsSync(v)) return reply('There is no final from this turn: render_final first.', 0, true);
+        if (state.finalWriteSeq < state.writeSeq) return reply('The film\'s files changed after the last final: render_final again before delivering.', 0, true);
+        state.outcome = { kind: 'video', mp4Path: v, summary: a.summary };
+        return reply('Delivered to the creator. The turn ends here.', 0);
+      })),
+  ];
+  return createSdkMcpServer({ name: SERVER_NAME, version: '1.0.0', alwaysLoad: true, tools });
+}

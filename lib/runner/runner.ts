@@ -1,0 +1,252 @@
+// The real agent for one turn of a video project, on Anthropic's Agent SDK (REQ-PROD-65, 66, 70; REQ-TECH-69, 71, 75,
+// 76). See ./README.md for what it guarantees.
+//
+// One SDK conversation per project: a turn starts it (sessionId null) or resumes it by id. The conversation's record is
+// mirrored to the host's SessionRecordStore through the SDK's `sessionStore` option, so a turn can resume on a machine
+// with an empty disk; the SDK's own local copy lives in a scratch folder made for the turn and deleted after it.
+//
+// The SDK is pointed at lib/gateway with a run credential issued for (creator, project, turn) and ended when the turn
+// ends; its whole environment comes from the gateway's agentEnvironment. No built-in tool, no setting from the machine,
+// no MCP server but ours, a title set (so no title request).
+//
+// How a turn ends: the agent calls ask_creator, show_plan or deliver_video; the tool records the outcome and a
+// PostToolBatch hook stops the loop before the next model call (measured: terminal_reason "hook_stopped", no further
+// request). If the agent stops without one, it is prompted once, in the same run, to choose; then the turn is failed
+// (ours). A 402 from the gateway, or a tool refused for lack of credits followed by the agent stopping, is
+// out_of_credits with the session intact; a later { kind: 'resume' } input goes on from it.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { query, type SDKMessage, type SDKUserMessage, type SessionStore, type SessionStoreEntry } from '@anthropic-ai/claude-agent-sdk';
+import type { Gateway } from '../gateway';
+import { isCreditRefusal } from '../gateway/refusal';
+import type { CreatorInput, RunTurnInput, RunTurnResult, Runner, SessionRecordStore, TurnOutcome } from './contract';
+import { readRunnerConfig, type RunnerConfig } from './config';
+import { CHOOSE_PROMPT, userContent, type ContentBlock } from './message';
+import { SERVER_NAME, newTurnState, turnServer, type RunnerTools, type TurnState } from './tools';
+
+export interface RunnerLogEntry {
+  level: 'info' | 'warn' | 'error';
+  event: string;
+  projectId?: string;
+  turnId?: string;
+  detail?: string;
+}
+
+export interface SdkRunnerOptions {
+  /** The model gateway (lib/gateway): issues the turn's run credential and builds the agent's environment. */
+  gateway: Pick<Gateway, 'issueRunCredential' | 'endRun' | 'agentEnvironment'>;
+  /** Where the conversation's record is kept (REQ-TECH-76). */
+  sessions: SessionRecordStore;
+  tools: RunnerTools;
+  /** Where the settings are read (./config.ts). Default: process.env. */
+  settings?: Record<string, string | undefined>;
+  /** The base environment handed to agentEnvironment (only its allow-listed names are kept). Default: process.env. */
+  baseEnv?: Record<string, string | undefined>;
+  /** Where each turn's scratch folder (the SDK's config folder and home) is made. Default: the system's temp folder. */
+  scratchDir?: string;
+  /** The system prompt. Default: ./instructions.md followed by engine/GUIDE.md (defaultSystemPrompt()). */
+  systemPrompt?: string;
+  log?: (e: RunnerLogEntry) => void;
+  /** Sees the agent's environment before the SDK starts (audits and tests). It holds the run credential: never log it. */
+  onAgentEnvironment?: (env: Record<string, string>) => void;
+  /** Sees every SDK message (tests and the smoke run). */
+  onMessage?: (m: SDKMessage) => void;
+  pathToClaudeCodeExecutable?: string;
+}
+
+const here = (): string => (typeof __dirname === 'string' ? __dirname : path.dirname(fileURLToPath(import.meta.url)));
+
+/** ./instructions.md, then the engine's guide (the whole engine API the agent may use). */
+export function defaultSystemPrompt(): string {
+  const dir = here();
+  const instructions = fs.readFileSync(path.join(dir, 'instructions.md'), 'utf8').trimEnd();
+  const guide = fs.readFileSync(path.resolve(dir, '../../engine/GUIDE.md'), 'utf8').trim();
+  return `${instructions}\n\n${guide}\n`;
+}
+
+/** Messages for the SDK's streaming input: pushed one at a time, ended by close(). */
+class Inbox implements AsyncIterable<SDKUserMessage> {
+  #queue: SDKUserMessage[] = [];
+  #wake: (() => void) | null = null;
+  #closed = false;
+  push(content: ContentBlock[] | string) {
+    if (this.#closed) return;
+    const blocks = typeof content === 'string' ? [{ type: 'text' as const, text: content }] : content;
+    this.#queue.push({ type: 'user', message: { role: 'user', content: blocks as never }, parent_tool_use_id: null, client_composed: true } as SDKUserMessage);
+    this.#wake?.();
+  }
+  close() { this.#closed = true; this.#wake?.(); }
+  async *[Symbol.asyncIterator]() {
+    for (;;) {
+      if (this.#queue.length) { yield this.#queue.shift()!; continue; }
+      if (this.#closed) return;
+      await new Promise<void>((r) => { this.#wake = r; });
+      this.#wake = null;
+    }
+  }
+}
+
+type Result = Extract<SDKMessage, { type: 'result' }> & { api_error_status?: number | null; result?: string };
+
+const isCreditResult = (r: Result | null): boolean =>
+  !!r && r.is_error === true && (r.api_error_status === 402 || (typeof r.result === 'string' && isCreditRefusal(r.result)));
+
+function checkInput(i: RunTurnInput): string | null {
+  const nonEmpty = (v: unknown) => typeof v === 'string' && v.trim() !== '';
+  if (!nonEmpty(i?.projectId) || !nonEmpty(i?.creatorId) || !nonEmpty(i?.turnId)) return 'projectId, creatorId and turnId are required';
+  if (i.sessionId !== null && !nonEmpty(i.sessionId)) return 'sessionId must be null or an id';
+  if (!nonEmpty(i.workspaceDir) || !path.isAbsolute(i.workspaceDir) || !fs.existsSync(i.workspaceDir) || !fs.statSync(i.workspaceDir).isDirectory()) return 'workspaceDir must be an existing folder, given as an absolute path';
+  const inp = i.input as CreatorInput;
+  if (!inp || !['idea', 'answer', 'notes', 'resume'].includes(inp.kind)) return 'input.kind must be idea, answer, notes or resume';
+  if (inp.kind !== 'resume' && typeof inp.text !== 'string') return 'input.text must be text';
+  if ((inp.kind === 'idea' || inp.kind === 'answer') && inp.text.trim() === '') return `an ${inp.kind} needs text`;
+  if (inp.kind === 'resume' && i.sessionId === null) return 'a resume needs the session to resume';
+  if (!(i.signal instanceof AbortSignal)) return 'signal must be an AbortSignal';
+  return null;
+}
+
+export function createSdkRunner(o: SdkRunnerOptions): Runner {
+  let prompt: string | null = o.systemPrompt ?? null;
+  const log = (e: RunnerLogEntry) => { try { o.log?.(e); } catch { /* a logger's fault is not the turn's */ } };
+  return {
+    async runTurn(input: RunTurnInput, hooks: { onSavePoint(label: string): Promise<void> }): Promise<RunTurnResult> {
+      const fail = (reason: string, sessionId = input?.sessionId ?? ''): RunTurnResult => ({ sessionId: sessionId ?? '', outcome: { kind: 'failed', reason, ours: true }, savePoints: 0 });
+      const bad = checkInput(input);
+      if (bad) return fail(`invalid turn: ${bad}`);
+      let cfg: RunnerConfig;
+      try { cfg = readRunnerConfig(o.settings ?? process.env); } catch (e) { return fail(`configuration: ${(e as Error).message}`); }
+      if (input.signal.aborted) return fail('aborted');
+      if (prompt === null) prompt = defaultSystemPrompt();
+      return runOne(input, hooks, cfg, prompt);
+    },
+  };
+
+  async function runOne(input: RunTurnInput, hooks: { onSavePoint(label: string): Promise<void> }, cfg: RunnerConfig, systemPrompt: string): Promise<RunTurnResult> {
+    const state: TurnState = newTurnState();
+    const tag = { projectId: input.projectId, turnId: input.turnId };
+    const scratch = fs.mkdtempSync(path.join(o.scratchDir ?? os.tmpdir(), 'viralfarm-turn-'));
+    const configDir = path.join(scratch, 'config');
+    fs.mkdirSync(configDir);
+    const token = o.gateway.issueRunCredential({ creatorId: input.creatorId, projectId: input.projectId, runId: input.turnId });
+    const ac = new AbortController();
+    const onAbort = () => ac.abort();
+    input.signal.addEventListener('abort', onAbort, { once: true });
+    const inbox = new Inbox();
+    let sessionId = input.sessionId ?? '';
+    let lastResult: Result | null = null;
+    let threw: string | null = null;
+    let recordMissing = false;
+    let prompted = false;
+    const stderrTail: string[] = [];
+    try {
+      const env = o.gateway.agentEnvironment(token, o.baseEnv ?? process.env, {
+        HOME: scratch,
+        CLAUDE_CONFIG_DIR: configDir,
+        ENABLE_TOOL_SEARCH: 'false',
+        ...(cfg.maxOutputTokens ? { CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(cfg.maxOutputTokens) } : {}),
+        ...(cfg.promptCache1h ? { ENABLE_PROMPT_CACHING_1H: '1' } : {}),
+      });
+      o.onAgentEnvironment?.({ ...env });
+
+      const ctx = {
+        projectId: input.projectId, creatorId: input.creatorId, turnId: input.turnId, workspaceDir: input.workspaceDir,
+        signal: ac.signal, tools: o.tools, lowCreditsThresholdMicroCredits: cfg.lowCreditsThresholdMicroCredits,
+        onSavePoint: (label: string) => hooks.onSavePoint(label),
+        log: (e: { level: 'info' | 'warn' | 'error'; event: string; detail?: string }) => log({ ...e, ...tag }),
+      };
+      let balance: number | null = null;
+      try { balance = await o.tools.balanceOf(input.creatorId); } catch { balance = null; }
+      inbox.push(await userContent({ input: input.input, references: input.references ?? [], workspaceDir: input.workspaceDir, viewer: o.tools.viewer, signal: ac.signal, balanceMicroCredits: balance, lowCreditsThresholdMicroCredits: cfg.lowCreditsThresholdMicroCredits }));
+
+      const sessionStore: SessionStore = {
+        async append(key, entries) {
+          if (key.subpath) { log({ level: 'warn', event: 'session.subpath_dropped', detail: key.subpath, ...tag }); return; }
+          await o.sessions.append(input.projectId, key.sessionId, entries);
+        },
+        async load(key) {
+          if (key.subpath) return null;
+          const r = await o.sessions.load(input.projectId, key.sessionId);
+          if (r === null) recordMissing = true;
+          return r as SessionStoreEntry[] | null;
+        },
+      };
+
+      const q = query({
+        prompt: inbox,
+        options: {
+          model: cfg.model,
+          systemPrompt,
+          tools: [],
+          settingSources: [],
+          strictMcpConfig: true,
+          mcpServers: { [SERVER_NAME]: turnServer(ctx, state) },
+          allowedTools: [`mcp__${SERVER_NAME}__*`],
+          title: `project ${input.projectId}`,
+          env,
+          cwd: input.workspaceDir,
+          abortController: ac,
+          sessionStore,
+          sessionStoreFlush: 'eager',
+          maxTurns: cfg.maxTurns,
+          ...(cfg.effort ? { effort: cfg.effort } : {}),
+          ...(input.sessionId ? { resume: input.sessionId } : {}),
+          ...(o.pathToClaudeCodeExecutable ? { pathToClaudeCodeExecutable: o.pathToClaudeCodeExecutable } : {}),
+          hooks: {
+            PostToolBatch: [{ hooks: [async () => (state.outcome ? { continue: false, stopReason: 'The turn ended: the creator has your question, plan or video.' } : {})] }],
+          },
+          stderr: (d: string) => { stderrTail.push(d.slice(0, 400)); if (stderrTail.length > 20) stderrTail.shift(); },
+        },
+      });
+
+      try {
+        for await (const m of q) {
+          o.onMessage?.(m);
+          const sid = (m as { session_id?: string }).session_id;
+          if (sid) sessionId = sid;
+          if (m.type === 'system' && (m as { subtype?: string }).subtype === 'mirror_error') {
+            log({ level: 'error', event: 'session.mirror_error', detail: JSON.stringify(m).slice(0, 300), ...tag });
+          }
+          if (m.type !== 'result') continue;
+          lastResult = m as Result;
+          if (state.outcome || ac.signal.aborted || lastResult.is_error || lastResult.subtype !== 'success' || state.creditRefused || prompted) { inbox.close(); continue; }
+          prompted = true;
+          log({ level: 'warn', event: 'turn.no_ending', detail: 'prompting the agent once to choose', ...tag });
+          inbox.push(CHOOSE_PROMPT);
+        }
+      } catch (e) {
+        threw = String((e as Error)?.message ?? e).slice(0, 500);
+      } finally {
+        inbox.close();
+      }
+      const outcome = decide();
+      log({ level: outcome.kind === 'failed' ? 'warn' : 'info', event: `turn.${outcome.kind}`, detail: outcome.kind === 'failed' ? outcome.reason : undefined, ...tag });
+      return { sessionId, outcome, savePoints: state.savePoints };
+    } catch (e) {
+      log({ level: 'error', event: 'turn.fault', detail: (e as Error)?.message?.slice(0, 300), ...tag });
+      return { sessionId, outcome: { kind: 'failed', reason: ac.signal.aborted ? 'aborted' : `runner: ${(e as Error)?.message?.slice(0, 300)}`, ours: true }, savePoints: state.savePoints };
+    } finally {
+      inbox.close();
+      input.signal.removeEventListener('abort', onAbort);
+      o.gateway.endRun(token);
+      fs.rmSync(scratch, { recursive: true, force: true });
+    }
+
+    function decide(): TurnOutcome {
+      if (ac.signal.aborted) return { kind: 'failed', reason: 'aborted', ours: true };
+      if (state.outcome) return state.outcome;
+      if (isCreditResult(lastResult) || (threw !== null && isCreditRefusal(threw) && !lastResult)) return { kind: 'out_of_credits' };
+      if (state.creditRefused && !(lastResult?.is_error)) return { kind: 'out_of_credits' };
+      if (recordMissing) return { kind: 'failed', reason: 'session_not_found: the conversation\'s record could not be loaded', ours: true };
+      if (lastResult?.subtype === 'error_max_turns') return { kind: 'failed', reason: `max_turns: the agent took ${cfg.maxTurns} model round trips without ending the turn`, ours: true };
+      if (lastResult?.is_error) {
+        const status = lastResult.api_error_status;
+        const text = typeof lastResult.result === 'string' ? lastResult.result : ((lastResult as { errors?: string[] }).errors ?? []).join('; ');
+        return { kind: 'failed', reason: `${status ? `api_error ${status}` : lastResult.subtype}: ${text}`.slice(0, 500), ours: true };
+      }
+      if (!lastResult) return { kind: 'failed', reason: `sdk: ${threw ?? 'the run ended with no result'}${stderrTail.length ? ` (${stderrTail.join(' ').slice(-300)})` : ''}`, ours: true };
+      return { kind: 'failed', reason: 'no_ending: the agent stopped without asking, showing or delivering, after being prompted once', ours: true };
+    }
+  }
+}
