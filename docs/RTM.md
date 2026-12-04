@@ -109,7 +109,7 @@ table's Status column until you've seen it pass yourself.
 | `REQ-TECH-28` | `tests/req-tech-28.spec.*` — spend-vs-cap read straight after each of reserve, settle, release and a cap change returns the cap, spend, reserved and remaining that the ledger implies; after a long random sequence of operations any stored total still equals the sum of the entries | passing |
 | `REQ-TECH-29` | `tests/req-tech-29.spec.*` — a cap change taking the creator's caps over the allowance is refused, also when two changes race; lowering a cap is accepted even when the creator's total is over the allowance, and below spend it leaves remaining at zero | passing |
 | `REQ-TECH-30` | `tests/req-tech-30.spec.*` — with a creator's own database role, inserts, updates and deletes on the ledger tables are refused and another creator's rows are not readable | passing |
-| `REQ-TECH-31` | `tests/req-tech-31.spec.*` — the final file's container, codec, size, frame rate, pixel format and audio codec are as stated, and the index is at the front of the file | failing |
+| `REQ-TECH-31` | `tests/req-tech-31.spec.*` — the final file's container, codec, size, frame rate, pixel format and audio codec are as stated, and the index is at the front of the file | passing |
 | `REQ-TECH-32` | `tests/req-tech-32.spec.*` — rendering frames 10 to 24 of the sample film yields a segment of exactly 15 frames whose first frame equals a still drawn at time 10 ÷ frame rate | passing |
 | `REQ-TECH-33` | `tests/req-tech-33.spec.*` — a frame drawn first by a fresh browser equals the same frame drawn mid-run; a deliberately history-dependent fixture film fails the render | failing |
 | `REQ-TECH-34` | `tests/req-tech-34.spec.*` — the sample film rendered in three chunks and joined has the same frame count and the same decoded frames as the film rendered in one piece | failing |
@@ -119,10 +119,10 @@ table's Status column until you've seen it pass yourself.
 | `REQ-TECH-38` | `tests/req-tech-38.spec.*` — a film that fetches an outside address fails the render and names the address | failing |
 | `REQ-TECH-39` | `tests/req-tech-39.spec.*` — a draft render of the sample film has the draft size and frame rate and the same length in seconds as the final | failing |
 | `REQ-TECH-40` | `tests/req-tech-40.spec.*` — for the sample film and its word timings, every beat's first frame is within the tolerance of its narration's start; a film shifted by more fails | failing |
-| `REQ-TECH-41` | `tests/req-tech-41.spec.*` — a file written outside the work folder during a stage is absent from the next container; the stage's changed files are present | planned |
-| `REQ-TECH-42` | `tests/req-tech-42.spec.*` — inside a job's container no environment variable or file holds a database, storage or provider credential | planned |
-| `REQ-TECH-43` | `tests/req-tech-43.spec.*` — from inside the container a request to an address off the allow-list fails, the process is not root, and a run over the time limit is stopped | planned |
-| `REQ-TECH-44` | `tests/req-tech-44.spec.*` — the image file pins every version (no floating tags); two containers from the image draw an identical frame | failing |
+| `REQ-TECH-41` | `tests/req-tech-41.spec.*` — a file written outside the work folder during a stage is absent from the next container; the stage's changed files are present | passing |
+| `REQ-TECH-42` | `tests/req-tech-42.spec.*` — inside a job's container no environment variable or file holds a database, storage or provider credential | failing |
+| `REQ-TECH-43` | `tests/req-tech-43.spec.*` — from inside the container a request to an address off the allow-list fails, the process is not root, and a run over the time limit is stopped | failing |
+| `REQ-TECH-44` | `tests/req-tech-44.spec.*` — the image file pins every version (no floating tags); two containers from the image draw an identical frame | passing |
 | `REQ-TECH-45` | `tests/req-tech-45.spec.*` — a job record carries every listed field; each allowed move succeeds and a disallowed one (for example `done` to `running`) is refused by the code and by the database | failing |
 | `REQ-TECH-46` | `tests/req-tech-46.spec.*` — two workers claiming at once: one gets the job; after the holder stops renewing, the lease runs out and another worker can claim | passing |
 | `REQ-TECH-47` | `tests/req-tech-47.spec.*` — finishing a stage records the result, settles the reservation and advances the job together; a finish from a worker whose lease ran out is refused and changes nothing | passing |
@@ -130,9 +130,9 @@ table's Status column until you've seen it pass yourself.
 | `REQ-TECH-49` | `tests/req-tech-49.spec.*` — with the limit at 1, a creator's second job stays queued until the first ends, then is claimed; another creator's job is not held back; oldest is served first | failing |
 | `REQ-TECH-50` | `tests/req-tech-50.spec.*` — a manual job waits after the timeline with no lease held; approval makes the next stage claimable; discard ends it with only the timeline's spend; an autopilot job does not wait | passing |
 | `REQ-TECH-51` | `tests/req-tech-51.spec.*` — a refusal ends the job as `refused` on the first attempt, with its reason stored and nothing left against the cap | passing |
-| `REQ-TECH-52` | `tests/req-tech-52.spec.*` — the scripted stand-in satisfies the runner interface: it reports usage, and can end in each of result, failure, refusal and `ceiling_reached` | planned |
-| `REQ-TECH-53` | `tests/req-tech-53.spec.*` — the reservation for an agent stage equals the worst case computed from its ceilings and the price constants; a run reaching either ceiling stops there | planned |
-| `REQ-TECH-54` | `tests/req-tech-54.spec.*` — valid timelines pass; a timeline with no hook, two hooks, no cta, no body, a wrong beat type or a total length out of bounds is rejected | planned |
+| `REQ-TECH-52` | `tests/req-tech-52.spec.*` — the scripted stand-in satisfies the runner interface: it reports usage, and can end in each of result, failure, refusal and `ceiling_reached` | failing |
+| `REQ-TECH-53` | `tests/req-tech-53.spec.*` — the reservation for an agent stage equals the worst case computed from its ceilings and the price constants; a run reaching either ceiling stops there | failing |
+| `REQ-TECH-54` | `tests/req-tech-54.spec.*` — valid timelines pass; a timeline with no hook, two hooks, no cta, no body, a wrong beat type or a total length out of bounds is rejected | passing |
 | `REQ-TECH-55` | `tests/req-tech-55.spec.*` — a job refused budget for its next stage waits with the shortfall shown, holding no lease, slot or attempt; raising the cap, or a new month, makes it claimable again without any call by hand; ending it refunds nothing already charged | failing |
 | `REQ-TECH-56` | `tests/req-tech-56.spec.*` — a blank film, a shrunken picture, a frozen stretch, a subject outside the safe area during its beat, a missing hook caption, a wrong length and a silent track are each caught on the draft; a failing check goes to the agent and, unfixed at the round ceiling, fails the attempt | planned |
 | `REQ-TECH-57` | `tests/req-tech-57.spec.*` — a job renders full size exactly once, after its draft passed; a job whose draft never passes makes no full-size render | planned |

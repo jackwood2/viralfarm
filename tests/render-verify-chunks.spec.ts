@@ -55,7 +55,7 @@ describe('render-verify: chunk boundaries', () => {
     });
   }
 
-  it('FAULT REQ-TECH-34: join accepts chunks that do not start on the keyframe grid, and the result differs from the one-piece render', async () => {
+  it('FIXED in the fix round (was FAULT) REQ-TECH-34: join accepts chunks that do not start on the keyframe grid, and the result differs from the one-piece render', async () => {
     const c1 = { first: 0, count: 10 }, c2 = { first: 10, count: 36 };
     await render({ film: SAMPLE, ...c1, scale, fps, out: seg('c', c1) });
     await render({ film: SAMPLE, ...c2, scale, fps, out: seg('c', c2) });

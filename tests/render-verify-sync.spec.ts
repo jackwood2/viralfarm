@@ -19,7 +19,7 @@ describe('render-verify: the sync check', () => {
     expect(checkSync({ shots, beats, words: [{ w: 'x', s: 0, e: 0.2 }, { w: 'y', s: 0.4, e: 0.6 }, { w: 'z', e: 1.2 } as any], fps: 30, toleranceMs: 100 }).ok).toBe(false);
   });
 
-  it('GAP REQ-TECH-40: word timings out of order (a later word starting before an earlier one) are refused', () => {
+  it('FIXED in the fix round (was GAP) REQ-TECH-40: word timings out of order (a later word starting before an earlier one) are refused', () => {
     const words = W([['one', 0.0, 0.3], ['two', 1.5, 1.7], ['three', 1.0, 1.2]]);
     let r: any;
     try { r = checkSync({ shots, beats, words, fps: 30, toleranceMs: 100 }); } catch (e) { r = e; }
@@ -27,7 +27,7 @@ describe('render-verify: the sync check', () => {
     expect(r).toBeInstanceOf(Error);
   });
 
-  it('GAP REQ-TECH-40: word timings running past the end of the film are refused before drawing', async () => {
+  it('FIXED in the fix round (was GAP) REQ-TECH-40: word timings running past the end of the film are refused before drawing', async () => {
     const words = W([['one', 0.0, 0.3], ['two', 0.5, 0.8], ['three', 1.0, 1.2], ['four', 2.5, 3.4]]);
     const out = tmp.file('long.mp4');
     const res: any = await renderFilm({ film: '/tests/fixtures/render-verify/late-shot/film.js', draft: true, scale: 0.25, audio: makeTone(tmp.file('v.wav'), 1.9), out,
@@ -36,7 +36,7 @@ describe('render-verify: the sync check', () => {
     expect(res).toBeInstanceOf(Error);
   });
 
-  it('FAULT REQ-TECH-40: a film whose picture cuts 300 ms after the time its shot list declares passes the sync check and renders', async () => {
+  it('FIXED in the fix round (was FAULT) REQ-TECH-40: a film whose picture cuts 300 ms after the time its shot list declares passes the sync check and renders', async () => {
     // the fixture declares shot "b" at 1.0 s but its picture changes at 1.3 s; the narration of "b" starts at 1.0 s
     const words = W([['one', 0.0, 0.3], ['two', 0.5, 0.8], ['three', 1.0, 1.2]]);
     const out = tmp.file('late.mp4');

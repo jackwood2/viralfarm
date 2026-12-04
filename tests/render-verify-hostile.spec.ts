@@ -94,7 +94,7 @@ describe('render-verify: hostile films', () => {
   });
 
   // ---------- faults and gaps (expected to FAIL now) ----------
-  it('FAULT REQ-TECH-38: a film that opens a WebSocket to another address fails the render (it is let through and the connection is made)', async () => {
+  it('FIXED in the fix round (was FAULT) REQ-TECH-38: a film that opens a WebSocket to another address fails the render (it is let through and the connection is made)', async () => {
     const l = listener(47391);
     await l.ready;
     try {
@@ -143,7 +143,7 @@ describe('render-verify: hostile films', () => {
     expect(res).toBeInstanceOf(Error);
   });
 
-  it('FAULT REQ-TECH-33/34: a film whose history dependence shows only in a few frames passes the sampled check, and its chunks joined differ from the one-piece render', async () => {
+  it('FIXED in the fix round (was FAULT) REQ-TECH-33/34: a film whose history dependence shows only in a few frames passes the sampled check, and its chunks joined differ from the one-piece render', async () => {
     const voice = makeTone(tmp.file('sh.wav'), 1.5);
     const whole = tmp.file('sh_whole.mp4'), a = tmp.file('sh_a.mp4'), b = tmp.file('sh_b.mp4');
     const errs: string[] = [];

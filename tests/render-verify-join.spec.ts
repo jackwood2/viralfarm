@@ -55,7 +55,7 @@ describe('render-verify: join given bad input', () => {
     expect(Math.abs(Number(a.duration) - Number(v.duration))).toBeLessThanOrEqual(1 / 30);
   });
 
-  it('FAULT REQ-TECH-36: a segment whose file was swapped for other frames (its record kept) is joined without complaint', async () => {
+  it('FIXED in the fix round (was FAULT) REQ-TECH-36: a segment whose file was swapped for other frames (its record kept) is joined without complaint', async () => {
     // D holds frames 60..74; it is given B's record (frames 15..29). Same encoder, same size, same frame count.
     const swapped = copyWithRecord(D, B, 'swapped.mp4');
     const out = tmp.file('sw.mp4');
@@ -64,7 +64,7 @@ describe('render-verify: join given bad input', () => {
     expect(res).toBeInstanceOf(Error);
   });
 
-  it('FAULT REQ-TECH-34/36: a segment with corrupted bytes in its pictures is joined without complaint, and the film does not decode cleanly', async () => {
+  it('FIXED in the fix round (was FAULT) REQ-TECH-34/36: a segment with corrupted bytes in its pictures is joined without complaint, and the film does not decode cleanly', async () => {
     const bad = tmp.file('corrupt.mp4');
     const buf = fs.readFileSync(B);
     for (let i = Math.floor(buf.length * 0.5); i < Math.floor(buf.length * 0.5) + 400; i++) buf[i] ^= 0x5a;
