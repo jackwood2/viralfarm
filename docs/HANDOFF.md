@@ -5,66 +5,115 @@ or `RTM.md`, they win.
 
 ## ▶ Side branch `yesh/overnight-2026-12-04`: read this first if you are on it
 
-**This section describes the side branch only. `main` is as the section below it says.** Nothing
-on this branch is pushed, merged, or confirmed by Jack. Written by Yesh's Claude during the night
-of 2026-12-04; kept current as work lands.
+**This section describes the side branch only. `main` is as the section below it says.** Written
+by Yesh's Claude; last updated 2026-12-04 when the work moved from Yesh's Mac to a Linux machine.
+A fresh agent should start from `docs/HANDOVER-PROMPT.md`, which says what to read and do.
 
-**What the branch holds.** Yesh asked for the parts that need no outside account to be
-researched, specified, built and tested ahead of Saturday. It follows this repo's method:
-requirement rows first, a named test per row, Implementers build, separate Verifiers re-run and
-attack, only a Verifier sets a row to `passing`.
+**What the branch holds.** The parts of the video back end that need no outside account,
+specified, built and attacked by separate Verifiers in four phases. Nothing is deployed; nothing
+has called a real provider; no web app exists.
 
-- `docs/BUILD-PLAN.md`: the task list and the state of each part. Start there.
-- `docs/DECISIONS-PENDING.md`: **every choice made without Yesh and Jack, about fifty of them.**
-  Read it before relying on anything here. Nothing in it is final.
-- `docs/DEPLOYMENT.md`: where each part runs, what is and is not built, what must be running
-  for no job to get stuck, every configuration value and whether it is decided, and the things
-  that need lead time before the day.
-- `docs/verification/`: each Verifier's report. They are blunt and specific; several rows
-  failed more than once.
-- `docs/evidence/`: four new files (worker hosts, provider prices, Supabase, platform upload
-  limits). `docs/research/`: our own benchmark and four design notes.
-- Code: `engine/` (the launch style's engine, a sample film, the short guide: this is `A5`,
-  done as an extraction, not a copy of Yesh's films), `worker/` (the render pipeline and the
-  worker image), `lib/ledger/`, `lib/jobs/`, `lib/agent/`, `lib/host/`, `lib/pipeline/`,
-  `lib/ops/`, `supabase/migrations/`, and about 130 test files under `tests/`.
+| Part | Where | State at the handover |
+|---|---|---|
+| Engine, sample film, short guide (`A5`) | `engine/` | verified; one new fault below |
+| Render pipeline, worker image | `worker/` | verified three times; last two commits unverified |
+| Sandbox host (local Docker) | `lib/host/` | `REQ-TECH-41`–`43` passing |
+| Budget ledger | `lib/ledger/` | verified four times; `8c21c6f` unverified |
+| Jobs | `lib/jobs/` | verified four times; `8c21c6f` unverified |
+| Agent interface, per-call cost gate, scripted stand-in | `lib/agent/` | verified three times; `8c21c6f` unverified. **No real agent exists** |
+| Pipeline: one job end to end with stand-ins | `lib/pipeline/` | resumes after a crash at every stage (phase 3); phase 4 incomplete; `d09a4c1` barely tested |
+| Ops: health, job history, alerts, scheduler, cost report | `lib/ops/` | verified twice; `8c21c6f` unverified |
+| Crash-proof provider cost records (`REQ-TECH-67`, `68`) | `lib/ledger/calls.ts`, `lib/ops/reconcile.ts` | built, unverified, **not wired into `lib/pipeline`** |
 
-**`REQUIREMENTS.md` on this branch is "v1.3-proposed"**: §5.1 is new (`REQ-TECH-15`–`66`).
-No existing row's wording was changed. `RTM.md` statuses are the Verifiers'; `planned` still
-means "not proven".
+`RTM.md` at the last Verifier pass: 46 passing, 14 failing, 64 planned (134 live rows).
+`docs/BUILD-PLAN.md` has the task table; `docs/verification/` has every report.
 
-**The four open assumptions.**
-- `A5` (engine in the repo): done on this branch, in a narrower form than `A5`'s wording
-  (`DECISIONS-PENDING` 2). No LICENSE exists and nothing states the engine's terms (23).
-- `A4` (worker host): **Yesh chose Modal first, AWS EKS later, on 2026-12-04** (`DECISIONS-PENDING` 63; Jack not yet asked; no adapter yet). `docs/evidence/worker-hosts.md` has sixteen candidates;
-  `lib/host/index.ts` lists what a host must guarantee; and one measured fact bears on it: a
-  60-second final render does not finish inside the present per-job limits in software on 2
-  cores (47).
-- `A2`, `A3`: untouched.
+**Unfinished at the handover (the next work, in order).**
 
-**Things found tonight that matter for Saturday whether or not this branch is merged**
-(details and sources in `docs/DEPLOYMENT.md`):
-- Supabase's built-in mail sends only to the project's own team members, 2 an hour: the
-  customer cannot sign in by magic link until a custom SMTP sender is set up.
-- TikTok keeps posts from an unaudited app private; whether Ayrshare's approval covers us is
-  not confirmed.
-- A finished video at the present bitrate is over Supabase free's 50 MB file limit from about
-  22 seconds, and over Ayrshare's simple upload route at any length.
-- `REQ-PROD-17` and `REQ-PROD-44` conflict (26). No row says what a job blocked by budget
-  becomes (24; `REQ-TECH-55` proposes it).
+1. Commit `d09a4c1` (sampled time-only check, probes at every frame, colour draft comparison)
+   was stopped mid-run. Passing after its edits: `req-tech-33` (19/19), `req-tech-34` (5/5).
+   Edited after its last run: `req-tech-39`. **Not run after the changes:** `req-tech-56`, `57`,
+   `60`, `pipeline-verify-final`, `pipeline-verify2-sly`, `pipeline-verify2-resume` (these two
+   have never been run at all), `ops-verify-log-worker`, every `render-verify*` file.
+2. **A fault found at the stop:** in the software renderer the sample film's late frames (81,
+   90–92, 98, 100, 102, 104 at 15 fps) are drawn without the road at scale 0.5 and 0.25, and a
+   real draft of frames 90–104 is refused as `draft-mismatch` (2 of 2 runs). Cause not found;
+   likely the engine or the sample film (layers laid flat on the ground). `worker/README.md`.
+3. Verifier tests expected to need attention under decision 65 (checks catch accidents, not
+   films written to cheat): the history FAULT tests in `render-verify3-history` and the
+   order-aware one in `render-verify4-draft` are adversarial and should be re-labelled out of
+   scope; `render-verify2-time` › "history only between grid points" needs
+   `TIME_CHECK_MODE=full` or re-labelling; `render-verify4-draft` › unhashed and
+   `pipeline-verify2-sly` need rewriting (the Implementer's reasons are in the commit's
+   report, summarised in `worker/README.md`). `ledger-verify4-split` picks migrations by
+   position and fails since two newer migrations were added; it should pick by file name.
+4. Wire `REQ-TECH-67` into `lib/pipeline`. In an agent stage's run request:
+   `beforePaidCall` calls `openProviderCall(pool, {callId: intent.callId, jobId, stage, attempt:
+   claim.attempt, provider, unit: 'tokens', worstCaseMicros: intent.worstCaseMicros})` and
+   answers `{ok:false, reason:'claim lost'}` when it is refused; `onCall` calls
+   `closeProviderCall(pool, {callId, actualMicros: call.costMicros, units, providerRequestId,
+   confirmed: call.usage !== null})`; `onCallNotSent` closes the call at 0. Await all closes
+   before `finishStage` or `failAttempt`; a failed close is not fatal. The voice call opens with
+   `stage: 'voice'`, `unit: 'characters'` and its worst case, and closes with the real cost, or
+   `confirmed:false` if the send throws. `tests/req-tech-67.spec.ts` has a working example.
+5. A Verifier pass over `8c21c6f` and `d09a4c1`.
+6. Rows to amend, wording proposed by the Implementers:
+   - `REQ-TECH-33`: "A frame depends only on its time. Each chunk's keyframe-grid frames and the
+     frame after it are drawn first by a fresh browser and must equal the run's. By default
+     (`TIME_CHECK_MODE` sampled) one more fresh page also draws the chunk's last frame, its
+     first, and `TIME_CHECK_SAMPLES` − 2 frames at random, each without drawing the frames
+     before it, and each must equal the delivered frame. `full` redraws every frame. A film
+     that fails any of these fails the render. The check targets accidental state (carried
+     state, unseeded randomness, stepped simulation); a dependence confined to unsampled
+     frames, or a film written to tell checks from the run, is not guaranteed to be caught."
+   - `REQ-TECH-39`: add "compared with the full-size picture in colour, per channel, at
+     `DRAFT_MATCH_FRAMES` frames a segment; a small faint mark (under about 60 px) can pass."
+   - `REQ-TECH-56`: add "inspected at every frame of the draft (subjects, geometry), and the
+     final at every frame of the final; the final passes the same checks."
+   - `REQ-TECH-57`: add "from the files the passing check saw, with nothing of the job's
+     running in between; every file the film's page can load is in the film hash, and the page
+     is refused any file the hash leaves out."
+
+**Decisions Yesh made on 2026-12-04 (Jack not yet asked), all in `DECISIONS-PENDING.md`:**
+- 1: the hackathon's rules allow code built beforehand.
+- 51: an overshoot of the agent's spend limit is recorded and covered by a small extra in the
+  hold. **Later the same day Yesh asked for a hard limit to be investigated first.**
+- 63: worker host is Modal now, AWS EKS later. No Modal account exists yet.
+- 65: render checks catch accidents, not films written to cheat; sampled check by default.
+- 66: provider costs must survive a worker crash (built as `REQ-TECH-67`, `68`).
+- 67: the first real agent runs on Anthropic's Agent SDK in our worker, with only our tools.
+- 68: proposed change to `REQ-PROD-49`: one conversation per job, stages as save points, one
+  generic review pause. **Not built; `lib/jobs` and `lib/pipeline` follow the old row.**
+
+**Measured facts that drive the next choices.**
+- Software render of the sample on 4 cores: about 48 s of drawing per rendered second at full
+  size, plus 17 s of checks in sampled mode (70 s in full mode). A 60-second film is still about
+  an hour in one software container. A graphics card on the Mac drew a heavy frame in 0.7 s
+  against 12 s in software on 2 cores. Nothing has been measured on a Linux graphics card or
+  on Modal.
+- The development Mac ran out of memory with two agents running render tests at once.
+
+**The four open assumptions.** `A5`: done here as an extraction (2); no LICENSE (23). `A4`:
+Modal chosen by Yesh (63), no adapter. `A2`, `A3`: untouched.
+
+**Things that matter for the launch whether or not this branch is merged** (details in
+`docs/DEPLOYMENT.md`): Supabase's built-in mail reaches only the project's team (a custom SMTP
+sender or Google sign-in is needed); TikTok keeps posts from an unaudited app private; file
+size against Supabase's and the posting provider's upload limits (Yesh: lower the bitrate to
+what the platforms recommend, and pay for storage if needed); `REQ-PROD-17` and `REQ-PROD-44`
+conflict (26).
 
 **Traps on this branch.**
-- The whole test suite renders video and takes many minutes; some tests need Docker and the
-  worker image (build command in `worker/README.md`) and skip clearly without them. Some
-  Verifier tests are **meant** to fail: each is named in a report as a fault not yet fixed.
-- The test database is plain Postgres in Docker (`npm run db:up`), with a shim for Supabase's
-  roles. **No migration has ever been applied to a real Supabase project.**
-- Nothing calls a provider. The model and the voice are stand-ins. There is no real Claude
-  runner, no voice provider, no web app, no Stripe, no posting.
-- Three config values have no default and the code throws without them: `PLAN_MONTHLY_CREDITS`,
-  `FREE_TIER_CREDITS`, `MAX_CONCURRENT_JOBS`.
-- Commits on this branch are under Yesh's name only, by his instruction of 2026-12-04; the
-  earlier ones tonight carry a co-author line.
+- The suite renders video and takes hours; run one file at a time. Some Verifier tests are
+  meant to fail: each is titled FAULT and named in a report.
+- Everything was built and measured on an Apple-silicon Mac. On x86 Linux the image identity,
+  and possibly pixel-level thresholds, will differ.
+- The test database is plain Postgres with a shim for Supabase's roles. **No migration has ever
+  been applied to a real Supabase project.**
+- Three config values have no default and the code throws without them:
+  `PLAN_MONTHLY_CREDITS`, `FREE_TIER_CREDITS`, `MAX_CONCURRENT_JOBS`.
+- Commits are under Yesh's name only (his instruction); the first eighteen of the branch carry
+  a co-author line and are already pushed.
 
 ---
 

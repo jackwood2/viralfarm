@@ -68,7 +68,7 @@ Run: `npm install`, `npm run db:up` (local Postgres in Docker, port 54329), `npm
 
 Status: `todo` · `running` · `built` (Implementer's claim) · `verified` (a Verifier re-ran it; the
 row-by-row verdicts are in `RTM.md` and `docs/verification/`) · `blocked`. Updated 2026-12-04,
-late in the night; `git log` and `docs/verification/` are the record.
+at the move to another machine (`docs/HANDOVER-PROMPT.md`); `git log` and `docs/verification/` are the record.
 
 | # | Task | Role | Status |
 |---|---|---|---|
@@ -93,9 +93,13 @@ late in the night; `git log` and `docs/verification/` are the record.
 | 19 | `docs/DEPLOYMENT.md` and `HANDOFF.md` kept current | Orchestrator | running |
 | 20 | Fix rounds from the three phase-3 reports: the agent gate (`lib/agent`); the ledger, jobs and ops; the pipeline and render (the only one using Docker containers) | Implementer | done |
 | 21 | Fourth-phase verification of task 20's fixes | Verifier | done for ledger, jobs, ops, agent (28 of 35 rows pass); **incomplete for pipeline and render** (stopped by a memory shortage; `docs/verification/pipeline-render-phase4-2026-12-04.md` lists what was not run). `RTM.md`: 46 passing, 12 failing, 64 planned |
-| 22 | Fix round: phase-4 low faults in ledger, jobs, ops, agent; provider costs that survive a worker crash (`DECISIONS-PENDING` 66) | Implementer | running |
-| 23 | Fix round: sampled time-only check as the default (`DECISIONS-PENDING` 65); subject check on every draft frame; the unrun phase-4 tests. One Docker-using agent at a time: the development machine runs out of memory otherwise | Implementer | running |
+| 22 | Fix round: phase-4 low faults in ledger, jobs, ops, agent; provider costs that survive a worker crash (`DECISIONS-PENDING` 66) | Implementer | built (`8c21c6f`); not verified |
+| 23 | Fix round: sampled time-only check as the default (`DECISIONS-PENDING` 65); subject check on every draft frame; the unrun phase-4 tests. One Docker-using agent at a time: the development machine runs out of memory otherwise | Implementer | **stopped early for the move to another machine** (`d09a4c1`); `docs/HANDOFF.md` lists what was not run and one new fault |
 | 24 | Wire task 22's in-flight cost rows into `lib/pipeline` | Implementer | todo, after 22 and 23 |
+| 26 | Verifier pass over `8c21c6f` and `d09a4c1` | Verifier | todo |
+| 27 | The real agent on Anthropic's Agent SDK, a hard spending limit investigated first, and a local test mode (`DECISIONS-PENDING` 67) | Source curator, Implementer | todo; needs an API key to run |
+| 28 | `REQ-PROD-49` reworked: one conversation per job, stages as save points, a generic review pause (`DECISIONS-PENDING` 68) | Orchestrator, Implementer | blocked until Yesh and Jack confirm |
+| 29 | Render speed on a Linux graphics card and at 4, 8, 16 cores | Implementer | todo |
 | 25 | Modal host adapter (`DECISIONS-PENDING` 63; `docs/DEPLOYMENT.md`, "Getting the workers onto Modal") | Implementer | todo; needs Node 22 and Yesh's Modal account to run |
 
 Not started, and why: `REQ-TECH-01` (waits on `A2`), `REQ-TECH-06` (waits on `A3`), the account,
