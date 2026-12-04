@@ -6,7 +6,7 @@ final. To reverse one: edit its row in `REQUIREMENTS.md` first, then the code an
 
 | # | Row | The choice | Alternatives, and why they lost | State |
 |---|---|---|---|---|
-| 1 | — | Product code written before Saturday, on the side branch `yesh/overnight-2026-12-04`; `main` untouched | Waiting for Saturday (Yesh chose the branch). Whether merging it fits the hackathon's rules is not settled | **for Yesh and Jack** |
+| 1 | — | Product code written before Saturday, on the side branch `yesh/overnight-2026-12-04`; `main` untouched | Waiting for Saturday (Yesh chose the branch). Yesh, 2026-12-04: the hackathon's rules allow code built beforehand, so this is not a concern. Whether and when the branch is merged is still Yesh's and Jack's | **settled (rules); merge open** |
 | 2 | `A5` | The engine is **extracted** into `engine/`: reusable parts, a new small sample film, a new short guide. Yesh's films, voice recordings, notes and outputs are not committed, and the "shrink film" is not the committed reference | Committing `hamster/` whole, as `A5` words it (Yesh, 2026-12-04: "don't commit any personal files… only include what is needed") | proposed |
 | 3 | `REQ-TECH-16` | The ledger is append-only; taking spend back is a new offsetting entry | A `spent` counter per cap: cannot be audited | proposed |
 | 4 | `REQ-TECH-17` | What a ledger entry holds | — (open in `HANDOFF.md`) | proposed |
