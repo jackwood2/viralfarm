@@ -1,0 +1,34 @@
+body { font: 14px/1.4 system-ui, sans-serif; margin: 0; color: #222; background: #fafafa; }
+.banner { background: #7a1f1f; color: #fff; padding: 8px 16px; }
+.tag { background: #fff; color: #7a1f1f; padding: 0 6px; border-radius: 3px; font-weight: bold; margin-left: 8px; }
+.banner .muted { color: #f3d6d6; }
+.bar { display: flex; flex-wrap: wrap; gap: 24px; padding: 8px 16px; background: #eee; border-bottom: 1px solid #ccc; align-items: center; }
+main { display: flex; gap: 16px; padding: 16px; }
+nav { width: 240px; flex: none; }
+nav ul { list-style: none; padding: 0; }
+nav li { padding: 4px 6px; cursor: pointer; border-radius: 3px; }
+nav li.current { background: #dde7f3; }
+#project { flex: 1; min-width: 0; }
+.muted { color: #777; }
+.danger { color: #b00; }
+.box { padding: 8px 12px; border-radius: 4px; }
+.warn { background: #fff3cd; border: 1px solid #e0c060; }
+#conversation { padding-left: 20px; }
+#conversation li { margin: 6px 0; padding: 6px 8px; border-radius: 4px; }
+#conversation li.you { background: #e8f0fb; }
+#conversation li.agent { background: #fff; border: 1px solid #ddd; }
+#conversation pre { white-space: pre-wrap; font: inherit; margin: 4px 0 0; }
+.player { display: flex; gap: 16px; flex-wrap: wrap; }
+.frame { position: relative; width: 300px; }
+.frame video { width: 300px; height: auto; display: block; background: #000; }
+#overlay { position: absolute; left: 0; top: 0; right: 0; bottom: 0; pointer-events: none; }
+#overlay.drawing { pointer-events: auto; cursor: crosshair; outline: 2px dashed #ff0; }
+#rect { position: absolute; border: 2px solid #ff0; background: rgba(255, 255, 0, 0.15); pointer-events: none; }
+.marking label { display: block; margin: 4px 0; }
+textarea { width: 100%; box-sizing: border-box; }
+table { border-collapse: collapse; }
+td, th { border: 1px solid #ccc; padding: 2px 8px; text-align: left; }
+.team { margin: 16px; padding: 12px; border: 3px dashed #555; background: #f0f0f0; }
+.team h2 { margin-top: 0; }
+.error { position: fixed; bottom: 0; left: 0; right: 0; margin: 0; padding: 8px 16px; background: #b00; color: #fff; }
+.thumb { max-width: 80px; max-height: 80px; border: 1px solid #ccc; margin-right: 6px; }

@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ViralFarm studio (local test tool)</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header class="banner">
+  <strong>LOCAL TEST TOOL</strong> &mdash; ViralFarm studio. Not the product: no sign-in, one test customer, this machine only.
+  <span id="mode" class="tag"></span> <span id="renderer" class="muted"></span>
+</header>
+
+<section class="bar">
+  <div>Balance: <strong id="balance">&hellip;</strong> credits</div>
+  <div class="owner" title="The owner's safety limit on real spending; not part of the customer's view">
+    Owner spend so far: <strong id="spent">&hellip;</strong> of <span id="limit">&hellip;</span>
+    <span class="muted" id="spentParts"></span> <strong id="limitReached" class="danger" hidden>LIMIT REACHED: every model request is refused</strong>
+  </div>
+  <form class="addCredits" data-add-credits>
+    Add credits: <input type="number" min="1" step="1" name="credits" required> <button>Add</button>
+    <span class="muted">at most <span data-max-credits>&hellip;</span> (the spend limit)</span>
+  </form>
+</section>
+
+<main>
+  <nav>
+    <h2>Projects</h2>
+    <form id="newProject">
+      <input name="title" placeholder="title (optional)" maxlength="200"> <button>New project</button>
+    </form>
+    <ul id="projects"></ul>
+  </nav>
+
+  <section id="project" hidden>
+    <h2 id="projectTitle"></h2>
+    <p>Status: <strong id="status"></strong> <span id="statusNote" class="muted"></span></p>
+
+    <div id="paused" class="box warn" hidden>
+      <p><strong>Your credits ran out, so the work is paused and saved. Spend more?</strong></p>
+      <form class="addCredits" data-add-credits>
+        Add credits: <input type="number" min="1" step="1" name="credits" required> <button>Add</button>
+        <span class="muted">at most <span data-max-credits>&hellip;</span></span>
+      </form>
+      <button id="resume">Resume</button>
+    </div>
+    <div id="failed" class="box warn" hidden>
+      <p id="failedText"></p>
+      <button id="retry">Try again (resume)</button> <span class="muted">or send something new below</span>
+    </div>
+    <p id="refusal" class="box warn" hidden></p>
+
+    <h3>Conversation</h3>
+    <ol id="conversation"></ol>
+
+    <div id="videoArea" hidden>
+      <h3>Latest video</h3>
+      <div class="player">
+        <div class="frame">
+          <video id="video" controls preload="metadata"></video>
+          <div id="overlay" title="Drag a rectangle on the picture"><div id="rect" hidden></div></div>
+        </div>
+        <div class="marking">
+          <p class="muted">Pause on a frame, optionally drag a rectangle on it, then mark it.</p>
+          <label>Note <input id="markNote" maxlength="500"></label>
+          <label>Reference picture <select id="markRef"><option value="">none</option></select></label>
+          <label>or upload one for this mark <input type="file" id="markUpload" accept="image/png,image/jpeg,image/gif,image/webp"></label>
+          <p>Region: <span id="regionText">whole frame</span> <button type="button" id="drawRegion">draw a region</button> <button type="button" id="clearRegion">clear</button></p>
+          <button type="button" id="markGood">Mark good</button> <button type="button" id="markBad">Mark bad</button>
+          <h4>Marks to send with your notes</h4>
+          <ul id="marks"></ul>
+        </div>
+      </div>
+    </div>
+
+    <h3>Send</h3>
+    <form id="sendForm">
+      <p>
+        <label><input type="radio" name="kind" value="idea"> idea</label>
+        <label><input type="radio" name="kind" value="answer"> answer</label>
+        <label><input type="radio" name="kind" value="notes"> notes</label>
+        &nbsp;&nbsp;Want back:
+        <label><input type="radio" name="wants" value="video" checked> full video</label>
+        <label><input type="radio" name="wants" value="intermediate"> plan first</label>
+      </p>
+      <textarea name="text" rows="4" maxlength="20000" placeholder="Your idea, answer or notes"></textarea>
+      <p>Reference pictures (optional): <input type="file" name="refs" accept="image/png,image/jpeg,image/gif,image/webp" multiple></p>
+      <p><button id="sendButton">Send</button> <span id="sendNote" class="muted"></span></p>
+    </form>
+    <div id="refsShown"></div>
+
+    <h3>Stored code versions (read-only)</h3>
+    <table><thead><tr><th>Version</th><th>Time</th><th>Files</th><th>Bytes</th><th>Saved at</th></tr></thead><tbody id="versions"></tbody></table>
+  </section>
+</main>
+
+<section id="team" class="team">
+  <h2>TEAM VIEW &mdash; costs to us (never shown to a customer)</h2>
+  <button id="teamRefresh">Refresh</button>
+  <div id="teamBody"></div>
+</section>
+
+<p id="error" class="error" hidden></p>
+<script src="/app.js"></script>
+</body>
+</html>
