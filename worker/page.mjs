@@ -4,9 +4,35 @@
 //   - REQ-TECH-37: the page-ready limit, with the page's own words in the error;
 //   - REQ-TECH-36: the renderer the browser reports; in software mode it must really be SwiftShader;
 //   - a check after every frame: anything refused or thrown since the last one fails the render;
-//   - fresh(): the film in a new browser context, for frames drawn by a really fresh page (REQ-TECH-33).
+//   - fresh(): the film in a new browser context, for frames drawn by a really fresh page (REQ-TECH-33);
+//   - REQ-TECH-57: the page may not load a file of its folder that the film hash (worker/render.mjs, filmHash)
+//     leaves out (the render's own outputs, node_modules, .git): every file the page can load is in the hash.
+import path from 'node:path';
 import { openPage, filmPrefixes } from '../engine/tools/page.mjs';
 import { RenderError } from './errors.mjs';
+
+/**
+ * The names filmHash leaves out of a film's folder: the render's own outputs (videos, audio, records, temporary
+ * files; frame, part and join folders), which change while chunks are drawn, and node_modules and .git folders.
+ */
+export function isRenderOutput(name, isDir, ignoreCase = false) {
+  const n = ignoreCase ? name.toLowerCase() : name;
+  return isDir ? /\.(frames|parts|join)$/.test(n) || n === 'node_modules' || n === '.git' : /\.(mp4|wav|png\.tmp|tmp)$|\.mp4\.json(\.tmp)?$/.test(n);
+}
+
+/**
+ * True if a URL path is in the film's folder but names a file filmHash leaves out (isRenderOutput, on the file's
+ * name or any folder on the way). Compared without regard to case: a file system that ignores case would serve
+ * look.TMP from look.tmp.
+ */
+export function unhashedPath(pathname, film) {
+  let p;
+  try { p = decodeURIComponent(pathname); } catch { return true; }
+  const dir = path.posix.dirname(String(film).split('?')[0]) + '/';
+  if (!p.startsWith(dir)) return false;
+  const parts = p.slice(dir.length).split('/');
+  return parts.slice(0, -1).some((d) => isRenderOutput(d, true, true)) || isRenderOutput(parts[parts.length - 1], false, true);
+}
 
 /** A film is a module path under the repository root, as the engine page takes it: /<folder>/<file>.js */
 export function checkFilmPath(film) {
@@ -34,21 +60,30 @@ function expectedRenderer(mode) {
 export async function openFilm({ film, mode = process.env.ENGINE_BROWSER || 'chrome', timeout = 60_000, scale = 1 }) {
   checkFilmPath(film);
   const allow = allowedPrefixes(film);
-  const loaded = [], pageLog = [], thrown = [];
+  const loaded = [], pageLog = [], thrown = [], unhashed = [];
   let base = '';
   const onPage = async (page, b) => {
     base = b;
+    // before the engine's fence (a page's routes come before its context's): a file the film hash leaves out is refused
+    await page.route('**/*', (route) => {
+      let u = null;
+      try { u = new URL(route.request().url()); } catch { /* not a URL: the fence decides */ }
+      if (u && u.origin === b && unhashedPath(u.pathname, film)) { unhashed.push(u.pathname); return route.abort('blockedbyclient'); }
+      return route.fallback();
+    });
     page.on('request', (r) => { try { const u = new URL(r.url()); if (u.origin === base && u.pathname !== '/engine/index.html') loaded.push(u.pathname); } catch { /* not a URL */ } });
     page.on('pageerror', (e) => thrown.push(e.message));
     page.on('console', (m) => { if (m.type() === 'error' || m.type() === 'warning') pageLog.push(`[${m.type()}] ${m.text()}`); });
   };
   const said = () => (pageLog.length ? ` The page said: ${pageLog.slice(-5).join(' | ')}` : '');
+  const notHashed = () => new RenderError('outside-request', `the film asked for ${unhashed[0]}, a file the film's hash leaves out (the render's own outputs, node_modules and .git: worker/render.mjs, filmHash); a film may load only files that are part of it`, { blocked: [...unhashed] });
   const outside = (blocked) => new RenderError('outside-request', `the film asked for ${blocked[0]}, which is outside the job's folder and the engine (allowed: ${allow.join(', ')})${blocked.length > 1 ? `; also ${blocked.slice(1, 4).join(', ')}` : ''}`, { blocked: [...blocked] });
 
   let p;
   try {
     p = await openPage({ film, mode, timeout, onPage, scale });
   } catch (e) {
+    if (unhashed.length) throw notHashed();
     if (e && e.blocked && e.blocked.length) throw outside(e.blocked);
     const msg = String(e && e.message || e);
     if (/Timeout \d+ms exceeded/.test(msg)) throw new RenderError('page-not-ready', `the film's page was not ready within ${timeout} ms (PAGE_READY_TIMEOUT).${said()}`);
@@ -56,6 +91,7 @@ export async function openFilm({ film, mode = process.env.ENGINE_BROWSER || 'chr
   }
   const { page, blocked, close } = p;
   try {
+    if (unhashed.length) throw notHashed();
     if (blocked.length) throw outside(blocked);
     const want = expectedRenderer(mode);
     if (!p.renderer) throw new RenderError('renderer', 'the page has no WebGL renderer');
@@ -63,6 +99,7 @@ export async function openFilm({ film, mode = process.env.ENGINE_BROWSER || 'chr
     const info = await page.evaluate(() => ({ end: window.filmEnd, shots: window.shotTimes, kinds: window.shotKinds || {} }));
     let seenThrown = thrown.length;
     const check = () => {
+      if (unhashed.length) throw notHashed();
       if (blocked.length) throw outside(blocked);
       if (thrown.length > seenThrown) { const m = thrown[seenThrown]; seenThrown = thrown.length; throw new RenderError('page-error', `the page threw: ${m}`); }
     };
@@ -75,6 +112,7 @@ export async function openFilm({ film, mode = process.env.ENGINE_BROWSER || 'chr
       try {
         q = await p.fresh({ scale: sc });
       } catch (e) {
+        if (unhashed.length) throw notHashed();
         if (e && e.blocked && e.blocked.length) throw outside(e.blocked);
         const msg = String(e && e.message || e);
         if (/Timeout \d+ms exceeded/.test(msg)) throw new RenderError('page-not-ready', `a fresh page of the film was not ready within ${timeout} ms (PAGE_READY_TIMEOUT).${said()}`);

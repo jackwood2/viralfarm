@@ -26,8 +26,16 @@ export interface PipelineConfig {
   renderTimeoutMs: number;
   /** Time limit of the check stage's page probe in the container, ms. */
   probeTimeoutMs: number;
-  /** How often the probe samples the film, seconds. */
-  probeStepSeconds: number;
+  /**
+   * The probe poses every frame of the video it checks (the draft's at DRAFT_FPS, the final's at its own rate) and
+   * draws, in the hook beat, every frame of the draft and every `probeFinalDrawEvery`-th frame of the final
+   * (drawing at full size is the probe's one heavy part; 3 at 30 fps keeps the old 0.1 s and still covers odd and
+   * even final frames). PROBE_STEP_SECONDS is gone (verification phase 4, P2).
+   */
+  probeFinalDrawEvery: number;
+  /** REQ-TECH-33: the render's time-only check (worker/README.md): `sampled` (default) or `full`, and the sampled check's frames per segment. */
+  timeCheckMode: 'sampled' | 'full';
+  timeCheckSamples: number;
   /**
    * PLACEHOLDER compute prices (no evidence: the worker host is not chosen, A4). The worst case reserved for
    * one draft render and for the final render, and the rate a stage reports for the container's measured
@@ -54,7 +62,15 @@ function num(env: Record<string, string | undefined>, name: string, dflt: number
   return n;
 }
 
+function timeCheckMode(env: Record<string, string | undefined>): 'sampled' | 'full' {
+  const raw = (env.TIME_CHECK_MODE ?? '').trim();
+  if (raw === '' || raw === 'sampled') return 'sampled';
+  if (raw === 'full') return 'full';
+  throw new Error(`TIME_CHECK_MODE must be sampled or full, got "${raw}"`);
+}
+
 export function loadPipelineConfig(env: Record<string, string | undefined> = process.env): PipelineConfig {
+  if ((env.PROBE_STEP_SECONDS ?? '').trim()) throw new Error('PROBE_STEP_SECONDS is no longer a setting: the probe samples every frame of the video it checks (PROBE_FINAL_DRAW_EVERY sets how many final frames of the hook it draws)');
   return {
     maxStillSeconds: num(env, 'MAX_STILL_SECONDS', 1.0, { min: 0.01 }), // PLACEHOLDER
     draftScale: num(env, 'DRAFT_SCALE', 0.5, { min: 0.01 }),
@@ -64,8 +80,10 @@ export function loadPipelineConfig(env: Record<string, string | undefined> = pro
     finalChunkFrames: num(env, 'FINAL_CHUNK_FRAMES', 60, { whole: true, min: 1 }), // PLACEHOLDER
     renderConcurrency: num(env, 'RENDER_CONCURRENCY', 2, { whole: true, min: 1 }), // PLACEHOLDER
     renderTimeoutMs: num(env, 'RENDER_TIMEOUT_MS', 30 * 60_000, { whole: true, min: 1 }), // PLACEHOLDER
-    probeTimeoutMs: num(env, 'PROBE_TIMEOUT_MS', 5 * 60_000, { whole: true, min: 1 }), // PLACEHOLDER
-    probeStepSeconds: num(env, 'PROBE_STEP_SECONDS', 0.1, { min: 0.01 }), // PLACEHOLDER
+    probeTimeoutMs: num(env, 'PROBE_TIMEOUT_MS', 10 * 60_000, { whole: true, min: 1 }), // PLACEHOLDER
+    probeFinalDrawEvery: num(env, 'PROBE_FINAL_DRAW_EVERY', 3, { whole: true, min: 1 }), // PLACEHOLDER
+    timeCheckMode: timeCheckMode(env),
+    timeCheckSamples: num(env, 'TIME_CHECK_SAMPLES', 6, { whole: true, min: 2 }),
     draftRenderWorstCaseMicros: num(env, 'DRAFT_RENDER_WORST_CASE_MICROS', 20_000, { whole: true, min: 1 }), // PLACEHOLDER: 2 credits
     finalRenderWorstCaseMicros: num(env, 'FINAL_RENDER_WORST_CASE_MICROS', 50_000, { whole: true, min: 1 }), // PLACEHOLDER: 5 credits
     computeMicrosPerSecond: num(env, 'COMPUTE_MICROS_PER_SECOND', 100, { whole: true, min: 0 }), // PLACEHOLDER: $0.36 an hour

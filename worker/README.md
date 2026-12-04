@@ -51,53 +51,83 @@ file and no record behind.
 
 ## What each check proves, and what it does not
 
-**A frame depends only on its time (`REQ-TECH-33`).** Every render, after drawing its frames:
-1. draws again, each first by a page in a **new browser context** (no storage, no cache, nothing shared with
-   the run), and compares pixel for pixel with the run: every keyframe-grid frame inside its range (where any
-   chunking could start a chunk), the frame just after its range (drawn at the end of the run: the next chunk's
-   first frame), `TIME_CHECK_FRAMES` sampled frames (the last, then evenly back), and `TIME_CHECK_RANDOM`
-   frames picked at random between grid points from a seed drawn fresh for this render and recorded, so a film
-   cannot know which;
-2. **the order pass**: draws every frame of its range once more, **at the range's own size and from the run's
-   own address** (a film cannot tell this pass from the run by its scale, its URL or its canvas), split into
-   `TIME_CHECK_STRIDE` (4) classes: fresh page r draws the frames first + r, first + r + stride, ... latest
-   first. Each frame is compared pixel for pixel with **the run's own frame**, the picture that is delivered.
+**A frame depends only on its time (`REQ-TECH-33`).** What the check is for (Yesh, 2026-12-04): catching an
+agent's **accidental** mistakes (a film that keeps state between frames, unseeded random numbers, physics or
+particles stepped from the last call, a value eased from the last call's), **not** a film written to cheat. Render
+time matters more than defeating an adversarial film. So the default, `TIME_CHECK_MODE` `sampled`, draws a few
+frames again; `full` (the stride redraw) stays, tested, for when a stronger check is wanted.
+
+Both modes, every render, after drawing its frames (the run draws them in order, in one page):
+1. **the keyframe grid**: every keyframe-grid frame inside the range (where any chunking could start a chunk) is
+   drawn first by a page in a **new browser context** (no storage, no cache, nothing shared with the run) and
+   compared pixel for pixel with the run's frame;
+2. **the tail**: the frame just after the range (the next chunk's first frame), drawn by the run after its own
+   frames, is drawn first by a fresh page and compared. `join` rests on these two: a chunk's first frame is drawn
+   fresh, and must be what the previous chunk drew there.
+
+`sampled` (default): **one more fresh page** draws the tail first (that is check 2), then the range's **last**
+frame, `TIME_CHECK_SAMPLES` − 2 (default 4) frames **at random** among the frames between the first and the last
+that are not on the grid (from a seed drawn fresh for this render and recorded, so a film cannot know which), and
+the range's **first** frame, latest first. Each is drawn without drawing the frames before it, and compared pixel
+for pixel with **the run's own frame**, the picture that is delivered. In that page every frame after the tail is
+drawn after later frames only, a history the run never gives it.
+
+`full`: the grid and the tail as above, `TIME_CHECK_FRAMES` sampled frames (the last, then evenly back) and
+`TIME_CHECK_RANDOM` random frames, each first in its own fresh page; and **the order pass**: every frame of the
+range drawn once more, **at the range's own size and from the run's own address**, split into `TIME_CHECK_STRIDE`
+(4) classes: fresh page r draws the frames first + r, first + r + stride, ... latest first, each compared pixel
+for pixel with the run's own frame.
 
 A film's page also has no storage at all (the engine refuses it), so nothing outlives a page. `join` compares
 each chunk's last-drawn frame with the next chunk's first frame, as pictures and as decoded files, and
 `renderFilm` hashes the film's folder again after the join and refuses the film if it changed while it was drawn.
 
-What is proven, for every frame of the range, every time: its picture does not depend on any earlier frame
-having been drawn (in the order pass no earlier frame comes before it), nor on any frame fewer than
-`TIME_CHECK_STRIDE` frames away on either side (none of those comes before it either); and at every grid frame,
-at the seam, at the sampled and the random frames, a fresh page agrees with the run exactly.
+**What `sampled` catches, every time.** A film that carries anything from one call to the next in a way that
+changes the picture. In the run the tail is drawn after every frame of the range; in the sampled page it is the
+first frame drawn. So a position accumulated per call, an unseeded `Math.random`, physics stepped by the time since
+the last call, particles spawned per call, a value eased from the last call's: each differs at the tail (or, in the
+film's last chunk, at the last frame, which the page then draws first), whatever the seed picks.
+`tests/req-tech-33.spec.ts` › "sampled mode catches the ordinary accidents" has one film for each, refused at the
+first frame the page draws; and a time-only film passes.
 
-**What is not proven (the limit).** No set of passes short of drawing every frame in its own fresh page can show
-that a frame is the same after *every* possible history. A film whose frame depends on having drawn frames at
-`TIME_CHECK_STRIDE` or more frames away **on both sides** (for example: frame 16 changes if frame 12 or frame 20
-was drawn before it) looks the same in the run (12 comes first) and in the order pass (20 comes first); only
-the fresh draws catch it, which happens when a random frame lands on an affected frame (about
-`TIME_CHECK_RANDOM` in the chunk's non-grid frames; 2 in 56 for a 60-frame chunk at 30 fps). The test
-`tests/req-tech-33.spec.ts` › "LIMIT" shows it passing. Drawing every frame fresh would close it at the cost of a
-page load (the film built again) per frame. Wording suggested for `REQ-TECH-33`: "A frame depends only on its
-time. Every frame of a render is drawn a second time with no earlier frame, and no frame within
-`TIME_CHECK_STRIDE` frames, drawn before it, at the render's own size, and must be identical to the delivered
-frame; grid frames, the frame after each chunk and `TIME_CHECK_RANDOM` random frames are also drawn by a fresh
-browser. A film that fails any of these fails the render. A dependence on frames further away on both sides is
-caught only by the random frames."
+**What `sampled` does not catch.**
+- A dependence that shows **only on frames it does not draw**: for example a frame that changes only when some
+  particular earlier frame was drawn before it, with nothing showing at the tail or the last frame. It is caught
+  only if a random frame lands on an affected frame: with 4 random frames in a 60-frame final chunk (56 candidate
+  frames), a dependence that shows on k frames of the chunk is caught with probability 1 − C(56 − k, 4) / C(56, 4)
+  (k = 6: 37 %; k = 19, a third of the chunk: 82 %). `tests/req-tech-33.spec.ts` › "LIMIT of sampled mode" shows such
+  a film rendering. Drafts and finals are checked separately, each with its own seed.
+- A dependence that the tail and the sampled frames happen to reproduce (a state that returns to the same value).
+- **A film written to tell the checks from the run** (by the order in which it is asked for frames, by timing, by
+  what has been drawn in the page): out of scope by the decision above, in both modes. The Verifier's films that do
+  this (`tests/render-verify3-history.spec.ts`, `tests/render-verify4-draft.spec.ts` › order-aware) render.
 
-Cost, measured 2026-12-04 in the worker image (SwiftShader, 4 cores), the sample's frames 60 to 89 (1 s at
-30 fps, one chunk), in seconds per rendered second (`checkMs` in every record; `worker/bench/draft.mjs`):
+**What `full` adds.** Every frame is drawn a second time with no earlier frame drawn before it, so any dependence on
+earlier frames shows, on every frame; and with no frame fewer than `TIME_CHECK_STRIDE` frames away on either side
+drawn before it. That holds for a film that does not recognise the order pass; it is **not** proven "every time"
+(the earlier wording of this file was wrong): a film can look at the order it is asked for frames (latest first, in
+classes) and behave differently, and a dependence on frames `TIME_CHECK_STRIDE` or more away on both sides is caught
+only by the random frames (`tests/req-tech-33.spec.ts` › "LIMIT of full mode"). No set of passes short of drawing
+every frame in its own fresh page can show that a frame is the same after *every* possible history.
 
-| Size | Drawing | Checks before (order pass at 0.125, one draft frame) | Checks now |
+Cost, measured 2026-12-04 in the worker image (SwiftShader, 4 cores, `--cpus=4`), the sample's frames 60 to 89
+(1 s at 30 fps, one chunk; its fast move with motion blur), seconds per rendered second (`checkMs` in every
+record; `node worker/bench/draft.mjs 60 30 1 0.5` with `TIME_CHECK_MODE` set). One run each, nothing else running:
+
+| Size | Drawing | Checks, `full` (before) | Checks, `sampled` (now, default) |
 |---|---|---|---|
-| full, 30 fps | 46 to 48 | 34.0 (+71%) | 66.6 (+144%) |
-| draft 0.5, 30 fps | 16.8 | 29.5 (+176%) | 38.9 (+232%) |
+| full, 30 fps | 47.9 / 46.9 | 70.3 (+147 %) | 16.8 (+36 %) |
+| draft 0.5, 30 fps | 18.8 / 18.4 | 43.5 (+231 %) | 17.4 (+95 %) |
 
-Whole chunk, start to finish: full size 87.7 s before, 117.7 s now (+34%); draft 48.2 s before, 57.5 s now
-(+19%). The order pass now costs one more drawing of every frame at the render's own size (it was two drawings
-at an eighth of the size), and `TIME_CHECK_STRIDE` page loads per chunk; a draft also draws `DRAFT_MATCH_FRAMES`
-(4) frames at full size per chunk instead of one. Measured one run each, nothing else running.
+Whole chunk, start to finish (drawing, checks, encode): full size 123.4 s in `full`, 69.6 s in `sampled` (−44 %);
+draft 37.8 s against 64.0 s (−41 %). Frames drawn again per chunk: `full` all 30 plus the fresh ones; `sampled` 8
+(the grid frame 75, the tail 90, and 6 samples). A draft's remaining check cost is mostly its `DRAFT_MATCH_FRAMES`
+(4) frames drawn at full size. Not measured: a real final's 60-frame chunks (the sampled page's draws stay 7; the grid pages grow to 3, one per
+half second) and a real draft's 15 fps chunks.
+
+The checks' share that remains in `sampled` mode: per chunk, one fresh page per grid frame (a page load builds the
+film and draws its frame 0, then the frame), one more page for the tail and the samples, and, in a draft,
+`DRAFT_MATCH_FRAMES` (4) frames drawn at full size in one page.
 
 **Joining (`REQ-TECH-34`, `36`).** `join` refuses: records that are not version-3 segment records;
 segments drawn in another image than the joiner's own (`join` runs where the chunks were drawn);
@@ -164,18 +194,58 @@ none of these sees.
 buffers shrink. Each draft segment also draws `DRAFT_MATCH_FRAMES` (4) of its frames at full size in one fresh
 context: the segment is cut into that many equal parts and one frame is picked at random in each (from the
 render's recorded seed; `join` checks the record names those frames). Each is compared with the draft's at the
-scale of 54 × 96 blocks, two ways: the mean over the whole frame must not exceed `DRAFT_MATCH_MAX` (a picture
-drawn differently all over), and the mean over any 3 × 3 blocks (60 × 60 px at full size) must not exceed
-`DRAFT_MATCH_LOCAL_MAX` (a subject moved, added or left out: something small that hardly moves the mean). Both
-limits are at a scale of 0.5 and grow as 0.5 / scale below it. Over either, the render fails with
-`draft-mismatch`. Measured: the sample at 0.5, mean 0.5 to 1.4 and local up to 9.7; at 0.25, local up to 20; a
-film that draws differently by its drawing buffer's size, mean 11.9; a 0.35 m box moved between the draft and
-full size, local 113. What is caught every time: a difference over the whole frame or in any 60 × 60 px patch,
-on any frame of a part it covers whole (so, with 4 parts, anything lasting half a chunk); a shorter difference
-is caught with the share of its part it covers. A difference smaller than about 3 × 3 blocks and faint can pass.
+scale of 54 × 96 blocks, **in colour**: per block, the largest of the red, green and blue differences of the
+block averages (`draftDifference`; until 2026-12-04 brightness only, so a change of hue at the same brightness
+passed: verification phase 4, P3). Two measures: the mean over the whole frame must not exceed `DRAFT_MATCH_MAX`
+(a picture drawn differently all over), and the mean over any 3 × 3 blocks (60 × 60 px at full size) must not
+exceed `DRAFT_MATCH_LOCAL_MAX` (a subject moved, added, left out or recoloured: something small that hardly moves
+the mean). Both limits are at a scale of 0.5 and grow as 0.5 / scale below it. Over either, the render fails with
+`draft-mismatch`. Measured on every 15 fps frame of the sample (105 frames), the largest honest values, colour
+(brightness only in brackets):
+
+| Where | Scale | Mean (limit) | Local (limit) |
+|---|---|---|---|
+| Developer Mac, graphics card | 0.5 | 1.90 [1.49] (3) | 17.1 [14.7] (30) |
+| Developer Mac, graphics card | 0.25 | 3.89 [2.95] (6) | 32.5 [24.0] (60) |
+| Worker image, SwiftShader, 4 cores | 0.5 | 12.8 [11.2] (3) | 160.3 [141.8] (30) |
+| Worker image, SwiftShader, 4 cores | 0.25 | 13.5 [11.7] (6) | 160.4 [141.9] (60) |
+
+**Open, found 2026-12-04 and not fixed (it is in the engine or the sample film, not the check):** in SwiftShader
+the sample film's frames from about 5.4 s on (15 fps frames 81, 90 to 92, 98, 100, 102, 104) are drawn
+**without the road** at a drawing scale of 0.5 or 0.25 (the ground shows through where the asphalt is at full
+size); the other frames match as on a graphics card (local at most 22). Under brightness only, the same frames
+were over the limit too, so the colour measure did not cause it. A draft of the sample in the image is refused
+with `draft-mismatch` when a pick lands on one of them (two of two renders of frames 90 to 104). A road or any
+thin layer laid just above the ground is likely to do the same in other films: the cause (depth precision or
+draw order of coplanar layers in SwiftShader at a smaller buffer) needs a look in the engine.
+
+Earlier: a film that draws differently by its drawing buffer's size, mean 11.9; a 0.35 m box moved between the
+draft and full size, local 113. What is caught every time: a difference over the whole frame or in any 60 × 60 px
+patch, in any colour channel, on any frame of a part it covers whole (so, with 4 parts, anything lasting half a
+chunk); a shorter difference is caught with the share of its part it covers. **What passes**: a difference smaller
+than about 3 × 3 blocks and faint, in every channel: a high-contrast mark under about 21 × 21 px at 0.5 (about
+30 × 30 px at 0.25), or thin low-contrast text of any length (`tests/render-verify4-draft.spec.ts`: a black 20 px
+square, a 28 px line of grey text). Colour does not change these, since their difference is the same in every
+channel; closing them would need a finer grid and calibrated per-pixel limits, which this check does not attempt.
+
+**Frames the draft does not have (`REQ-TECH-39`, `57`).** The draft is drawn at `DRAFT_FPS` (15), the final at 30:
+the final's odd frames are never drawn in the draft, so the draft comparison never sees them. Under the decision
+above (accidents, not attackers) no heavier check is added. What looks at them: the final's own checks, run on the
+final file in the check stage (`lib/pipeline`): the picture checks (blank, unchanging, bands, frozen, length,
+sound) read every frame of the final; the page probe of the final poses **every** final frame, odd and even (the
+subject and geometry checks), and draws every `PROBE_FINAL_DRAW_EVERY` (3) of the hook beat's frames, which
+alternate odd and even (the hook-text check); and the final's own time-only checks above. What is **not** looked
+at: anything on an odd final frame that none of those checks measures (a sky drawn in another colour, say). A film
+that does that is a pure function of time written to differ where the draft does not look, an attack, which is out
+of scope.
 
 `film` is a module path under the repository root, as the engine page takes it. The film's page may load
-only `/engine/`, `/node_modules/three/` and the film's own folder (`REQ-TECH-38`).
+only `/engine/`, `/node_modules/three/` and the film's own folder (`REQ-TECH-38`), and in that folder **only files
+the film hash covers**: `filmHash` leaves out the render's own outputs (names ending `.mp4`, `.wav`, `.tmp`,
+`.png.tmp`, `.mp4.json`; folders ending `.frames`, `.parts`, `.join`) and folders named `node_modules` and `.git`,
+and the render's page (`worker/page.mjs`) and the check stage's probe refuse every such path (compared without
+regard to case), failing with `outside-request` (`REQ-TECH-57`; verification phase 4, P5). So two renders with the
+same film hash were drawn from the same loadable files.
 
 A **beat** is `{ shot, word }`: a shot name from the film's `shots` and the index, in the word timings,
 of the first word of that beat's narration. `renderFilm` refuses to start without beats and word timings
@@ -191,8 +261,10 @@ unless `skipSync: true` is passed.
 | `MIN_VIDEO_SECONDS`, `MAX_VIDEO_SECONDS` | 15, 90 | proposed, the same names and defaults as `lib/agent/timeline.ts`; inside every platform limit in `docs/evidence/platform-upload-limits.md` |
 | `FINAL_FPS` | 30 | |
 | `ENCODE_QP`, `ENCODE_THREADS` | 23, 4 | see below |
-| `TIME_CHECK_FRAMES` | 1 | sampled frames per segment drawn again fresh, on top of the grid frames and the next chunk's first (`REQ-TECH-33`) |
-| `TIME_CHECK_RANDOM`, `TIME_CHECK_STRIDE` | 2, 4 | random frames per segment drawn fresh; the order pass's classes (`REQ-TECH-33`). `TIME_CHECK_ORDER_SCALE` and `TIME_CHECK_FULL` are gone: set, they are refused |
+| `TIME_CHECK_MODE` | `sampled` | `sampled` or `full`: how a render shows its frames depend only on their time (`REQ-TECH-33`; above) |
+| `TIME_CHECK_SAMPLES` | 6 | `sampled`: frames per segment the sampled page draws: the last, the first and the rest at random (at least 2) |
+| `TIME_CHECK_FRAMES` | 1 | `full`: sampled frames per segment drawn again fresh, on top of the grid frames and the next chunk's first |
+| `TIME_CHECK_RANDOM`, `TIME_CHECK_STRIDE` | 2, 4 | `full`: random frames per segment drawn fresh; the order pass's classes. `TIME_CHECK_ORDER_SCALE` and `TIME_CHECK_FULL` are gone: set, they are refused |
 | `CUT_RATIO`, `CUT_NOISE_FLOOR`, `CONTINUOUS_CUT_RATIO`, `CONTINUOUS_WINDOW` | 1.5, 1, 3, 1 s | the shot-list guard (`REQ-TECH-40`) |
 | `DRAFT_MATCH_MAX`, `DRAFT_MATCH_LOCAL_MAX`, `DRAFT_MATCH_FRAMES` | 3, 30, 4 | the draft-against-full-size limits at scale 0.5, whole-frame mean and 3 × 3-block mean; frames compared per segment (`REQ-TECH-39`) |
 | `MIN_FRAME_WIDTH` | 64 | the smallest frame a scale may give; smaller is `bad-input` before a browser starts |

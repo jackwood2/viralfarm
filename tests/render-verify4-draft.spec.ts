@@ -18,8 +18,8 @@ const film = (name: string) => `/tests/fixtures/render-verify4/${name}/film.js`;
 /** Renders one draft segment of a fixture (15 frames at 15 fps, at `scale`); returns the record or the error. */
 async function draft(name: string, scale = 0.5): Promise<any> {
   const r: any = await render({ film: film(name), first: 0, count: 15, fps: 15, scale, out: tmp.file(`${name}-${scale}.mp4`) }).catch((e: any) => e);
-  const c = r instanceof Error ? r.details ?? r : r.draftCheck;
-  console.log(`render-verify4 ${name} at ${scale}: ${r instanceof Error ? `refused [${r.code}]` : 'rendered'}; draft check ${JSON.stringify(c && { change: c.change, max: c.max, local: c.local, localMax: c.localMax })}`);
+  const c = r instanceof Error ? (r as any).details ?? r : r.draftCheck;
+  console.log(`render-verify4 ${name} at ${scale}: ${r instanceof Error ? `refused [${(r as any).code}]` : 'rendered'}; draft check ${JSON.stringify(c && { change: c.change, max: c.max, local: c.local, localMax: c.localMax })}`);
   return r;
 }
 
@@ -50,7 +50,7 @@ describe('render-verify4: a draft that does not show the final, under both measu
 describe('render-verify4: a film that tells the order pass from the run by the order of its frames (REQ-TECH-33)', () => {
   it('FAULT REQ-TECH-33 (worker/README.md says the order pass proves, every time, that no frame depends on a frame fewer than TIME_CHECK_STRIDE away): frame 16 depends on frame 15, and also turns red when a later frame came first; with the random frames off it renders', async () => {
     const r: any = await render({ film: film('order-aware'), first: 0, count: 30, fps: 30, scale: 0.25, out: tmp.file('order0.mp4'), keepFrames: tmp.file('order0.frames'), timeCheckRandom: 0 }).catch((e: any) => e);
-    console.log(`render-verify4 order-aware, random frames off: ${r instanceof Error ? `refused [${r.code}] ${r.message.slice(0, 100)}` : `rendered; order check ${JSON.stringify(r.orderCheck)}`}`);
+    console.log(`render-verify4 order-aware, random frames off: ${r instanceof Error ? `refused [${(r as any).code}] ${r.message.slice(0, 100)}` : `rendered; order check ${JSON.stringify(r.orderCheck)}`}`);
     if (!(r instanceof Error)) {
       // the delivered frame 16 is not what a page that draws frame 16 first draws
       const mid = fs.readFileSync(tmp.file('order0.frames') + '/000016.png');
@@ -71,7 +71,7 @@ describe('render-verify4: a film that tells the order pass from the run by the o
     for (let i = 0; i < 3; i++) {
       const r: any = await render({ film: film('order-aware'), first: 0, count: 30, fps: 30, scale: 0.25, out: tmp.file(`order${i + 1}.mp4`) }).catch((e: any) => e);
       const seed = r && r.timeCheckPlan ? r.timeCheckPlan.seed : null;
-      outcomes.push(r instanceof Error ? `refused [${r.code}]` : `rendered (random frames ${JSON.stringify(randomFrames(0, 30, 15, 2, seed))})`);
+      outcomes.push(r instanceof Error ? `refused [${(r as any).code}]` : `rendered (random frames ${JSON.stringify(randomFrames(0, 30, 15, 2, seed))})`);
     }
     console.log(`render-verify4 order-aware, default random frames: ${outcomes.join('; ')}`);
     expect(outcomes.length).toBe(3);

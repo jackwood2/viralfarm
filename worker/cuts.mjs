@@ -29,6 +29,31 @@ export function blocks(page, png) {
   }, [Buffer.from(png).toString('base64'), GX, GY]);
 }
 
+/**
+ * Block-averaged colour of a PNG, decoded in the page: { r, g, b }, each GX * GY numbers, 0 to 255. The draft
+ * comparison (REQ-TECH-39) uses it: a change of hue at the same brightness is invisible to `blocks`.
+ */
+export function colourBlocks(page, png) {
+  return page.evaluate(async ([b64, GX, GY]) => {
+    const bm = await createImageBitmap(await (await fetch(`data:image/png;base64,${b64}`)).blob(), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
+    const c = new OffscreenCanvas(bm.width, bm.height), g = c.getContext('2d'); g.drawImage(bm, 0, 0);
+    const d = g.getImageData(0, 0, bm.width, bm.height).data, n = new Float64Array(GX * GY);
+    const sum = [new Float64Array(GX * GY), new Float64Array(GX * GY), new Float64Array(GX * GY)];
+    for (let y = 0; y < bm.height; y++) {
+      const by = Math.min(GY - 1, Math.floor((y * GY) / bm.height));
+      for (let x = 0; x < bm.width; x++) {
+        const i = (y * bm.width + x) * 4, k = by * GX + Math.min(GX - 1, Math.floor((x * GX) / bm.width));
+        sum[0][k] += d[i]; sum[1][k] += d[i + 1]; sum[2][k] += d[i + 2]; n[k]++;
+      }
+    }
+    const [r, gg, b] = sum.map((s) => Array.from(s, (v, k) => v / n[k]));
+    return { r, g: gg, b };
+  }, [Buffer.from(png).toString('base64'), GX, GY]);
+}
+
+/** Per block, the largest of the three channels' absolute differences between two colour block grids. */
+export const colourDiff = (a, b) => a.r.map((v, k) => Math.max(Math.abs(v - b.r[k]), Math.abs(a.g[k] - b.g[k]), Math.abs(a.b[k] - b.b[k])));
+
 /** Mean absolute difference between two block grids. */
 export const change = (a, b) => a.reduce((s, v, i) => s + Math.abs(v - b[i]), 0) / a.length;
 

@@ -153,7 +153,7 @@ describe.skipIf(!!skip)('REQ-TECH-56: the checks inside the film\'s page, in the
   afterAll(() => removePipelineContainers());
 
   /** Probes a fixture film with a defect at the draft's size (drawing the hook beat) and at full size. */
-  async function probeVariant(defect: FilmDefect | 'resize'): Promise<{ draft: ProbeResult; full: ProbeResult }> {
+  async function probeVariant(defect: FilmDefect | 'resize', draftFps = 15): Promise<{ draft: ProbeResult; full: ProbeResult }> {
     const files = defect === 'resize'
       ? new Map([['film.js', fs.readFileSync(path.join(repoRoot, 'tests/fixtures/render-verify/resize/film.js'))]])
       : new Map<string, Buffer>([
@@ -163,8 +163,9 @@ describe.skipIf(!!skip)('REQ-TECH-56: the checks inside the film\'s page, in the
     return withJobContainer(host, { jobId: `probe-${defect === 'resize' ? 'resize' : Object.keys(defect).join('-') || 'good'}`, config, signal: new AbortController().signal, log: () => {}, stage: 'check', attempt: 1 }, async (c) => {
       await c.copyIn(files);
       const t0 = Date.now();
-      const draft = await probeFilm(c, { film: '/job/film.js', scale: 0.25, step: 0.1, drawWindows: [[0, 1]], timeoutMs: 180_000 });
-      const full = await probeFilm(c, { film: '/job/film.js', scale: 1, step: 0.5, drawWindows: [], timeoutMs: 180_000 });
+      // every draft frame (15 fps), as the check stage probes a draft; at full size, two frames a second (geometry only)
+      const draft = await probeFilm(c, { film: '/job/film.js', scale: 0.25, fps: draftFps, drawWindows: [[0, 1]], timeoutMs: 180_000 });
+      const full = await probeFilm(c, { film: '/job/film.js', scale: 1, fps: 2, drawWindows: [], timeoutMs: 180_000 });
       console.log(`REQ-TECH-56 probe ${JSON.stringify(defect)}: ${draft.samples.length} + ${full.samples.length} samples in ${Date.now() - t0} ms (${draft.renderer.slice(0, 40)}…)`);
       return { draft, full };
     });
@@ -194,6 +195,19 @@ describe.skipIf(!!skip)('REQ-TECH-56: the checks inside the film\'s page, in the
     const { draft } = await probeVariant({ subjectX: 1.6 });
     const failures = checkSubjects(draft, SCENE, beats, words);
     console.log(`REQ-TECH-56 subject: ${failures.map((f) => f.message).join(' | ')}`);
+    expect(failures.length).toBeGreaterThan(0);
+    expect(failures.every((f) => f.check === 'subject' && /"you"/.test(f.message))).toBe(true);
+  });
+
+  it('subject between the old sample times: "you" leaves the frame at every time that is not a whole tenth of a second; a probe every 0.1 s saw nothing, the probe of every draft frame catches it (verification phase 4, P2)', async () => {
+    const old = await probeVariant({ awayBetween: true }, 10);
+    expect(old.draft.samples.every((s) => Math.abs(s.t * 10 - Math.round(s.t * 10)) < 1e-6)).toBe(true);
+    expect(checkSubjects(old.draft, SCENE, beats, words)).toEqual([]);
+    const { draft } = await probeVariant({ awayBetween: true });
+    // every frame of the 15 fps draft, at its own frame times n / 15
+    expect(draft.samples.map((s) => s.t)).toEqual(Array.from({ length: Math.ceil(draft.end * 15 - 1e-6) }, (_, n) => n / 15));
+    const failures = checkSubjects(draft, SCENE, beats, words);
+    console.log(`REQ-TECH-56 subject between tenths: ${failures.map((f) => f.message).join(' | ')}`);
     expect(failures.length).toBeGreaterThan(0);
     expect(failures.every((f) => f.check === 'subject' && /"you"/.test(f.message))).toBe(true);
   });
@@ -418,6 +432,24 @@ describe.skipIf(!!skip)('REQ-TECH-56: the checks inside the film\'s page, in the
       expect(rendersLogged(ctx.log, 'final')).toBe(1);
       expect(out.kind).toBe('failed');
       expect(out.kind === 'failed' && out.error).toMatch(/the final render fails the checks the draft passed: length/);
+    }, 900_000);
+
+    it('the final\'s own probe looks at every final frame, odd and even: a film whose subject leaves the frame only on odd 30 fps frames (which a 15 fps draft never has) passes the draft and fails at the final (verification phase 4, P1)', async () => {
+      let j = await savedFilmJob(store, { awayOdd: true });
+      const r = await renderRunner(stageContext({ job: j, stage: 'render', store, host, config: wiring }));
+      if (r.kind !== 'finished') throw new Error(`the draft did not render: ${JSON.stringify(r)}`);
+      j = { ...withResult(j, 'render', await store.put(stageRef(j.id, 'render', 1), r.files)), stage: 'check' };
+      const agent = new StandInAgent(defaultScripts());
+      const ctx = stageContext({ job: j, stage: 'check', store, host, config: wiring, agent, agentConfig: agentTestConfig(1) });
+      const out = await checkRunner(ctx);
+      console.log(`REQ-TECH-56 odd final frames: ${out.kind === 'failed' ? out.error : out.kind}`);
+      expect(agent.count('check')).toBe(0);                                       // the draft passed
+      expect(rendersLogged(ctx.log, 'final')).toBe(1);
+      expect(out.kind).toBe('failed');
+      expect(out.kind === 'failed' && out.error).toMatch(/the final render fails the checks the draft passed: subject: .*"you", which at t = [\d.]+ s/);
+      // the moment named is an odd 30 fps frame
+      const t = Number((out.kind === 'failed' && out.error.match(/which at t = ([\d.]+) s/)?.[1]) || NaN);
+      expect(Math.round(t * 30) % 2).toBe(1);
     }, 900_000);
   });
 });

@@ -75,7 +75,7 @@ export const TIMELINE_SECONDS = 3;
 export const SCENE = { beats: [{ shot: 'hook', subjects: ['you'] }, { shot: 'chase', subjects: ['you'] }, { shot: 'ask', subjects: ['you'] }] };
 
 /** A planted defect (tests/fixtures/pipeline/good/film.js explains each). */
-export type FilmDefect = { hook?: false; subjectX?: number; endShift?: number; freezeFrom?: number; shrinkAt?: number };
+export type FilmDefect = { hook?: false; subjectX?: number; awayBetween?: true; awayOdd?: true; endShift?: number; freezeFrom?: number; shrinkAt?: number };
 
 export const GOOD_FILM_JS = fs.readFileSync(path.join(repoRoot, 'tests/fixtures/pipeline/good/film.js'), 'utf8');
 

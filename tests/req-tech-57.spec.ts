@@ -7,10 +7,14 @@
 // (FINAL_SCALE 0.25) to keep the file quick: what is tested is how many final renders are made and when, which the
 // scale does not change; tests/req-tech-60.spec.ts makes the one full-size final. Skipped without Docker.
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
 import { render as renderRunner, check as checkRunner, stageRef, jsonFile, type CheckRecord } from '../lib/pipeline';
+import { render as workerRender } from '../worker/index.mjs';
+import { unhashedPath } from '../worker/page.mjs';
 import {
   pipelineSkipReason, removePipelineContainers, countingHost, pipelineTestConfig, agentTestConfig, StandInAgent, defaultScripts, savedFilmJob,
-  stageContext, tempStore, withResult, rendersLogged, filmWrites, ROUND,
+  stageContext, tempStore, withResult, rendersLogged, filmWrites, ROUND, repoRoot,
 } from './helpers/pipeline';
 
 const skip = pipelineSkipReason();
@@ -84,4 +88,47 @@ describe.skipIf(!!skip)('REQ-TECH-57: one full-size render, only after the draft
     expect(rendersLogged(ctx.log, 'final')).toBe(0);
     expect(ctx.log.events.some((e) => e.message === 'render started' && e.kind === 'final')).toBe(false);
   }, 900_000);
+});
+
+// "The draft and the final are drawn from the same film files": the film hash that proves it must cover every file
+// the film's page can load. filmHash leaves out the render's own outputs (videos, audio, records, temporary files,
+// frame and part folders) and node_modules and .git; the render's page (worker/page.mjs) and the check stage's
+// probe (lib/pipeline/probe.ts) refuse every such file (verification phase 4, P5). Local browser, no Docker.
+describe('REQ-TECH-57: every file the film\'s page can load is in the film hash', () => {
+  const dir = path.join(repoRoot, 'tmp', `tech57-unhashed-${process.pid}`);
+  afterAll(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  it('which URL paths are refused: the names filmHash leaves out, in the film\'s folder, in any case', () => {
+    const film = '/job/film.js';
+    for (const p of ['/job/look.tmp', '/job/LOOK.TMP', '/job/node_modules/look.js', '/job/.git/HEAD', '/job/out/draft.mp4', '/job/out/draft.mp4.json', '/job/a.parts/x.png', '/job/voice.wav', '/job/%6Eode_modules/x.js']) {
+      expect(unhashedPath(p, film), p).toBe(true);
+    }
+    for (const p of ['/job/film.js', '/job/words.json', '/job/look.js', '/job/sub/look.js', '/engine/x.tmp', '/node_modules/three/build/three.module.js']) {
+      expect(unhashedPath(p, film), p).toBe(false);
+    }
+  });
+
+  it('a film that loads a file the hash leaves out is refused by the render, naming the file', async () => {
+    for (const variant of ['tmp', 'module'] as const) {
+      const d = path.join(dir, variant);
+      fs.mkdirSync(path.join(d, 'node_modules'), { recursive: true });
+      fs.writeFileSync(path.join(d, 'node_modules', 'look.js'), "export const SKY = '#2f7fd6';\n");
+      fs.writeFileSync(path.join(d, 'look.tmp'), '#cfe9f7\n');
+      fs.writeFileSync(path.join(d, 'film.js'), `// test fixture (REQ-TECH-57): loads ${variant === 'tmp' ? 'look.tmp' : 'node_modules/look.js'}
+${variant === 'module' ? "import { SKY } from './node_modules/look.js';\n" : "const SKY = '#2f7fd6';\n"}export async function build(E) {
+  const tint = ${variant === 'tmp' ? "(await (await fetch(new URL('./look.tmp', import.meta.url))).text()).trim()" : "'#cfe9f7'"};
+  const scene = new E.THREE.Scene();
+  scene.add(E.skyDome([[-1, tint], [1, SKY]]));
+  const cam = E.camera(40);
+  function pose(t) { E.look(cam, E.V(0, 1.5 + 0.1 * t, 8), E.V(0, 1.5, 0), 40); return { scene, camera: cam, mb: 1 }; }
+  return { end: 1, shots: [[0, 'one']], pose };
+}
+`);
+      const film = `/tmp/tech57-unhashed-${process.pid}/${variant}/film.js`;
+      const e: any = await workerRender({ film, first: 0, count: 2, scale: 0.25, out: path.join(dir, `${variant}.mp4`) }).catch((x: any) => x);
+      expect(e).toBeInstanceOf(Error);
+      expect(e.code).toBe('outside-request');
+      expect(e.message).toMatch(variant === 'tmp' ? /look\.tmp, a file the film's hash leaves out/ : /node_modules\/look\.js, a file the film's hash leaves out/);
+    }
+  }, 120_000);
 });

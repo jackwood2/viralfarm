@@ -7,7 +7,7 @@
 // the full-size composition. The second half of the row (the check stage, then one final render) belongs to the
 // job pipeline and REQ-PROD-55 and is not tested here.
 import { describe, it, expect, afterAll } from 'vitest';
-import { renderFilm, render, filmInfo, filmFrames, config, blocks, change, draftMatchFrames, localChange } from '../worker/index.mjs';
+import { renderFilm, render, filmInfo, filmFrames, config, blocks, change, draftMatchFrames, localChange, draftDifference } from '../worker/index.mjs';
 import { openPage, still, diffPngs } from '../engine/tools/page.mjs';
 import { SAMPLE, SAMPLE_BEATS, sampleWords, tempDir, makeTone, probeJson, fixtureFilm } from './helpers/worker-media';
 
@@ -82,7 +82,7 @@ describe('REQ-TECH-39 the draft render', () => {
     console.log(`REQ-TECH-39 sample draft check: ${JSON.stringify(ok.draftCheck)}`);
     const e: any = await render({ film: fixtureFilm('reads-backing-size'), first: 0, count: 15, scale: 0.5, fps: 30, out: tmp.file('rb.mp4') }).catch((x: any) => x);
     expect(e.code).toBe('draft-mismatch');
-    expect(e.message).toMatch(/is not the picture drawn at full size \(mean difference of 54 x 96 blocks [0-9.]+ of 255, more than 3/);
+    expect(e.message).toMatch(/is not the picture drawn at full size \(mean colour difference of 54 x 96 blocks, the largest channel's, [0-9.]+ of 255, more than 3/);
   });
 
   it('the compared frames: one in each of DRAFT_MATCH_FRAMES equal parts of the segment, so a difference covering any whole part is always seen', () => {
@@ -111,7 +111,26 @@ describe('REQ-TECH-39 the draft render', () => {
   it('a small subject drawn in one place in the draft and elsewhere at full size is refused (the local measure), every time', async () => {
     const e: any = await render({ film: '/tests/fixtures/render-verify3/draft-moves-subject/film.js', first: 0, count: 15, fps: 15, scale: 0.5, out: tmp.file('mv.mp4') }).catch((x: any) => x);
     expect(e.code).toBe('draft-mismatch');
-    expect(e.message).toMatch(/around block \(\d+, \d+\).*mean difference over 3 x 3 blocks [0-9.]+ of 255, more than 30/);
+    expect(e.message).toMatch(/around block \(\d+, \d+\).*mean colour difference over 3 x 3 blocks, the largest channel's, [0-9.]+ of 255, more than 30/);
+  });
+
+  it('the comparison is in colour: a panel grey in the draft and orange at full size, at the same brightness, is refused (verification phase 4, P3)', async () => {
+    const film = '/tests/fixtures/render-verify4/colour-only/film.js';
+    const e: any = await render({ film, first: 0, count: 15, fps: 15, scale: 0.5, out: tmp.file('hue.mp4') }).catch((x: any) => x);
+    expect(e).toBeInstanceOf(Error);
+    expect(e.code).toBe('draft-mismatch');
+    // brightness alone does not see it; the colour measure does
+    const p = await openPage({ film, scale: 0.5 }), q = await openPage({ film, scale: 1 });
+    try {
+      await p.page.evaluate(() => (window as any).renderAt({ t: 0.2 })); await q.page.evaluate(() => (window as any).renderAt({ t: 0.2 }));
+      const a = await still(p.page), b = await still(q.page);
+      const A = await blocks(q.page, a), B = await blocks(q.page, b);
+      const c = await draftDifference(q.page, a, b);
+      console.log(`REQ-TECH-39 hue only: brightness mean ${change(A, B).toFixed(2)} local ${localChange(A, B).value.toFixed(2)}; colour mean ${c.change.toFixed(2)} local ${c.local.toFixed(2)}`);
+      expect(change(A, B)).toBeLessThan(3);
+      expect(localChange(A, B).value).toBeLessThan(30);
+      expect(c.change).toBeGreaterThan(3);
+    } finally { await p.close(); await q.close(); }
   });
 
   it('DRAFT_SCALE and DRAFT_FPS are read from the environment', () => {

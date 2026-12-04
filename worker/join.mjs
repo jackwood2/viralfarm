@@ -14,7 +14,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { RenderError } from './errors.mjs';
-import { readRecord, recordPath, parseArgs, runCommand, checkedFrames, randomFrames, draftMatchFrames, firstFrameMd5 } from './render.mjs';
+import { readRecord, recordPath, parseArgs, runCommand, checkedFrames, sampledFrames, randomFrames, draftMatchFrames, firstFrameMd5 } from './render.mjs';
 import { imageIdentity } from './identity.mjs';
 import { config } from './config.mjs';
 import { run, probe, durationOf, topLevelBoxes, sha256File, decodeProblems, editLists } from './ffmpeg.mjs';
@@ -45,18 +45,23 @@ export async function join({ segments, audio, out, lengthBounds = null, expectFr
   // claiming another image (or a made-up one) is refused
   const own = imageIdentity();
   for (const s of segs) if (s.rec.image !== own) throw new RenderError('join-mismatch', `${path.basename(s.file)} says it was drawn in image "${s.rec.image}", not this one ("${own}"); chunks are joined where they were drawn`);
-  // the record shows every check its plan requires, each passed: the keyframe grid, the tail, the sampled and
-  // the random frames (from its recorded seed), and the order check over every frame
+  // the record shows every check its plan requires, each passed: the keyframe grid and the tail; in full mode the
+  // sampled and the random frames (from its recorded seed) and the order check over every frame; in sampled mode
+  // the sampled check's frames (from its recorded seed). A record with no mode is a full-mode one (older records)
   for (const s of segs) {
-    const r = s.rec, plan = r.timeCheckPlan || {};
-    const need = [...checkedFrames(r.first, r.count, plan.sampled, r.gop, r.filmFrames).frames, ...randomFrames(r.first, r.count, r.gop, plan.random, plan.seed || '0')];
+    const r = s.rec, plan = r.timeCheckPlan || {}, full = (plan.mode ?? 'full') === 'full';
+    if (!full && plan.mode !== 'sampled') throw new RenderError('join-mismatch', `${path.basename(s.file)}'s record names an unknown time-check mode; render it again`);
+    const need = full
+      ? [...checkedFrames(r.first, r.count, plan.sampled, r.gop, r.filmFrames).frames, ...randomFrames(r.first, r.count, r.gop, plan.random, plan.seed || '0')]
+      : [...checkedFrames(r.first, r.count, 0, r.gop, r.filmFrames).frames, ...sampledFrames(r.first, r.count, r.gop, Number.isInteger(plan.samples) && plan.samples >= 2 ? plan.samples : Infinity, plan.seed || '0')];
     const done = new Map((r.timeCheck || []).map((x) => [x.frame, x.differing]));
     const missing = [...new Set(need)].filter((n) => done.get(n) !== 0);
-    // the order pass at the segment's own size; a draft compared with full size at the frames its seed names
+    // the order pass at the segment's own size (full mode); a draft compared with full size at the frames its seed names
     const order = r.orderCheck, draft = r.draftCheck;
+    const orderOk = full ? !!order && order.frames === r.count && order.differing === 0 && order.scale === r.scale && order.stride >= 1 : true;
     const draftFrames = r.scale < 1 ? draftMatchFrames(r.first, r.count, config().DRAFT_MATCH_FRAMES, plan.seed || '0') : [];
     const draftOk = r.scale >= 1 || (draft && Array.isArray(draft.frames) && JSON.stringify(draft.frames.map((x) => x.frame)) === JSON.stringify(draftFrames));
-    if (missing.length || !order || order.frames !== r.count || order.differing !== 0 || order.scale !== r.scale || !(order.stride >= 1) || !draftOk) {
+    if (missing.length || !orderOk || !draftOk) {
       throw new RenderError('join-mismatch', `${path.basename(s.file)}'s record does not show the time checks its plan requires${missing.length ? ` (frames ${missing.join(', ')})` : ''}; render it again`);
     }
   }

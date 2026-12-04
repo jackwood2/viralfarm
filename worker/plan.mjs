@@ -75,12 +75,12 @@ async function pool(tasks, n) {
  * chunkFrames (default two seconds of frames), concurrency (browsers at once, default 1), beats and words
  * (for the sync check; required unless skipSync), keepSegments, lengthBounds ({ min, max } seconds;
  * default MIN_VIDEO_SECONDS..MAX_VIDEO_SECONDS), and render()'s mode, pageReadyTimeout, frameTimeout,
- * timeCheckFrames, log.
+ * timeCheckFrames, timeCheckRandom, timeCheckMode, timeCheckSamples, log.
  */
 export async function renderFilm(opts = {}) {
   const c = config();
   const { film, audio, out, draft = false, beats, words, skipSync = false, keepSegments = false, concurrency = 1, mode,
-    pageReadyTimeout = c.PAGE_READY_TIMEOUT, frameTimeout, timeCheckFrames, timeCheckRandom, log = null } = opts;
+    pageReadyTimeout = c.PAGE_READY_TIMEOUT, frameTimeout, timeCheckFrames, timeCheckRandom, timeCheckMode, timeCheckSamples, log = null } = opts;
   const fps = opts.fps ?? (draft ? c.DRAFT_FPS : c.FINAL_FPS);
   const scale = opts.scale ?? (draft ? c.DRAFT_SCALE : 1);
   const chunkFrames = opts.chunkFrames ?? 2 * fps;
@@ -124,7 +124,7 @@ export async function renderFilm(opts = {}) {
   try {
     const segmentRecords = await pool(chunks.map((ch, i) => () => {
       if (log) log(`chunk ${i + 1}/${chunks.length}: frames ${ch.first} to ${ch.first + ch.count - 1}`);
-      return render({ film, ...ch, scale, fps, out: segments[i], mode, pageReadyTimeout, frameTimeout, timeCheckFrames, timeCheckRandom, inputs, filmHash: hash });
+      return render({ film, ...ch, scale, fps, out: segments[i], mode, pageReadyTimeout, frameTimeout, timeCheckFrames, timeCheckRandom, timeCheckMode, timeCheckSamples, inputs, filmHash: hash });
     }), concurrency);
 
     // 3. joined, with the audio
@@ -151,7 +151,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       film: a.film, audio: a.audio, out: a.out, draft: !!a.draft, scale: num(a.scale), fps: num(a.fps), chunkFrames: num(a.chunkFrames),
       concurrency: num(a.concurrency) ?? 1, beats: json(a.beats), words: json(a.words), skipSync: !!a.skipSync, keepSegments: !!a.keepSegments,
       pageReadyTimeout: num(a.pageReadyTimeout), frameTimeout: num(a.frameTimeout), timeCheckFrames: num(a.timeCheckFrames),
-      timeCheckRandom: num(a.timeCheckRandom),
+      timeCheckRandom: num(a.timeCheckRandom), timeCheckMode: a.timeCheckMode, timeCheckSamples: num(a.timeCheckSamples),
       lengthBounds: a.minSeconds !== undefined || a.maxSeconds !== undefined
         ? { min: Number(a.minSeconds ?? config().MIN_VIDEO_SECONDS), max: Number(a.maxSeconds ?? config().MAX_VIDEO_SECONDS) } : undefined,
       log: a.verbose ? (s) => process.stderr.write(s + '\n') : null,

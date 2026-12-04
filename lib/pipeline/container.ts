@@ -107,6 +107,7 @@ export async function renderInContainer(
   const env = {
     MIN_VIDEO_SECONDS: String(config.timelineBounds.minSeconds), MAX_VIDEO_SECONDS: String(config.timelineBounds.maxSeconds),
     DRAFT_SCALE: String(config.draftScale), DRAFT_FPS: String(config.draftFps),
+    TIME_CHECK_MODE: config.timeCheckMode, TIME_CHECK_SAMPLES: String(config.timeCheckSamples),
   };
   opts.log({ level: 'info', component: 'pipeline.render', ...opts.ctx, message: 'render started', kind: opts.kind, scale: opts.kind === 'draft' ? config.draftScale : config.finalScale });
   const r = await c.run(args, { timeoutMs: config.renderTimeoutMs, cwd: '/app', env });

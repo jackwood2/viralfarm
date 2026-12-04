@@ -11,7 +11,7 @@
 // The render fails, leaving no segment and no record behind, if the page is not ready in time or a frame
 // is not captured in time (REQ-TECH-37), if the page asks for anything outside the film's folder and the
 // engine (REQ-TECH-38), or if a frame drawn again by a fresh browser differs from the same frame drawn
-// mid-run (REQ-TECH-33).
+// mid-run (REQ-TECH-33; TIME_CHECK_MODE sampled, the default, or full: worker/README.md).
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,8 +19,8 @@ import crypto from 'node:crypto';
 import { still, diffPngs, repoRoot } from '../engine/tools/page.mjs';
 import { config } from './config.mjs';
 import { RenderError } from './errors.mjs';
-import { openFilm, checkFilmPath } from './page.mjs';
-import { blocks, change } from './cuts.mjs';
+import { openFilm, checkFilmPath, isRenderOutput } from './page.mjs';
+import { colourBlocks, colourDiff } from './cuts.mjs';
 import { run, encodeFrames, ffmpegVersion, probe, pictTypes, sizeFor, gopFor, sha256File, decodeProblems } from './ffmpeg.mjs';
 import { imageIdentity } from './identity.mjs';
 
@@ -108,6 +108,19 @@ export function randomFrames(first, count, gop, r, seed) {
 }
 
 /**
+ * Sampled mode (REQ-TECH-33, TIME_CHECK_MODE sampled): the segment's frames that one fresh page draws after the
+ * tail, latest first: the last frame, `samples - 2` frames picked at random from `seed` among the frames strictly
+ * between the first and the last that are not on the keyframe grid (those have pages of their own), and the first.
+ */
+export function sampledFrames(first, count, gop, samples, seed) {
+  const last = first + count - 1, out = new Set([last, first]), pool = [];
+  for (let n = first + 1; n < last; n++) if (n % gop !== 0) pool.push(n);
+  const next = seeded(seed + 's');
+  for (let i = 0; i < samples - 2 && pool.length; i++) out.add(pool.splice(Math.floor(next() * pool.length), 1)[0]);
+  return [...out].sort((x, y) => y - x);
+}
+
+/**
  * The frames a draft compares with the full-size picture (REQ-TECH-39): the segment cut into `k` equal parts (as
  * equal as whole frames allow), one frame picked at random in each from `seed`. A difference that covers any whole
  * part is always caught; a shorter one with the share of its part it covers.
@@ -119,6 +132,18 @@ export function draftMatchFrames(first, count, k, seed) {
     out.push(lo + Math.min(hi - lo, Math.floor(next() * (hi - lo + 1))));
   }
   return out;
+}
+
+/**
+ * The draft comparison's two measures of a draft frame against the same frame at full size (REQ-TECH-39), in
+ * colour: per 20 px block (54 x 96), the largest of the red, green and blue differences of the block averages;
+ * `change` is its mean over the frame, `local` the largest mean over any 3 x 3 blocks, at `at`. (Until 2026-12-04
+ * brightness only: a change of hue alone passed. Verification phase 4, P3.)
+ */
+export async function draftDifference(page, a, b) {
+  const d = colourDiff(await colourBlocks(page, a), await colourBlocks(page, b));
+  const loc = localChange(d, d.map(() => 0));
+  return { change: d.reduce((s, v) => s + v, 0) / d.length, local: loc.value, at: loc.at };
 }
 
 /** The largest mean, over any 3 x 3 neighbouring blocks of a 54 x 96 grid, of the two grids' difference, and where. */
@@ -146,8 +171,9 @@ export function filmHash(film, inputs = null) {
   const h = crypto.createHash('sha256'), files = [];
   let bytes = 0;
   // the render's own outputs (videos, records, frame and part folders) are not the film, and change while chunks
-  // are drawn, so they are left out
-  const output = (name, dir) => (dir ? /\.(frames|parts|join)$/.test(name) || name === 'node_modules' || name === '.git' : /\.(mp4|wav|png\.tmp|tmp)$|\.mp4\.json(\.tmp)?$/.test(name));
+  // are drawn, so they are left out, with node_modules and .git; the film's page is refused every such file
+  // (worker/page.mjs, unhashedPath), so the hash covers every file the page can load (REQ-TECH-57)
+  const output = (name, dir) => isRenderOutput(name, dir);
   const walk = (d) => {
     for (const name of fs.readdirSync(d).sort()) {
       const f = path.join(d, name), st = fs.statSync(f);
@@ -184,7 +210,8 @@ export async function render(opts) {
   const {
     film, first, count, scale = 1, fps = c.FINAL_FPS, out, mode = process.env.ENGINE_BROWSER || 'chrome',
     pageReadyTimeout = c.PAGE_READY_TIMEOUT, frameTimeout = c.FRAME_TIMEOUT, timeCheckFrames = c.TIME_CHECK_FRAMES,
-    timeCheckRandom = c.TIME_CHECK_RANDOM, inputs = null, keepFrames = null, log = null,
+    timeCheckRandom = c.TIME_CHECK_RANDOM, timeCheckMode = c.TIME_CHECK_MODE, timeCheckSamples = c.TIME_CHECK_SAMPLES,
+    inputs = null, keepFrames = null, log = null,
   } = opts || {};
   if (!isWhole(first) || first < 0) throw new RenderError('bad-input', `first must be a whole frame number of 0 or more, not ${first}`);
   if (!isWhole(count) || count < 1) throw new RenderError('bad-input', `count must be a whole number of frames, at least 1, not ${count}`);
@@ -192,6 +219,8 @@ export async function render(opts) {
   if (!(typeof scale === 'number' && scale > 0 && scale <= 1)) throw new RenderError('bad-input', `scale must be in (0, 1], not ${scale}`);
   if (sizeFor(scale).width < c.MIN_FRAME_WIDTH) throw new RenderError('bad-input', `scale ${scale} gives a frame ${sizeFor(scale).width} x ${sizeFor(scale).height}; the smallest allowed is ${c.MIN_FRAME_WIDTH} pixels wide (MIN_FRAME_WIDTH), a scale of at least ${(c.MIN_FRAME_WIDTH / 1080).toFixed(4)}`);
   if (!isWhole(timeCheckFrames) || timeCheckFrames < 1) throw new RenderError('bad-input', `timeCheckFrames must be at least 1 (the check of REQ-TECH-33 cannot be switched off), not ${timeCheckFrames}`);
+  if (timeCheckMode !== 'sampled' && timeCheckMode !== 'full') throw new RenderError('bad-input', `timeCheckMode must be sampled or full, not ${timeCheckMode}`);
+  if (!isWhole(timeCheckSamples) || timeCheckSamples < 2) throw new RenderError('bad-input', `timeCheckSamples must be a whole number of at least 2 (the first and the last frame), not ${timeCheckSamples}`);
   if (!isWhole(timeCheckRandom) || timeCheckRandom < 0) throw new RenderError('bad-input', `timeCheckRandom must be a whole number, 0 or more, not ${timeCheckRandom}`);
   if (!out || !/\.mp4$/.test(out)) throw new RenderError('bad-input', `out must be a .mp4 path, not ${out}`);
   checkFilmPath(film);
@@ -216,9 +245,14 @@ export async function render(opts) {
     if (first + count > filmN) throw new RenderError('bad-input', `frame ${first + count - 1} (t = ${((first + count - 1) / fps).toFixed(3)} s) is past the film's end (${p.end} s, ${filmN} frames at ${fps} fps)`);
     const gop = gopFor(fps);
     const seed = crypto.randomBytes(4).toString('hex');
-    const { frames: fixedChecks, tail } = checkedFrames(first, count, timeCheckFrames, gop, filmN);
-    const randomChecks = randomFrames(first, count, gop, timeCheckRandom, seed).filter((n) => !fixedChecks.includes(n));
-    const checks = [...fixedChecks, ...randomChecks].sort((x, y) => y - x);
+    const full = timeCheckMode === 'full';
+    // full: the grid, the tail, the sampled and the random frames, each first in its own fresh page; sampled: the
+    // grid frames each in their own page, and the tail and the sampled frames in one more (below)
+    const { frames: fixedChecks, tail } = checkedFrames(first, count, full ? timeCheckFrames : 0, gop, filmN);
+    const randomChecks = full ? randomFrames(first, count, gop, timeCheckRandom, seed).filter((n) => !fixedChecks.includes(n)) : [];
+    const ownPage = [...fixedChecks, ...randomChecks].filter((n) => full || n !== tail).sort((x, y) => y - x);
+    const sampled = full ? [] : [...(tail !== null ? [tail] : []), ...sampledFrames(first, count, gop, timeCheckSamples, seed)];
+    const checks = [...new Set([...ownPage, ...sampled])];
     const midRun = new Map();
     let head = null;
     const t0 = Date.now();
@@ -236,16 +270,34 @@ export async function render(opts) {
 
     // REQ-TECH-33 (1): each checked frame drawn again, first, by a page in a new browser context (no storage,
     // no history); it must be identical to the same frame drawn mid-run
-    const why = (n) => (n === tail ? 'tail' : n % gop === 0 ? 'keyframe grid' : randomChecks.includes(n) ? 'random' : 'sample');
+    const why = (n) => (n === tail ? 'tail' : full ? (n % gop === 0 ? 'keyframe grid' : randomChecks.includes(n) ? 'random' : 'sample')
+      : sampled.includes(n) ? (n === first ? 'first' : n === first + count - 1 ? 'last' : 'random') : 'keyframe grid');
     const fail = (n, d, how) => new RenderError('time-dependence', `frame ${n} ${how} differs from the same frame drawn mid-run in ${d.differing} pixels (box ${JSON.stringify(d.box)}, largest difference ${d.maxDelta} of 255): the film carries state from frame to frame, so a frame does not depend only on its time${n === tail ? ' (the next chunk would start with a different picture)' : n % gop === 0 ? ' (a chunk starting here would differ from the film drawn in one piece)' : ''}`, { frame: n, ...d });
     const timeCheck = [];
-    for (const n of checks) {
+    for (const n of ownPage) {
       const q = await freshPage();
       const again = await drawFrame(q, n, fps, frameTimeout);
       const d = await compare(q, midRun.get(n), again);
       await closeFresh(q);
       timeCheck.push({ frame: n, differing: d.differing, why: why(n) });
       if (d.differing) throw fail(n, d, 'drawn by a fresh browser');
+    }
+
+    // REQ-TECH-33, sampled mode: one more fresh page draws the tail (first in the page, so a fresh draw, as the next
+    // chunk draws it), then the segment's last frame, the random frames and its first frame, latest first, each
+    // without drawing the frames before it, and compares each with the run's own frame (the delivered picture).
+    // Every frame after the tail is drawn after later frames only, a history the run never gives it: a film that
+    // carries anything from one call to the next shows it here
+    if (sampled.length) {
+      const q = await freshPage();
+      try {
+        for (const [i, n] of sampled.entries()) {
+          const again = await drawFrame(q, n, fps, frameTimeout);
+          const d = await compare(q, n === tail ? midRun.get(n) : fs.readFileSync(pngOf(n)), again);
+          timeCheck.push({ frame: n, differing: d.differing, why: why(n) });
+          if (d.differing) throw fail(n, d, i === 0 ? 'drawn by a fresh browser' : `drawn by a fresh browser after ${sampled.slice(0, i).join(', ')} (the sampled check)`);
+        }
+      } finally { await closeFresh(q); }
     }
 
     // REQ-TECH-33 (2), the order pass: every frame of the segment drawn again with another history, at the run's
@@ -257,7 +309,7 @@ export async function render(opts) {
     // looks both ways, within that distance, shows too).
     const stride = Math.max(1, Math.min(count, c.TIME_CHECK_STRIDE));
     const all = Array.from({ length: count }, (_, i) => first + i);
-    for (let r = 0; r < stride; r++) {
+    for (let r = 0; full && r < stride; r++) {
       const q = await freshPage();
       for (const n of all.filter((x) => (x - first) % stride === r).reverse()) {
         const again = await drawFrame(q, n, fps, frameTimeout);
@@ -266,12 +318,13 @@ export async function render(opts) {
       }
       await closeFresh(q);
     }
-    const orderCheck = { frames: count, scale, stride, differing: 0 };
+    const orderCheck = full ? { frames: count, scale, stride, differing: 0 } : null;
 
     // REQ-TECH-39: a draft must show what the final shows. DRAFT_MATCH_FRAMES of its frames, one picked at random
     // in each of that many equal parts of the segment, drawn at full size by one fresh page and compared at the
-    // scale of 54 x 96 blocks, two ways: the mean over the whole frame (a picture drawn differently all over), and
-    // the largest mean over any 3 x 3 blocks (60 x 60 pixels at full size: a subject moved, added or left out)
+    // scale of 54 x 96 blocks, in colour (each block's largest channel difference: draftDifference), two ways: the
+    // mean over the whole frame (a picture drawn differently all over), and the largest mean over any 3 x 3 blocks
+    // (60 x 60 pixels at full size: a subject moved, added, left out or recoloured)
     let draftCheck = null;
     if (scale < 1) {
       const picks = draftMatchFrames(first, count, c.DRAFT_MATCH_FRAMES, seed);
@@ -286,12 +339,12 @@ export async function render(opts) {
       try {
         for (const n of picks) {
           const full = await drawFrame(q, n, fps, frameTimeout);
-          const a = await blocks(q.page, fs.readFileSync(pngOf(n))), b = await blocks(q.page, full);
-          const m = change(a, b), loc = localChange(a, b);
+          const { change: m, local, at } = await draftDifference(q.page, fs.readFileSync(pngOf(n)), full);
+          const loc = { value: local, at };
           compared.push({ frame: n, change: Math.round(m * 100) / 100, local: Math.round(loc.value * 100) / 100, at: loc.at });
           const rec = { frames: compared, frame: n, change: Math.round(m * 100) / 100, max, local: Math.round(loc.value * 100) / 100, localMax };
-          if (m > max) throw new RenderError('draft-mismatch', `frame ${n} drawn at scale ${scale} is not the picture drawn at full size (mean difference of 54 x 96 blocks ${m.toFixed(2)} of 255, more than ${max}: DRAFT_MATCH_MAX at this scale): the film draws something different at a different drawing size, so its draft cannot stand for its final`, rec);
-          if (loc.value > localMax) throw new RenderError('draft-mismatch', `frame ${n} drawn at scale ${scale} is not the picture drawn at full size around block (${loc.at[0]}, ${loc.at[1]}) of 54 x 96, about (${loc.at[0] * 20}, ${loc.at[1] * 20}) px at full size (mean difference over 3 x 3 blocks ${loc.value.toFixed(2)} of 255, more than ${localMax}: DRAFT_MATCH_LOCAL_MAX at this scale): something is drawn in a different place, or only at one size, so the draft cannot stand for the final`, rec);
+          if (m > max) throw new RenderError('draft-mismatch', `frame ${n} drawn at scale ${scale} is not the picture drawn at full size (mean colour difference of 54 x 96 blocks, the largest channel's, ${m.toFixed(2)} of 255, more than ${max}: DRAFT_MATCH_MAX at this scale): the film draws something different at a different drawing size, so its draft cannot stand for its final`, rec);
+          if (loc.value > localMax) throw new RenderError('draft-mismatch', `frame ${n} drawn at scale ${scale} is not the picture drawn at full size around block (${loc.at[0]}, ${loc.at[1]}) of 54 x 96, about (${loc.at[0] * 20}, ${loc.at[1] * 20}) px at full size (mean colour difference over 3 x 3 blocks, the largest channel's, ${loc.value.toFixed(2)} of 255, more than ${localMax}: DRAFT_MATCH_LOCAL_MAX at this scale): something is drawn in a different place, or only at one size, so the draft cannot stand for the final`, rec);
         }
       } finally { await closeFresh(q); }
       const worst = (k) => Math.max(...compared.map((x) => x[k]));
@@ -333,7 +386,7 @@ export async function render(opts) {
       sha256: sha256File(outAbs),
       head: { frame: first, png: sha256(head), decoded: headDecoded },
       tail: tail === null ? null : { frame: tail, png: sha256(midRun.get(tail)), decoded: tailDecoded },
-      timeCheckPlan: { sampled: timeCheckFrames, random: timeCheckRandom, seed, stride },
+      timeCheckPlan: full ? { mode: 'full', sampled: timeCheckFrames, random: timeCheckRandom, seed, stride } : { mode: 'sampled', samples: timeCheckSamples, seed },
       timeCheck, orderCheck, draftCheck, loaded: [...new Set(loaded)].sort(), blocked: [...blocked],
       file: path.basename(outAbs), drawMsPerFrame: Math.round(drawMs), checkMs, totalMs: Date.now() - started,
     };
@@ -384,7 +437,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     const a = parseArgs(process.argv.slice(2), ['verbose']);
     return render({
       film: a.film, first: num(a.first), count: num(a.count), scale: num(a.scale) ?? 1, fps: num(a.fps), out: a.out,
-      keepFrames: a.keepFrames ?? null, timeCheckFrames: num(a.timeCheckFrames), timeCheckRandom: num(a.timeCheckRandom), pageReadyTimeout: num(a.pageReadyTimeout),
+      keepFrames: a.keepFrames ?? null, timeCheckFrames: num(a.timeCheckFrames), timeCheckRandom: num(a.timeCheckRandom),
+      timeCheckMode: a.timeCheckMode, timeCheckSamples: num(a.timeCheckSamples), pageReadyTimeout: num(a.pageReadyTimeout),
       frameTimeout: num(a.frameTimeout), log: a.verbose ? (s) => process.stderr.write(s + '\n') : null,
     });
   });

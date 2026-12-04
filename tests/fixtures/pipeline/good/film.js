@@ -9,6 +9,10 @@
 //   { "subjectX": 9 }          "you" stands 9 m to the side: outside the safe area (or out of frame)
 //   { "endShift": -1 }         the film is a second shorter than the timeline
 //   { "freezeFrom": 0.4 }      from this time on, every frame is the frame at this time (a frozen picture)
+//   { "awayBetween": true }    "you" stands 9 m to the side at every time that is not a whole number of tenths of
+//                              a second: on two draft frames in three, and at none of the times a 0.1 s probe used
+//   { "awayOdd": true }        "you" stands 9 m to the side on odd 30 fps frames (kept 0.15 s from every cut, so the
+//                              cut guard still sees clean cuts): frames a 15 fps draft never has
 //   { "shrinkAt": 0.5 }        drawn at this scale (the page's address says it), the canvases are laid out at half
 //                              their width: the picture does not fill the captured frame (at that size only)
 export async function build(E) {
@@ -40,7 +44,9 @@ export async function build(E) {
     const t = frozen(t0), k = shotAt(t);
     domes.forEach((d, i) => { d.visible = i === k; });
     me.visible = true;
-    me.position.set(fx.subjectX ?? 0, 0, 0);
+    const tenth = Math.abs(t0 * 10 - Math.round(t0 * 10)) < 1e-6;
+    const n30 = Math.round(t0 * 30), odd = !!fx.awayOdd && Math.abs(t0 * 30 - n30) < 1e-6 && n30 % 2 === 1 && !starts.some((s) => Math.abs(t0 - s) < 0.15);
+    me.position.set((fx.awayBetween && !tenth) || odd ? 9 : fx.subjectX ?? 0, 0, 0);
     me.rotation.set(0, Math.PI / 2, 0);
     E.pose(me, E.runPose((t * 4) / 2.4));
     // a different angle per shot, the camera always drifting

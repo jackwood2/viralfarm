@@ -11,6 +11,16 @@ const CHOICES = {
   //                              time and nothing lost where edit lists are honoured; the file then has edit
   //                              lists, which Instagram's and YouTube's upload guidance asks not to have
   AUDIO_START: ['trim-priming-silent-start', 'late-21ms', 'edit-list'],
+  // REQ-TECH-33: how a render proves its frames depend only on their time (worker/README.md, "What each check
+  // proves"). The checks are there to catch an agent's accidental mistakes (state kept between frames, unseeded
+  // random numbers, stepped physics), not a film written to cheat (Yesh, 2026-12-04: render time matters more):
+  //   sampled  (default) every keyframe-grid frame drawn first by its own fresh page, as before; and one more fresh
+  //            page draws the frame after the segment, the segment's last frame, TIME_CHECK_SAMPLES - 2 frames at
+  //            random (from the render's recorded seed) and its first frame, latest first, each compared exactly
+  //            with the run's own frame
+  //   full     the stride redraw: every frame of the segment drawn again (TIME_CHECK_STRIDE pages, latest first),
+  //            plus TIME_CHECK_FRAMES sampled and TIME_CHECK_RANDOM random frames each by its own fresh page
+  TIME_CHECK_MODE: ['sampled', 'full'],
 };
 
 const DEFAULTS = {
@@ -38,17 +48,25 @@ const DEFAULTS = {
   // core count, so chunks joined decode exactly like the film encoded in one piece (REQ-TECH-34).
   ENCODE_QP: 23,
   ENCODE_THREADS: 4,
-  // REQ-TECH-33 (worker/render.mjs, "What each check proves" in worker/README.md). Drawn again, each by a page in
-  // a new browser context, and compared pixel for pixel with the run: every keyframe-grid frame and the frame
-  // after the segment (always), TIME_CHECK_FRAMES sampled frames (the last, then evenly back), and
+  // REQ-TECH-33, TIME_CHECK_MODE full (worker/render.mjs, "What each check proves" in worker/README.md). Drawn
+  // again, each by a page in a new browser context, and compared pixel for pixel with the run: every keyframe-grid
+  // frame and the frame after the segment (always), TIME_CHECK_FRAMES sampled frames (the last, then evenly back), and
   // TIME_CHECK_RANDOM frames picked at random between grid points (the seed, drawn fresh for every render, is
   // recorded). And the order pass: every frame of the segment drawn again at the run's own size, in
   // TIME_CHECK_STRIDE fresh pages (page r draws the frames r, r + stride, ... of the segment, latest first), and
   // compared with the run's own frames. A two-sided history reaching fewer than TIME_CHECK_STRIDE frames is
-  // caught every time; one reaching further is caught only by the fresh draws above.
+  // caught every time, unless the film recognises the order pass itself (an attack, out of scope; README); one
+  // reaching further is caught only by the fresh draws above. In sampled mode only the grid and tail frames of
+  // this list are drawn, and TIME_CHECK_SAMPLES (below) takes the place of the rest.
   TIME_CHECK_FRAMES: 1,
   TIME_CHECK_RANDOM: 2,
   TIME_CHECK_STRIDE: 4,
+  // The sampled mode's frames per segment, the first and last included (at least 2). Each costs one drawing at the
+  // segment's own size; 6 is a tenth of a 60-frame final chunk, a fifth of a 30-frame draft chunk. An accident that
+  // carries state shows on every frame after the first one drawn, so one frame catches it; 4 random frames also
+  // catch one that shows on only a share of the segment, with a probability that grows with that share (a third of a
+  // 60-frame chunk: 82 %; worker/README.md).
+  TIME_CHECK_SAMPLES: 6,
   // REQ-TECH-39: a draft also draws DRAFT_MATCH_FRAMES of its frames (one at random in each of that many equal
   // parts of the segment) at full size in one fresh context, and compares each with the draft's at the scale of
   // 54 x 96 blocks: the mean block difference must not exceed DRAFT_MATCH_MAX, and the mean over any 3 x 3 blocks
@@ -78,7 +96,7 @@ const DEFAULTS = {
 export function config() {
   // settings that no longer exist: set, they would be a check someone believes is running
   for (const gone of ['TIME_CHECK_ORDER_SCALE', 'TIME_CHECK_FULL']) {
-    if ((process.env[gone] || '').trim()) throw new Error(`config: ${gone} is no longer a setting: the order pass is always at the segment's own size (TIME_CHECK_STRIDE; worker/README.md)`);
+    if ((process.env[gone] || '').trim()) throw new Error(`config: ${gone} is no longer a setting: the order pass is always at the segment's own size (TIME_CHECK_STRIDE), and it runs when TIME_CHECK_MODE is full (worker/README.md)`);
   }
   const out = {};
   for (const [name, allowed] of Object.entries(CHOICES)) {
@@ -98,6 +116,7 @@ export function config() {
   for (const k of ['DRAFT_FPS', 'FINAL_FPS', 'ENCODE_THREADS', 'TIME_CHECK_FRAMES', 'TIME_CHECK_STRIDE', 'DRAFT_MATCH_FRAMES']) {
     if (!Number.isInteger(out[k]) || out[k] < 1) throw new Error(`config: ${k} must be a whole number of at least 1, not ${out[k]}`);
   }
+  if (!Number.isInteger(out.TIME_CHECK_SAMPLES) || out.TIME_CHECK_SAMPLES < 2) throw new Error(`config: TIME_CHECK_SAMPLES must be a whole number of at least 2 (the first and the last frame), not ${out.TIME_CHECK_SAMPLES}`);
   if (out.MIN_VIDEO_SECONDS > out.MAX_VIDEO_SECONDS) throw new Error('config: MIN_VIDEO_SECONDS is above MAX_VIDEO_SECONDS');
   return out;
 }

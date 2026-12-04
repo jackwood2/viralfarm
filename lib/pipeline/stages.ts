@@ -259,7 +259,7 @@ export interface CheckRecord {
   finalChecks: CheckFailure[];
 }
 
-type DraftRecord = { renderer: string; filmHash?: string };
+type DraftRecord = { renderer: string; filmHash?: string; fps?: number };
 
 /**
  * The check stage (REQ-TECH-56, 57). Each round runs in a fresh container started for it, fed only the film's
@@ -299,7 +299,10 @@ export const check: StageRunner = async (ctx) => {
     return combineCosts([...agent, ctx.costs[computeSlot]], 'check:agent+render-compute') ?? NO_COST;
   };
   const hook = beatSpans(inputs.beats, inputs.words, Infinity)[inputs.tl.findIndex((b) => b.type === 'hook')];
-  const probeArgs = (c: JobContainer) => ({ film: filmUrl(c), step: ctx.config.probeStepSeconds, timeoutMs: ctx.config.probeTimeoutMs });
+  // the probe poses every frame of the video it checks (REQ-TECH-56): the draft's frames at the draft's rate, the
+  // final's at the final's (odd and even 30 fps frames alike: verification phase 4, P1, P2)
+  const probeArgs = (c: JobContainer) => ({ film: filmUrl(c), timeoutMs: ctx.config.probeTimeoutMs });
+  const rateOf = (rec: { fps?: unknown }, fallback: number) => (typeof rec.fps === 'number' && rec.fps > 0 ? rec.fps : fallback);
   const filmFiles = (): FileSet => new Map([...film, ...pick(inputs.files, ['timeline.json', 'beats.json', 'words.json', 'voice.wav'])]);
   const roundOpts = { jobId: ctx.job.id, config: ctx.config, signal: ctx.signal, log: ctx.log, stage: ctx.stage, attempt: ctx.attempt, hostStage: 'render' };
 
@@ -331,8 +334,9 @@ export const check: StageRunner = async (ctx) => {
           draftFile = again.file;
           draftRecord = again.record;
         }
-        const probe = await probeFilm(c, { ...probeArgs(c), scale: ctx.config.draftScale, drawWindows: [[0, hook.to]] });
-        const atFinal = ctx.config.finalScale === ctx.config.draftScale ? probe : await probeFilm(c, { ...probeArgs(c), scale: ctx.config.finalScale, drawWindows: [] });
+        const draftFps = rateOf(draftRecord, ctx.config.draftFps);
+        const probe = await probeFilm(c, { ...probeArgs(c), scale: ctx.config.draftScale, fps: draftFps, drawWindows: [[0, hook.to]] });
+        const atFinal = ctx.config.finalScale === ctx.config.draftScale ? probe : await probeFilm(c, { ...probeArgs(c), scale: ctx.config.finalScale, fps: draftFps, drawWindows: [] });
         const report: CheckReport = await runChecks({ draftFile, probe, timeline: inputs.tl, scene: inputs.scene, beats: inputs.beats, words: inputs.words, maxStillSeconds: ctx.config.maxStillSeconds });
         const failures = [...report.failures, ...(atFinal === probe ? [] : checkGeometry(atFinal).map((f) => ({ ...f, message: `${f.message} (at the final's size)` })))];
         record.rounds.push({ round, ok: failures.length === 0, failures });
@@ -354,7 +358,7 @@ export const check: StageRunner = async (ctx) => {
         record.finalFilm = final.record.filmHash ?? null;
         record.finalRenderer = final.record.renderer;
         // 3. the final checked as the draft was: every check, on its file and on a probe of its film at its own size
-        const finalProbe: ProbeResult = await probeFilm(c, { ...probeArgs(c), scale: ctx.config.finalScale, drawWindows: [[0, hook.to]] });
+        const finalProbe: ProbeResult = await probeFilm(c, { ...probeArgs(c), scale: ctx.config.finalScale, fps: rateOf(final.record, 30), drawWindows: [[0, hook.to]], drawEvery: ctx.config.probeFinalDrawEvery });
         const finalReport = await runChecks({ draftFile: final.file, probe: finalProbe, timeline: inputs.tl, scene: inputs.scene, beats: inputs.beats, words: inputs.words, maxStillSeconds: ctx.config.maxStillSeconds });
         record.finalChecks = finalReport.failures.map((f) => ({ ...f, message: f.message.replace(/^the draft\b/, 'the final') }));
         ctx.log({ level: record.finalChecks.length ? 'warn' : 'info', component: 'pipeline.check', ...ids(ctx), message: record.finalChecks.length ? 'final failed the checks' : 'final passed the checks', failed: record.finalChecks.map((f) => f.check).join(',') || undefined });
