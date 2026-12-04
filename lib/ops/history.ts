@@ -1,6 +1,7 @@
 // The job history (REQ-TECH-62): every stage, attempt (its claim and its end), cost, reservation,
-// ledger entry and alert of one job, with the job's creation and end and each alert's delivery
-// attempts, merged into one list in the order they happened. Built by ops_private.job_history (the
+// ledger entry and alert of one job, and each approval, discard and wait for budget (from job_events,
+// which a trigger on jobs writes), with the job's creation and end and each alert's delivery attempts,
+// merged into one list in the order they happened. Built by ops_private.job_history (the
 // ops migration), which only the database's owner can call: a creator's session can neither call it
 // nor read the internal tables it reads. For the team only; it carries workers' raw error text.
 //
@@ -17,8 +18,17 @@ export type HistoryEvent =
   | Base<'attempt_claimed', { attemptId: number; stage: string; attempt: number; fence: number; worker: string }>
   | Base<'cost', {
       costId: number; stage: string | null; attempt: number | null; provider: string; unit: string; unitsUsed: number;
-      costMicros: number; borneBy: 'cap' | 'viralfarm'; operationKey: string | null; callId: string | null;
+      costMicros: number; borneBy: 'cap' | 'viralfarm';
+      /** How much of costMicros was charged to the cap, and how much ViralFarm bore (REQ-TECH-24). */
+      chargedMicros: number; viralfarmMicros: number;
+      operationKey: string | null; callId: string | null;
     }>
+  | Base<'approved', { approvedTimelineRef: string }>
+  | Base<'discarded', { of: 'timeline' | 'waiting_for_budget'; stage: string }>
+  | Base<'budget_wait_started' | 'budget_wait_changed', {
+      stage: string; requestedCredits: number; shortfallCredits: number; capCredits: number; periodStart: string;
+    }>
+  | Base<'budget_wait_ended', { stage: string; how: 'claimed' | 'discarded' | 'failed' | 'fits' }>
   | Base<'ledger_entry', {
       entryId: number; entryKind: 'spend' | 'release'; stage: string; credits: number; providerCostMicros: number;
       periodStart: string; offsetsEntryId: number | null; reservationId: number | null; operationKey: string;

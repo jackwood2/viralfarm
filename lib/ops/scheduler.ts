@@ -9,6 +9,14 @@
 // (docs/evidence/supabase.md 6.4, 6.6, 6.7); the cost is one connection held open, in a transaction,
 // for each task while it runs, so the pool needs room for those plus what the tasks themselves use.
 //
+// That room is checked when the scheduler is made (the phase-3 Verifier found that on a pool of 3 the
+// three real tasks each took a connection for their lock and waited for ever for another, writing
+// nothing): every task says how many connections its work holds at once (`connections`, default 1), and
+// the pool must allow, for all tasks running side by side, each one's lock plus its work, and one more
+// for the heartbeat of a run that timed out while still holding its own. A smaller pool is refused with
+// an error naming both numbers. The pool must be the scheduler's own: other users of the same pool take
+// connections this check cannot count.
+//
 // Time is injected (`clock`): tests pass a clock whose sleep moves time on at once, so nothing sleeps
 // for minutes. The heartbeat's times are the clock's.
 import { randomUUID } from 'node:crypto';
@@ -30,6 +38,8 @@ export interface ScheduledTask {
   run: () => Promise<TaskSummary | void>;
   /** Longer than this and the run is recorded as failed. Default OpsConfig.taskTimeoutSeconds. */
   timeoutSeconds?: number;
+  /** How many of the pool's connections the work holds at once, at most (default 1). */
+  connections?: number;
 }
 
 export interface SchedulerClock {
@@ -102,13 +112,36 @@ export function errorText(e: unknown): string {
   return `${name}: ${safe}`.slice(0, 300);
 }
 
+/** Connections the scheduler needs for these tasks: each one's lock and work, plus one heartbeat. */
+export function poolNeeded(tasks: Pick<ScheduledTask, 'connections'>[]): number {
+  return tasks.reduce((n, t) => n + 1 + (t.connections ?? 1), 0) + 1;
+}
+
+/** The pool's size: pg.Pool keeps it as options.max (10 when not given). */
+function poolMax(db: pg.Pool): number {
+  const max = (db as unknown as { options?: { max?: unknown } }).options?.max;
+  return typeof max === 'number' && Number.isFinite(max) && max > 0 ? max : 10;
+}
+
 export function createScheduler(db: pg.Pool, tasks: ScheduledTask[], options: SchedulerOptions): Scheduler {
   const names = new Set<string>();
   for (const t of tasks) {
     if (!TASK_NAME.test(t.name)) throw new Error(`task name "${t.name}" must be lower case letters, digits and underscores`);
     if (names.has(t.name)) throw new Error(`task "${t.name}" is registered twice`);
     if (!Number.isFinite(t.intervalSeconds) || t.intervalSeconds <= 0) throw new Error(`task "${t.name}" needs an interval above zero`);
+    if (t.connections !== undefined && (!Number.isSafeInteger(t.connections) || t.connections < 1)) {
+      throw new Error(`task "${t.name}" needs a whole number of connections, at least 1`);
+    }
     names.add(t.name);
+  }
+  const needed = poolNeeded(tasks);
+  const max = poolMax(db);
+  if (max < needed) {
+    throw new Error(
+      `the scheduler needs ${needed} database connections to run its ${tasks.length} task(s) side by side ` +
+        `(each task's lock and its work, and one for a timed-out run's heartbeat), but its pool has ${max}: ` +
+        `give the scheduler its own pool with max of at least ${needed}`,
+    );
   }
   const clock = options.clock ?? realClock;
   const id = options.schedulerId ?? `scheduler-${randomUUID().slice(0, 8)}`;
@@ -254,6 +287,7 @@ export function opsTasks(
       name: 'expire_leases',
       intervalSeconds: ops.intervals.expire_leases,
       run: async () => {
+        // One connection at a time: each job in its own short transaction.
         const r = await expireLeases(db, {}, jobs);
         return { requeued: r.requeued.length, failed: r.failed.length, woken: r.woken.length };
       },
@@ -269,6 +303,8 @@ export function opsTasks(
     {
       name: 'deliver_alerts',
       intervalSeconds: ops.intervals.deliver_alerts,
+      // deliverAlerts holds its own lock connection and records each attempt on another.
+      connections: 2,
       run: async () => {
         const r = await deliverAlerts(db, { webhookUrl, fetch: options.fetch, config: ops, log: options.log });
         return { ...r };

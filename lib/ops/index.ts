@@ -9,12 +9,13 @@ export {
   PLACEHOLDER_ALERT_RETRY_BASE_SECONDS,
   PLACEHOLDER_ALERT_RETRY_MAX_SECONDS,
   PLACEHOLDER_ALERT_DELIVERY_BATCH,
+  PLACEHOLDER_ALERT_BLOCKING_ATTEMPTS,
   PLACEHOLDER_EXPIRE_LEASES_INTERVAL_SECONDS,
   PLACEHOLDER_SWEEP_STALE_JOBS_INTERVAL_SECONDS,
   PLACEHOLDER_DELIVER_ALERTS_INTERVAL_SECONDS,
   PLACEHOLDER_TASK_TIMEOUT_SECONDS,
 } from './config';
-export { createLogger, MESSAGE_MAX, type Log, type LogLevel, type LogFields, type Logger, type LoggerOptions, type Literal } from './log';
+export { createLogger, createEventLog, MESSAGE_MAX, type Log, type LogLevel, type LogFields, type Logger, type LoggerOptions, type Literal, type LogEvent, type EventLog } from './log';
 export { health, type HealthReport, type HealthOptions, type FailureShare, type TaskHealth } from './health';
 export { jobHistory, type JobHistory, type HistoryEvent, type HistoryEventKind } from './history';
 export { costReport, type CostReport, type CostFigures, type StageCost, type FinishedJobsSummary } from './costs';
@@ -25,6 +26,7 @@ export {
   opsTasks,
   realClock,
   errorText,
+  poolNeeded,
   type Scheduler,
   type ScheduledTask,
   type SchedulerClock,

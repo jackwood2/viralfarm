@@ -205,4 +205,60 @@ describe('REQ-TECH-22 a replay reports the reservation as it really is', () => {
     }
     expect(await checkStoredTotals(t.pool)).toEqual([]);
   });
+
+  // Phase-3 Verifier's F5: settling a released key again wrote another settle_after_release alert each time.
+  describe('settling a released key again changes nothing the second time', () => {
+    async function releasedKey() {
+      const { channelIds } = await makeCreator(t.pool, { manualCap: 100 });
+      const key = 'op-' + randomUUID();
+      await reserve(t.pool, { channelId: channelIds[0], capKind: 'manual', worstCaseCostMicros: usd(20), operationKey: key });
+      await release(t.pool, { operationKey: key });
+      const alerts = async () =>
+        (await t.pool.query(`select count(*)::int as n from alerts where operation_key = $1 and kind = 'settle_after_release'`, [key])).rows[0].n as number;
+      const costs = async () => (await t.pool.query(`select call_id, borne_by from cost_log where operation_key = $1 order by id`, [key])).rows;
+      return { key, alerts, costs };
+    }
+    const costLog = (callId?: string) => ({ provider: 'llm', unit: 'tokens', unitsUsed: 1, ...(callId ? { callId } : {}) });
+
+    it('the same call reported three times: one cost row, one alert', async () => {
+      const { key, alerts, costs } = await releasedKey();
+      for (let i = 0; i < 3; i++) {
+        const r = await settle(t.pool, { operationKey: key, actualCostMicros: usd(4), costLog: costLog('call-1') });
+        expect(r).toMatchObject({ outcome: 'not_charged', costLogged: i === 0 });
+      }
+      expect(await costs()).toEqual([{ call_id: 'call-1', borne_by: 'viralfarm' }]);
+      expect(await alerts()).toBe(1);
+    });
+
+    it('without a call identity, or without a cost at all, only the first settle writes anything', async () => {
+      for (const withCost of [true, false]) {
+        const { key, alerts, costs } = await releasedKey();
+        for (let i = 0; i < 3; i++) {
+          const r = await settle(t.pool, { operationKey: key, actualCostMicros: usd(4), ...(withCost ? { costLog: costLog() } : {}) });
+          expect(r).toMatchObject({ outcome: 'not_charged', costLogged: withCost && i === 0 });
+        }
+        expect((await costs()).length).toBe(withCost ? 1 : 0);
+        expect(await alerts()).toBe(1);
+      }
+    });
+
+    it('a different call identity is a second real run: its cost is logged and alerted once', async () => {
+      const { key, alerts, costs } = await releasedKey();
+      for (const id of ['call-1', 'call-2', 'call-2', 'call-1']) {
+        await settle(t.pool, { operationKey: key, actualCostMicros: usd(4), costLog: costLog(id) });
+      }
+      expect((await costs()).map((r) => r.call_id)).toEqual(['call-1', 'call-2']);
+      expect(await alerts()).toBe(2);
+    });
+
+    it('the same report from 10 connections at once: one cost row, one alert', async () => {
+      const { key, alerts, costs } = await releasedKey();
+      await allAtOnce(10, async (_i, ready) => {
+        await ready;
+        return settle(t.pool, { operationKey: key, actualCostMicros: usd(4), costLog: costLog() });
+      });
+      expect((await costs()).length).toBe(1);
+      expect(await alerts()).toBe(1);
+    });
+  });
 });

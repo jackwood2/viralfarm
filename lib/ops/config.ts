@@ -16,6 +16,12 @@ export interface OpsConfig {
   alertRetryMaxSeconds: number;
   /** REQ-TECH-63: alerts posted per run at most. */
   alertDeliveryBatch: number;
+  /**
+   * REQ-TECH-63: an undelivered alert holds back the alerts written after it (so they arrive in order)
+   * only until it has failed this many times; after that it is set aside, tried again on its own
+   * back-off, and the later alerts go out.
+   */
+  alertBlockingAttempts: number;
   /** REQ-TECH-64: each scheduled task's interval, in seconds. */
   intervals: { expire_leases: number; sweep_stale_jobs: number; deliver_alerts: number };
   /** REQ-TECH-64: a run taking longer than this is recorded as failed (the task is not restarted until it ends). */
@@ -29,6 +35,8 @@ export const PLACEHOLDER_ALERT_DELIVERY_TIMEOUT_MS = 10_000;
 export const PLACEHOLDER_ALERT_RETRY_BASE_SECONDS = 30;
 export const PLACEHOLDER_ALERT_RETRY_MAX_SECONDS = 30 * 60;
 export const PLACEHOLDER_ALERT_DELIVERY_BATCH = 50;
+/** Three failures (about 1.5 minutes at the placeholder back-off): long enough for a brief outage, short enough that one odd alert does not hide the rest. */
+export const PLACEHOLDER_ALERT_BLOCKING_ATTEMPTS = 3;
 /** LEASE_SECONDS' placeholder (120) halved: the jobs Verifier's "about every LEASE_SECONDS / 2". */
 export const PLACEHOLDER_EXPIRE_LEASES_INTERVAL_SECONDS = 60;
 /** The Verifier's "every 1 to 5 minutes". */
@@ -66,6 +74,7 @@ export function loadOpsConfig(env: Record<string, string | undefined> = process.
     alertRetryBaseSeconds: wholeNumber(env, 'ALERT_RETRY_BASE_SECONDS', 0) ?? PLACEHOLDER_ALERT_RETRY_BASE_SECONDS,
     alertRetryMaxSeconds: wholeNumber(env, 'ALERT_RETRY_MAX_SECONDS', 0) ?? PLACEHOLDER_ALERT_RETRY_MAX_SECONDS,
     alertDeliveryBatch: wholeNumber(env, 'ALERT_DELIVERY_BATCH', 1) ?? PLACEHOLDER_ALERT_DELIVERY_BATCH,
+    alertBlockingAttempts: wholeNumber(env, 'ALERT_BLOCKING_ATTEMPTS', 1) ?? PLACEHOLDER_ALERT_BLOCKING_ATTEMPTS,
     intervals: {
       expire_leases: wholeNumber(env, 'EXPIRE_LEASES_INTERVAL_SECONDS', 1) ?? PLACEHOLDER_EXPIRE_LEASES_INTERVAL_SECONDS,
       sweep_stale_jobs: wholeNumber(env, 'SWEEP_STALE_JOBS_INTERVAL_SECONDS', 1) ?? PLACEHOLDER_SWEEP_STALE_JOBS_INTERVAL_SECONDS,

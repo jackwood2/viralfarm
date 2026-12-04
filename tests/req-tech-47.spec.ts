@@ -204,4 +204,41 @@ describe('REQ-TECH-47 finishing a stage', () => {
       .toMatchObject({ ok: false, reason: 'wrong_stage' });
     expect((await readJob(t.pool, job.id))!.stage).toBe('timeline');
   });
+
+  // Amended REQ-TECH-47: a late worker's reported cost is written "at no more than the stage's worst-case
+  // cost; a reported figure above that is written at the worst case and an alert carries the figure
+  // reported". The worst case is the figure the stage's claim reserved, in millionths, exactly (not the
+  // reservation rounded up to whole credits).
+  it('a late worker\'s cost is logged as reported up to the stage\'s worst case, and at the worst case above it, with an alert carrying the reported figure', async () => {
+    const worst = 295_001; // 29.5001 credits: the reservation is 30 credits (300,000), the worst case is not
+    for (const [reported, logged] of [[200_000, 200_000], [299_999, worst], [1_000_000, worst]] as const) {
+      const clock = new FakeClock();
+      const { channelIds } = await makeCreator(t.pool, { autopilotCap: 10_000 });
+      const job = await newJob(t.pool, channelIds[0], clock);
+      await workerStep(t.pool, { workerId: 'screener', clock, config, onlyJobId: job.id, behaviour: () => ({ do: 'finish' }) });
+      const c = await claimNextStage(t.pool, { workerId: 'A', now: clock.now(), worstCaseMicros: () => worst, onlyJobId: job.id }, config);
+      expect(c).toMatchObject({ stage: 'timeline' });
+      const ws = await t.pool.query(`select worst_case_micros::int as w from job_stages where job_id = $1 and stage = 'timeline'`, [job.id]);
+      expect(ws.rows[0].w).toBe(worst);
+      clock.advance(61);
+      await expireLeases(t.pool, { now: clock.now() }, config);
+      const r = await finishStage(t.pool, {
+        jobId: job.id, fence: c!.fence, token: c!.token, stage: 'timeline', resultRef: 'late', now: clock.now(),
+        cost: { provider: 'fake', unit: 'tokens', unitsUsed: 1, costMicros: reported },
+      });
+      expect(r).toMatchObject({ ok: false, reason: 'not_current' });
+      const rows = await t.pool.query(`select cost_micros::int as c, borne_by, charged_micros::int as charged from cost_log where job_id = $1 and stage = 'timeline'`, [job.id]);
+      expect(rows.rows).toEqual([{ c: logged, borne_by: 'viralfarm', charged: 0 }]);
+      const alerts = await t.pool.query(`select detail from alerts where job_id = $1 and kind = 'late_cost_over_worst_case'`, [job.id]);
+      expect(alerts.rows.map((a) => a.detail)).toEqual(reported > worst ? [{ reportedCostMicros: reported, loggedCostMicros: worst }] : []);
+    }
+  });
+
+  it('the stage\'s worst case is kept with its first claim and never changed, for every connection', async () => {
+    const clock = new FakeClock();
+    const { job } = await jobAtTimeline(clock);
+    await expect(t.pool.query(`update job_stages set worst_case_micros = 1 where job_id = $1 and stage = 'timeline'`, [job.id])).rejects.toMatchObject({ code: '23514' });
+    const screen = await t.pool.query(`select worst_case_micros from job_stages where job_id = $1 and stage = 'screen'`, [job.id]);
+    expect(screen.rows[0].worst_case_micros).toBeNull();
+  });
 });

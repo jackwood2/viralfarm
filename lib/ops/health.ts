@@ -7,7 +7,9 @@
 // "The share of jobs that failed" is: of the jobs that ended (done, failed or refused, a discard
 // included) within the window, how many ended failed. An ended job never changes, so its updated_at
 // is when it ended. "Provider cost in the period" is the cost log's rows written in the period
-// (default: the current UTC calendar month, the budget period of REQ-PROD-42), split by who bore them.
+// (default: the current UTC calendar month, the budget period of REQ-PROD-42), split by each row's
+// charged_micros and viralfarm_micros (REQ-TECH-24): a cost above its reservation is charged up to the
+// reservation and the excess counts as ViralFarm's.
 import type pg from 'pg';
 import { creditsFromMicros, loadLedgerConfig, type LedgerConfig } from '../ledger';
 import type { JobState } from '../jobs';
@@ -166,8 +168,8 @@ export async function health(db: pg.Pool, options: HealthOptions = {}): Promise<
     })();
     const cost = await c.query(
       `select coalesce(sum(cost_micros), 0)::text as total,
-              coalesce(sum(cost_micros) filter (where borne_by = 'cap'), 0)::text as cap,
-              coalesce(sum(cost_micros) filter (where borne_by = 'viralfarm'), 0)::text as vf
+              coalesce(sum(charged_micros), 0)::text as cap,
+              coalesce(sum(viralfarm_micros), 0)::text as vf
          from public.cost_log where created_at >= $1::timestamptz and created_at < $2::timestamptz`,
       [period.from, period.to],
     );

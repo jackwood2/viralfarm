@@ -10,6 +10,7 @@
 // minutes of schedule take a moment. The real tasks (lib/jobs' expireLeases and sweepStaleJobs, and
 // deliverAlerts) are run on seeded jobs, with the database's own clock as in production.
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import pg from 'pg';
 import { createLedgerTestDb, makeCreator, ledgerTestConfig, type LedgerTestDb } from './helpers/ledger-db';
 import { FakeClock, jobsTestConfig, newJob, workerStep } from './helpers/jobs-db';
 import { VirtualClock, opsTestConfig, startHookServer, taskRuns, codeAs, type HookServer } from './helpers/ops-db';
@@ -227,5 +228,37 @@ describe('REQ-TECH-64: the scheduler', () => {
     expect(() => createScheduler(t.pool, [counting('Bad Name', 10, {})], { signal })).toThrow(/task name/);
     expect(() => createScheduler(t.pool, [counting('twice', 10, {}), counting('twice', 20, {})], { signal })).toThrow(/twice/);
     expect(() => createScheduler(t.pool, [counting('no_interval', 0, {})], { signal })).toThrow(/interval/);
+  });
+
+  // The phase-3 Verifier's recorded risk: on a pool of 3, the three real tasks each held a connection for
+  // their lock and waited for ever for another. The scheduler now refuses, at start, a pool that cannot
+  // hold every task's lock and work at once, saying how many connections it needs.
+  it('refuses, at start, a pool too small for its tasks to run side by side, and says how many it needs', async () => {
+    const signal = new AbortController().signal;
+    const pool = (max: number) => {
+      const p = new pg.Pool({ connectionString: t.url, max });
+      p.on('error', () => {});
+      return p;
+    };
+    const ops = opsTestConfig();
+    const config = jobsTestConfig({ leaseSeconds: 60, maxConcurrentJobs: 10 });
+    const small = pool(3);
+    try {
+      // expire_leases and sweep_stale_jobs use one connection at a time, deliver_alerts two; each run holds
+      // one more for its lock, and a timed-out run's heartbeat needs one: 2 + 2 + 3 + 1 = 8.
+      expect(() => createScheduler(small, opsTasks(small, { ops, jobs: config, webhookUrl: undefined }), { signal })).toThrow(/needs 8 .*has 3/);
+      expect(() => createScheduler(small, [counting('one', 10, {})], { signal })).not.toThrow(); // 1 + 1 + 1 = 3
+      expect(() => createScheduler(small, [{ ...counting('hungry', 10, {}), connections: 2 }], { signal })).toThrow(/needs 4/);
+      expect(() => createScheduler(small, [{ ...counting('bad', 10, {}), connections: 0 }], { signal })).toThrow(/connections/);
+    } finally {
+      await small.end();
+    }
+    const enough = pool(8);
+    try {
+      const out = await createScheduler(enough, opsTasks(enough, { ops, jobs: config, ledger: ledgerTestConfig(), webhookUrl: undefined }), { signal, timeoutSeconds: 30 }).tick();
+      expect(out.map((o) => o.outcome)).toEqual(['ok', 'ok', 'ok']);
+    } finally {
+      await enough.end();
+    }
   });
 });

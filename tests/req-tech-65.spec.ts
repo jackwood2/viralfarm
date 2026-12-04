@@ -19,7 +19,7 @@ import { createLedgerTestDb, makeCreator, usd, type LedgerTestDb } from './helpe
 import { jobsTestConfig } from './helpers/jobs-db';
 import { opsTestConfig, startHookServer, type HookServer } from './helpers/ops-db';
 import { createJob, claimNextStage, finishStage, failAttempt } from '../lib/jobs';
-import { createLogger, createScheduler, opsTasks, MESSAGE_MAX, type Log } from '../lib/ops';
+import { createLogger, createEventLog, createScheduler, opsTasks, MESSAGE_MAX, type Log } from '../lib/ops';
 
 let t: LedgerTestDb;
 let hook: HookServer;
@@ -168,5 +168,36 @@ describe('REQ-TECH-65: structured logs', () => {
 
   it('a component is an identifier', () => {
     expect(() => createLogger({ component: 'my worker' })).toThrow(/identifier/);
+  });
+
+  // For lib/pipeline (phase-3 Verifier's F2 is there): its log calls pass one event object, with free-text
+  // fields such as `error: errorText(e)`. createEventLog takes that shape and writes through the same
+  // rules: one JSON line, the listed fields, known names and shapes only, never an error's text.
+  it('createEventLog: an event-shaped call (lib/pipeline\'s) is written by the same rules; error text never reaches the line', () => {
+    const lines: string[] = [];
+    const ev = createEventLog({ component: 'worker', write: (l) => lines.push(l), env: ENV, now: () => new Date('2031-01-01T00:00:00Z') });
+    const jobId = randomUUID();
+    const err = `Error: provider replied 401 {"error":"invalid x-api-key ${PLANTED[1]}","echo":"${IDEA}"}`;
+    ev({ level: 'warn', component: 'pipeline.worker', job: jobId, stage: 'screen', attempt: 1, message: 'stage failed', ms: 12, costMicros: 5, error: err });
+    ev({ level: 'info', component: 'pipeline.worker', job: jobId, stage: 'screen', attempt: 1, message: 'stage claimed', worker: 'worker-v3', fence: 4 });
+    ev({ level: 'error', component: 'pipeline.worker', job: jobId, message: 'late report failed', error: Object.assign(new Error(REPLY), { code: 'ECONNRESET' }) });
+    ev({ level: 'warn', component: 'pipeline.worker', job: jobId, message: `stage failed: ${IDEA} ${PLANTED[1]}` });
+    expect(lines).toHaveLength(4);
+    const parsed = lines.map((l) => JSON.parse(l));
+    expect(parsed[0]).toEqual({
+      time: '2031-01-01T00:00:00.000Z', level: 'warn', component: 'pipeline.worker', message: 'stage failed',
+      jobId, stage: 'screen', attempt: 1, durationMs: 12, costMicros: 5, dropped: 1,
+    });
+    expect(parsed[1]).toEqual({
+      time: '2031-01-01T00:00:00.000Z', level: 'info', component: 'pipeline.worker', message: 'stage claimed',
+      jobId, stage: 'screen', attempt: 1, workerId: 'worker-v3', fence: 4,
+    });
+    expect(parsed[2]).toMatchObject({ errorName: 'Error', errorCode: 'ECONNRESET' });
+    expect(parsed[3].message).toBe('[redacted]');
+    for (const l of lines) {
+      expect(l).not.toContain(IDEA);
+      for (const p of PLANTED) expect(l).not.toContain(p);
+      expect(l).not.toContain('msg_1');
+    }
   });
 });

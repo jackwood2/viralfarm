@@ -139,4 +139,69 @@ describe('REQ-TECH-24 the internal cost log', () => {
       expect((await log()).map((r) => r.call_id)).toEqual(['attempt:1', 'attempt:2']);
     });
   });
+
+  // Amended REQ-TECH-24 (phase-3 Verifier's F1): each row says how much of the cost was charged to a cap
+  // and how much ViralFarm bore. A cost above its reservation is charged up to the reservation; the
+  // excess is ViralFarm's (REQ-TECH-21).
+  describe('how much was charged to a cap and how much ViralFarm bore', () => {
+    const split = async (key: string) =>
+      (await t.pool.query(
+        `select call_id, borne_by, cost_micros::int as cost, charged_micros::int as charged, viralfarm_micros::int as vf
+           from cost_log where operation_key = $1 order by id`,
+        [key],
+      )).rows;
+    async function reserved(credits: number) {
+      const { channelIds } = await makeCreator(t.pool, { manualCap: 1000 });
+      const key = 'op-' + randomUUID();
+      await reserve(t.pool, { channelId: channelIds[0], capKind: 'manual', worstCaseCostMicros: usd(credits), operationKey: key });
+      return key;
+    }
+
+    it('within the reservation: all of it charged, none ViralFarm\'s', async () => {
+      const key = await reserved(30);
+      await settle(t.pool, { operationKey: key, actualCostMicros: usd(9) + 5, costLog: { attempt: 1, provider: 'llm', unit: 'tokens', unitsUsed: 1 } });
+      expect(await split(key)).toEqual([{ call_id: 'attempt:1', borne_by: 'cap', cost: usd(9) + 5, charged: usd(9) + 5, vf: 0 }]);
+    });
+
+    it('above the reservation: charged up to the reservation, the excess ViralFarm\'s; the ledger agrees', async () => {
+      const key = await reserved(50);
+      const s = await settle(t.pool, { operationKey: key, actualCostMicros: usd(60) + 7, costLog: { attempt: 1, provider: 'llm', unit: 'tokens', unitsUsed: 1 } });
+      expect(s).toMatchObject({ outcome: 'settled', chargedCredits: 50, excessCredits: 11 });
+      expect(await split(key)).toEqual([{ call_id: 'attempt:1', borne_by: 'cap', cost: usd(60) + 7, charged: usd(50), vf: usd(10) + 7 }]);
+      // A second real run on the settled key is ViralFarm's in full.
+      await settle(t.pool, { operationKey: key, actualCostMicros: usd(3), costLog: { attempt: 2, provider: 'llm', unit: 'tokens', unitsUsed: 1 } });
+      expect((await split(key))[1]).toEqual({ call_id: 'attempt:2', borne_by: 'viralfarm', cost: usd(3), charged: 0, vf: usd(3) });
+    });
+
+    it('logProviderCost: ViralFarm\'s rows charge nothing; a cap row may say how much was charged; the parts always add up', async () => {
+      const key = 'op-' + randomUUID();
+      await logProviderCost(t.pool, { operationKey: key, callId: 'a', provider: 'x', unit: 'u', unitsUsed: 1, costMicros: 70, borneBy: 'viralfarm' });
+      await logProviderCost(t.pool, { operationKey: key, callId: 'b', provider: 'x', unit: 'u', unitsUsed: 1, costMicros: 70, borneBy: 'cap' });
+      await logProviderCost(t.pool, { operationKey: key, callId: 'c', provider: 'x', unit: 'u', unitsUsed: 1, costMicros: 70, borneBy: 'cap', chargedMicros: 50 });
+      expect((await split(key)).map((r) => [r.call_id, r.charged, r.vf])).toEqual([['a', 0, 70], ['b', 70, 0], ['c', 50, 20]]);
+      for (const bad of [
+        { borneBy: 'viralfarm' as const, chargedMicros: 1 },
+        { borneBy: 'cap' as const, chargedMicros: 71 },
+        { borneBy: 'cap' as const, chargedMicros: -1 },
+        { borneBy: 'cap' as const, chargedMicros: 1.5 },
+      ]) {
+        await expect(logProviderCost(t.pool, { provider: 'x', unit: 'u', unitsUsed: 1, costMicros: 70, ...bad })).rejects.toThrow();
+      }
+    });
+
+    it('the database refuses parts that do not add up or a charge on a row ViralFarm bore, for every connection', async () => {
+      const bad = [
+        `insert into cost_log (provider, unit, units_used, cost_micros, borne_by, charged_micros, viralfarm_micros) values ('x', 'u', 1, 10, 'cap', 6, 5)`,
+        `insert into cost_log (provider, unit, units_used, cost_micros, borne_by, charged_micros, viralfarm_micros) values ('x', 'u', 1, 10, 'viralfarm', 4, 6)`,
+        `insert into cost_log (provider, unit, units_used, cost_micros, borne_by, charged_micros, viralfarm_micros) values ('x', 'u', 1, 10, 'cap', 11, -1)`,
+      ];
+      for (const sql of bad) await expect(t.pool.query(sql), sql).rejects.toMatchObject({ code: '23514' });
+      // A row written without the parts gets them from who bore it.
+      const r = await t.pool.query(
+        `insert into cost_log (provider, unit, units_used, cost_micros, borne_by) values ('x', 'u', 1, 10, 'cap') returning charged_micros::int as c, viralfarm_micros::int as v`,
+      );
+      expect(r.rows[0]).toEqual({ c: 10, v: 0 });
+      await expect(t.pool.query(`update cost_log set charged_micros = 0, viralfarm_micros = cost_micros where borne_by = 'cap'`)).rejects.toThrow(/refused/);
+    });
+  });
 });

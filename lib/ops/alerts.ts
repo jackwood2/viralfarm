@@ -15,9 +15,14 @@
 // (lib/jobs puts the failing attempt's error there), and a raw error can carry a credential, a
 // creator's idea or a provider's reply. Whoever needs them reads the job history (team-only).
 //
-// Order: alerts are posted oldest first, and a run stops at the first failure, so a later alert is
-// never delivered before an earlier one. The cost: one alert the address always refuses holds back
-// every later one; the health report shows the oldest undelivered alert and its attempts.
+// Order: alerts are posted oldest first, and a run stops at the first failure (or at an alert still
+// waiting out its back-off), so a later alert is not delivered before an earlier one. But an alert
+// holds the later ones back only until it has failed ALERT_BLOCKING_ATTEMPTS times (the phase-3
+// Verifier: one alert an address always refuses, for example a 4xx for that one body, would otherwise
+// hold back every later alert for ever). After that it is set aside: a run passes over it while it waits
+// out its back-off, tries it when it is due, and goes on past it when it fails again. It is never given
+// up: it stays undelivered, is retried at most every ALERT_RETRY_MAX_SECONDS, and the health report shows
+// it (the oldest undelivered alert and its attempts). Only a set-aside alert can be overtaken.
 //
 // Redirects are not followed (a 3xx is a failure): an alert is never carried to an address nobody set.
 // The address is never logged or stored: a chat webhook's URL is itself a credential.
@@ -94,6 +99,8 @@ export interface DeliverResult {
   failed: number;
   /** The run stopped at an alert still waiting out its back-off. */
   waitingForBackoff: boolean;
+  /** Set-aside alerts (failed ALERT_BLOCKING_ATTEMPTS times or more) passed over while in back-off. */
+  passedOver: number;
   /** Alerts still undelivered after this run. */
   undelivered: number;
 }
@@ -149,7 +156,9 @@ async function post(
 export async function deliverAlerts(db: pg.Pool, options: DeliverOptions): Promise<DeliverResult> {
   const config = options.config ?? loadOpsConfig();
   const url = checkWebhookUrl(options.webhookUrl);
-  const result: DeliverResult = { configured: url !== undefined, busy: false, attempted: 0, delivered: 0, failed: 0, waitingForBackoff: false, undelivered: 0 };
+  const result: DeliverResult = {
+    configured: url !== undefined, busy: false, attempted: 0, delivered: 0, failed: 0, waitingForBackoff: false, passedOver: 0, undelivered: 0,
+  };
   if (url === undefined) {
     result.undelivered = await countUndelivered(db);
     return result;
@@ -176,9 +185,14 @@ export async function deliverAlerts(db: pg.Pool, options: DeliverOptions): Promi
     );
     for (const row of pending.rows) {
       const attempts: number = row.attempts;
+      const setAside = attempts >= config.alertBlockingAttempts;
       if (attempts > 0) {
         const due = new Date(row.last_attempt_at).getTime() + backoffSeconds(attempts, config) * 1000;
         if (due > new Date(row.now).getTime()) {
+          if (setAside) {
+            result.passedOver++;
+            continue;
+          }
           result.waitingForBackoff = true;
           break;
         }
@@ -203,8 +217,10 @@ export async function deliverAlerts(db: pg.Pool, options: DeliverOptions): Promi
         result.failed++;
         options.log?.('warn', 'alert delivery failed; will retry after back-off', {
           alertId: Number(row.alert_id), kind: body.kind, code: outcome.error ?? undefined, httpStatus: outcome.httpStatus ?? undefined,
+          count: attempts + 1,
         });
-        break;
+        // Still within its blocking failures: stop, so nothing overtakes it. Set aside now: go on.
+        if (attempts + 1 < config.alertBlockingAttempts) break;
       }
     }
     await lock.query('commit');

@@ -67,12 +67,12 @@ beforeAll(async () => {
 });
 afterAll(async () => t?.drop());
 
-/** The cost log's own sums for a job, by stage: the independent check. */
+/** The cost log's own sums for a job, by stage: the independent check. Each row says how much of its
+ * cost was charged to the cap and how much ViralFarm bore (REQ-TECH-24): a cost above its reservation is
+ * charged up to the reservation, the excess is ViralFarm's (REQ-TECH-21). */
 async function costLogByStage(jobId: string) {
   const r = await t.pool.query(
-    `select stage, sum(cost_micros)::int as total,
-            coalesce(sum(cost_micros) filter (where borne_by = 'cap'), 0)::int as cap,
-            coalesce(sum(cost_micros) filter (where borne_by = 'viralfarm'), 0)::int as vf
+    `select stage, sum(cost_micros)::int as total, sum(charged_micros)::int as cap, sum(viralfarm_micros)::int as vf
        from cost_log where job_id = $1 group by stage`,
     [jobId],
   );
@@ -95,26 +95,31 @@ describe('REQ-TECH-66: the cost report', () => {
     expect(by.timeline.credits).toMatchObject({ providerCost: 8, chargedToCap: 6, borneByViralfarm: 2 });
     // 12,345 millionths is 1.2345 credits: rounded up to 2.
     expect(by.voice).toMatchObject({ providerCostMicros: 12_345, credits: { providerCost: 2, chargedToCap: 2, borneByViralfarm: 0, refunded: 0, netCharged: 2, netBorneByViralfarm: 0 }, ledgerCredits: { spent: 2, released: 0, net: 2 } });
-    // Cost above the reservation: the cost log has it all; the ledger recorded the reservation only.
-    expect(by.check).toMatchObject({ providerCostMicros: 600_000, chargedToCapMicros: 600_000, credits: { providerCost: 60 }, ledgerCredits: { spent: 50, released: 0, net: 50 } });
+    // Cost above the reservation: the cost log has it all; the cap was charged the reservation (50 credits)
+    // and the other 10 credits are ViralFarm's, as the ledger recorded. (The first version of this test
+    // asserted chargedToCapMicros 600,000: the phase-3 Verifier's F1.)
+    expect(by.check).toMatchObject({
+      providerCostMicros: 600_000, chargedToCapMicros: 500_000, borneByViralfarmMicros: 100_000,
+      credits: { providerCost: 60, chargedToCap: 50, borneByViralfarm: 10 }, ledgerCredits: { spent: 50, released: 0, net: 50 },
+    });
 
     const total = 30_000 + 20_000 + 60_000 + 40_000 + 12_345 + 40_000 + 600_000;
     expect(r.totals).toEqual({
       calls: 7,
       providerCostMicros: total,
-      chargedToCapMicros: total - 50_000,
-      borneByViralfarmMicros: 50_000,
+      chargedToCapMicros: total - 150_000,
+      borneByViralfarmMicros: 150_000,
       refundedMicros: 0,
-      netChargedMicros: total - 50_000,
-      netBorneByViralfarmMicros: 50_000,
-      // Converted once from the totals, rounded up: 80.2345 -> 81, 75.2345 -> 76.
-      credits: { providerCost: 81, chargedToCap: 76, borneByViralfarm: 5, refunded: 0, netCharged: 76, netBorneByViralfarm: 5 },
+      netChargedMicros: total - 150_000,
+      netBorneByViralfarmMicros: 150_000,
+      // Converted once from the totals, rounded up: 80.2345 -> 81, 65.2345 -> 66 (the ledger's 66 credits).
+      credits: { providerCost: 81, chargedToCap: 66, borneByViralfarm: 15, refunded: 0, netCharged: 66, netBorneByViralfarm: 15 },
       ledgerCredits: { spent: 6 + 4 + 2 + 4 + 50, released: 0, net: 66 },
     });
     // The totals equal the cost log's.
     const log = await t.pool.query(
-      `select sum(cost_micros)::int as total, sum(cost_micros) filter (where borne_by = 'cap')::int as cap,
-              sum(cost_micros) filter (where borne_by = 'viralfarm')::int as vf from cost_log where job_id = $1`,
+      `select sum(cost_micros)::int as total, sum(charged_micros)::int as cap, sum(viralfarm_micros)::int as vf
+         from cost_log where job_id = $1`,
       [ids.a],
     );
     expect([r.totals.providerCostMicros, r.totals.chargedToCapMicros, r.totals.borneByViralfarmMicros]).toEqual([log.rows[0].total, log.rows[0].cap, log.rows[0].vf]);
@@ -139,9 +144,7 @@ describe('REQ-TECH-66: the cost report', () => {
   it('for a period: per stage across all jobs, cost outside a job, and the average and largest finished job', async () => {
     const r = await costReport(t.pool, { from, to });
     const log = await t.pool.query(
-      `select stage, sum(cost_micros)::int as total,
-              coalesce(sum(cost_micros) filter (where borne_by = 'cap'), 0)::int as cap,
-              coalesce(sum(cost_micros) filter (where borne_by = 'viralfarm'), 0)::int as vf
+      `select stage, sum(cost_micros)::int as total, sum(charged_micros)::int as cap, sum(viralfarm_micros)::int as vf
          from cost_log where created_at >= $1 and created_at < $2 group by stage`,
       [from, to],
     );

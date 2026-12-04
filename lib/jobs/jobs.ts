@@ -461,12 +461,22 @@ export async function claimNextStage(
       }
       await tx.query('rollback to savepoint claim_candidate');
       if (outcome.kind === 'blocked') {
-        await tx.query(
-          `update public.jobs set blocked_at = ${NOW('$2')}, blocked_shortfall_credits = $3, blocked_cap_credits = $4,
-                  blocked_requested_credits = $5, blocked_period = ${periodOf('$2')}
-            where id = $1 and state = 'queued'`,
-          [id, now, outcome.shortfallCredits, outcome.capCredits, outcome.requestedCredits],
-        );
+        // The database checks the mark against the ledger (the stage really does not fit what the cap
+        // has left). If budget was freed by another transaction since the reserve was refused, it
+        // refuses the mark: the job is then left queued, unmarked, and the next claim tries it again.
+        await tx.query('savepoint mark_waiting');
+        try {
+          await tx.query(
+            `update public.jobs set blocked_at = ${NOW('$2')}, blocked_shortfall_credits = $3, blocked_cap_credits = $4,
+                    blocked_requested_credits = $5, blocked_period = ${periodOf('$2')}
+              where id = $1 and state = 'queued'`,
+            [id, now, outcome.shortfallCredits, outcome.capCredits, outcome.requestedCredits],
+          );
+          await tx.query('release savepoint mark_waiting');
+        } catch (e) {
+          await tx.query('rollback to savepoint mark_waiting');
+          if ((e as { code?: string }).code !== '23514') throw e;
+        }
       } else if (outcome.kind === 'exhausted' || outcome.kind === 'not_held' || outcome.kind === 'no_worst_case') {
         // This job alone cannot be run: it fails (with an alert), and the claim goes on to the next
         // candidate. One job's fault never stops another's claim (REQ-TECH-49).
@@ -521,6 +531,7 @@ async function tryCandidate(
   const attempt = prev.rows[0].n + 1;
   if (attempt > config.maxAttempts) return { kind: 'exhausted' };
 
+  let worstCase: number | null = null;
   if (isChargedStage(stage)) {
     const job = await mustRead(tx, jobId);
     // The caller's figure for this one job: if it cannot be had, or is not a whole, positive number of
@@ -555,6 +566,7 @@ async function tryCandidate(
     }
     // A stage runs only on budget actually held for it (the ledger's rule).
     if (!r.held) return { kind: 'not_held', state: r.reservation.state };
+    worstCase = micros;
   }
 
   const fence = int(row.fence) + 1;
@@ -567,9 +579,11 @@ async function tryCandidate(
       returning lease_expires_at`,
     [jobId, fence, now, config.leaseSeconds],
   );
+  // The stage record, made at the first claim, keeps the worst case that claim reserved (the bound on a
+  // late worker's cost, REQ-TECH-47); a later attempt's record is the first one's.
   await tx.query(
-    `insert into public.job_stages (job_id, stage, first_claimed_at) values ($1, $2, ${NOW('$3')}) on conflict do nothing`,
-    [jobId, stage, now],
+    `insert into public.job_stages (job_id, stage, first_claimed_at, worst_case_micros) values ($1, $2, ${NOW('$3')}, $4) on conflict do nothing`,
+    [jobId, stage, now, worstCase],
   );
   const att = await tx.query(
     `insert into public.job_attempts (job_id, stage, attempt_no, fence, worker, claimed_at) values ($1, $2, $3, $4, $5, ${NOW('$6')})
@@ -643,9 +657,12 @@ async function holding(
  * of this job at the stage reported, which did not end by its own report (it is still open with its
  * lease run out, or ended by lease expiry or by the backstop), and the token, if given, must be that
  * attempt's. Logged once per attempt (the job's row lock, taken first by every holder write,
- * serialises concurrent duplicates). The amount logged is bounded by the stage's reserved worst case:
- * a larger report is logged at that bound, with an alert carrying the reported figure. Screening has
- * no reservation and so no bound; there the token is the only check.
+ * serialises concurrent duplicates). REQ-TECH-47 (amended): the amount logged is at no more than the
+ * stage's worst-case cost, the figure its first claim reserved (job_stages.worst_case_micros); a larger
+ * report is logged at that figure, with an alert carrying the reported one. A stage record from before
+ * that column was kept has no figure: its reservation (whole credits) is the bound. Screening reserves
+ * nothing and has no worst case, so its late cost is not bounded; there the token is the only check
+ * (a gap in the row's words, reported).
  */
 async function logLateCost(
   tx: Tx,
@@ -666,8 +683,13 @@ async function logLateCost(
   if (dup.rows.length) return;
   let costMicros = input.cost.costMicros;
   if (isChargedStage(input.stage)) {
-    const res = await tx.query(`select credits from public.reservations where operation_key = $1`, [stageOperationKey(input.jobId, input.stage)]);
-    const bound = res.rows.length ? int(res.rows[0].credits) * ledgerConfig.creditUsdMicros : 0;
+    const res = await tx.query(
+      `select (select s.worst_case_micros from public.job_stages s where s.job_id = $2 and s.stage = $3) as worst,
+              (select r.credits from public.reservations r where r.operation_key = $1) as credits`,
+      [stageOperationKey(input.jobId, input.stage), input.jobId, input.stage],
+    );
+    const w = res.rows[0];
+    const bound = w.worst !== null ? int(w.worst) : w.credits !== null ? int(w.credits) * ledgerConfig.creditUsdMicros : 0;
     if (costMicros > bound) {
       await raiseAlert(tx, {
         kind: 'late_cost_over_worst_case', jobId: input.jobId, operationKey: key,
@@ -869,13 +891,14 @@ async function lockOwn(tx: Tx, jobId: string, creatorId: string | undefined) {
 }
 
 /**
- * Approves the (edited) timeline: the job is queued at scene_code. `approvedTimelineRef` is where the
+ * Approves the (edited) timeline: the job is queued at scene_code, and the approval's time is kept (the
+ * job history shows it, REQ-TECH-62). `approvedTimelineRef` is where the
  * control plane saved the edited timeline. `creatorId` is the signed-in creator (from the session,
  * never the request body): anyone else's job is `not_found`.
  */
 export async function approveTimeline(
   db: Db,
-  input: { jobId: string; approvedTimelineRef: string; creatorId: string },
+  input: { jobId: string; approvedTimelineRef: string; creatorId: string; /** Tests only. */ now?: Date },
 ): Promise<DecisionResult> {
   if (!input.approvedTimelineRef) throw new JobsError('approval needs the saved, edited timeline', 'invalid');
   return atomically(db, async (tx): Promise<DecisionResult> => {
@@ -883,8 +906,8 @@ export async function approveTimeline(
     if (!j) return { ok: false, reason: 'not_found' };
     if (j.state !== 'waiting_approval') return { ok: false, reason: 'not_waiting_approval' };
     await tx.query(
-      `update public.jobs set state = 'queued', stage = 'scene_code', approved_timeline_ref = $2 where id = $1`,
-      [input.jobId, input.approvedTimelineRef],
+      `update public.jobs set state = 'queued', stage = 'scene_code', approved_timeline_ref = $2, approved_at = ${NOW('$3')} where id = $1`,
+      [input.jobId, input.approvedTimelineRef, input.now ?? null],
     );
     return { ok: true, job: await mustRead(tx, input.jobId) };
   });
@@ -1016,6 +1039,10 @@ export async function sweepStaleJobs(
  * with a reservation still open (a direct UPDATE, a restore, a hook that committed by itself), it is
  * released here, as the job's own end state says: a done job keeps every charge (open holds released,
  * nothing offset); a failed or refused job contributes zero (REQ-TECH-25: its spend is offset too).
+ * Likewise a failed or refused job with a spend entry not yet offset (written after it ended, by direct
+ * ledger calls: lib/jobs never does this) has it offset here, so it goes back to contributing zero
+ * (REQ-TECH-25: "after it, the job contributes zero"). A done job's later spend is kept: a done job keeps
+ * what it was charged.
  * A reservation naming a job that does not exist is released once it is older than
  * RESERVATION_MAX_AGE. Each job in its own transaction, the job's row locked first; one fault is
  * alerted and does not stop the rest. Run by sweepStaleJobs; callable on its own.
@@ -1029,7 +1056,11 @@ export async function releaseEndedJobsHolds(
     `select distinct r.job_id from public.reservations r left join public.jobs j on j.id = r.job_id
       where r.state = 'open' and r.job_id is not null
         and (j.state in ('done', 'failed', 'refused')
-             or (j.id is null and r.opened_at < ${NOW('$1')} - make_interval(secs => $2)))`,
+             or (j.id is null and r.opened_at < ${NOW('$1')} - make_interval(secs => $2)))
+     union
+     select s.job_id from public.ledger_entries s join public.jobs j on j.id = s.job_id
+      where s.kind = 'spend' and j.state in ('failed', 'refused')
+        and not exists (select 1 from public.ledger_entries o where o.kind = 'release' and o.offsets_entry_id = s.id)`,
     [input.now ?? null, ledgerConfig.reservationMaxAgeSeconds],
   );
   const released: string[] = [];

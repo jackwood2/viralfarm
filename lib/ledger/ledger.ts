@@ -247,8 +247,10 @@ export interface SettleInput {
    * identity not yet in the cost log is a second run, and its cost is logged as ViralFarm's while the
    * ledger and the reservation stay exactly as they were; the same identity again writes nothing.
    * Without an identity a repeated settle is taken as the same report and writes nothing.
+   * The row charged to the cap records how much was charged (up to the reservation) and how much was
+   * ViralFarm's (the excess), REQ-TECH-24.
    */
-  costLog?: Omit<CostLogInput, 'jobId' | 'stage' | 'operationKey' | 'costMicros' | 'borneBy'>;
+  costLog?: Omit<CostLogInput, 'jobId' | 'stage' | 'operationKey' | 'costMicros' | 'borneBy' | 'chargedMicros'>;
 }
 
 export type SettleResult =
@@ -281,11 +283,11 @@ export async function settle(db: Db, input: SettleInput, config: LedgerConfig = 
     if (!found.rows.length) throw new LedgerError(`no reservation with operation key ${input.operationKey}`, 'not_found');
     const r = toReservation(found.rows[0]);
     const callId = input.costLog?.callId ?? (input.costLog?.attempt !== undefined ? `attempt:${input.costLog.attempt}` : undefined);
-    const logIt = async (borneBy: 'cap' | 'viralfarm'): Promise<boolean> =>
+    const logIt = async (borneBy: 'cap' | 'viralfarm', chargedMicros?: number): Promise<boolean> =>
       input.costLog
         ? logProviderCost(tx, {
             ...input.costLog, callId, jobId: r.jobId ?? undefined, stage: r.stage ?? undefined,
-            operationKey: r.operationKey, costMicros: input.actualCostMicros, borneBy,
+            operationKey: r.operationKey, costMicros: input.actualCostMicros, borneBy, chargedMicros,
           })
         : false;
 
@@ -297,7 +299,19 @@ export async function settle(db: Db, input: SettleInput, config: LedgerConfig = 
       return { outcome: 'settled', entry, chargedCredits: entry.credits, excessCredits: 0, replay: true, costLogged };
     }
     if (r.state === 'released') {
-      const costLogged = await logIt('viralfarm');
+      // REQ-TECH-22: the same report again changes nothing. With a call identity, "again" is that call
+      // already logged (logIt writes nothing and says so); a new identity is a second real run, logged
+      // and alerted once. Without one, any earlier settle of this released key was the same report.
+      // The reservation row's lock (FOR UPDATE above) serialises concurrent settles of one key.
+      let costLogged = false;
+      if (callId !== undefined && input.costLog) {
+        costLogged = await logIt('viralfarm');
+        if (!costLogged) return { outcome: 'not_charged', reason: 'reservation_released', reservation: r, costLogged };
+      } else {
+        const earlier = await tx.query(`select 1 from alerts where kind = 'settle_after_release' and operation_key = $1 limit 1`, [r.operationKey]);
+        if (earlier.rows.length) return { outcome: 'not_charged', reason: 'reservation_released', reservation: r, costLogged };
+        costLogged = await logIt('viralfarm');
+      }
       await raiseAlert(tx, {
         kind: 'settle_after_release', jobId: r.jobId ?? undefined, operationKey: r.operationKey,
         detail: { actualCostMicros: input.actualCostMicros, actualCredits },
@@ -322,7 +336,8 @@ export async function settle(db: Db, input: SettleInput, config: LedgerConfig = 
       [r.capId, r.periodStart, r.credits, chargedCredits],
     );
     await tx.query(`update reservations set state = 'settled', closed_at = now() where id = $1`, [r.id]);
-    const costLogged = await logIt('cap');
+    // REQ-TECH-24, 21: charged up to the reservation; any excess is ViralFarm's, on the same row.
+    const costLogged = await logIt('cap', Math.min(input.actualCostMicros, r.credits * config.creditUsdMicros));
     if (excessCredits > 0) {
       await raiseAlert(tx, {
         kind: 'actual_cost_over_reservation', jobId: r.jobId ?? undefined, operationKey: r.operationKey,

@@ -63,6 +63,9 @@ export interface HookServer {
   mode: HookMode;
   /** Modes used for the next requests, one each, before falling back to `mode`. */
   queue: HookMode[];
+  /** If set and it returns a status for a body, that request is refused with it, whatever the mode (an
+   * address that always refuses one particular alert). */
+  refuse?: (body: unknown) => number | undefined;
   close(): Promise<void>;
 }
 
@@ -81,7 +84,8 @@ export async function startHookServer(initial: HookMode = { kind: 'accept' }): P
       } catch {
         body = null;
       }
-      const mode = state.queue.shift() ?? state.mode;
+      const refusedWith = state.refuse?.(body);
+      const mode: HookMode = refusedWith !== undefined ? { kind: 'fail', status: refusedWith } : state.queue.shift() ?? state.mode;
       state.received.push({ method: req.method ?? '', body, raw, mode: mode.kind });
       switch (mode.kind) {
         case 'accept':

@@ -53,6 +53,8 @@ export interface LogFields {
   costMicros?: number;
   frame?: number;
   bytes?: number;
+  /** A claim's fence (lib/jobs). */
+  fence?: number;
   /** An error: only its name and code are logged. */
   error?: unknown;
 }
@@ -93,6 +95,7 @@ const FIELD_SHAPES: Record<Exclude<keyof LogFields, 'error'>, Shape> = {
   costMicros: WHOLE,
   frame: WHOLE,
   bytes: WHOLE,
+  fence: WHOLE,
 };
 
 export interface LoggerOptions {
@@ -106,25 +109,25 @@ export interface LoggerOptions {
   env?: Record<string, string | undefined>;
 }
 
-export function createLogger(options: LoggerOptions): Logger {
+/** Writes lines by the rules above; createLogger and createEventLog are two ways in. */
+function makeWriter(options: LoggerOptions) {
   if (!IDENT.test(options.component)) throw new Error('a logger component is an identifier (letters, digits, _ . : -)');
   const write = options.write ?? ((line: string) => void process.stdout.write(line + '\n'));
   const now = options.now ?? (() => new Date());
   const env = options.env ?? process.env;
-  let dropped = 0;
-  let redacted = 0;
+  const counts = { dropped: 0, redacted: 0 };
 
   const clean = (s: string): string => {
     if (findSecret(s, env) === null) return s;
-    redacted++;
+    counts.redacted++;
     return '[redacted]';
   };
 
-  const log = ((level: LogLevel, message: string, fields: LogFields = {}) => {
+  const emit = (level: LogLevel, component: string, message: string, fields: LogFields = {}) => {
     const line: Record<string, unknown> = {
       time: now().toISOString(),
       level: LEVELS.includes(level) ? level : 'error',
-      component: options.component,
+      component,
       message: clean(typeof message === 'string' ? message.slice(0, MESSAGE_MAX) : String(message).slice(0, MESSAGE_MAX)),
     };
     let droppedHere = 0;
@@ -146,19 +149,84 @@ export function createLogger(options: LoggerOptions): Logger {
       line[name] = typeof value === 'string' ? clean(value) : value;
     }
     if (droppedHere > 0) {
-      dropped += droppedHere;
+      counts.dropped += droppedHere;
       line.dropped = droppedHere;
     }
     write(JSON.stringify(line));
-  }) as Log;
+  };
+  return { emit, counts };
+}
 
+export function createLogger(options: LoggerOptions): Logger {
+  const { emit, counts } = makeWriter(options);
+  const log = ((level: LogLevel, message: string, fields: LogFields = {}) => emit(level, options.component, message, fields)) as Log;
   return {
     log,
     get dropped() {
-      return dropped;
+      return counts.dropped;
     },
     get redacted() {
-      return redacted;
+      return counts.redacted;
     },
   };
+}
+
+/**
+ * One log call as an event object: lib/pipeline's shape ({ level, component, message, job, stage,
+ * attempt, ...extra }). Any other property is a field, by the same rules as createLogger's.
+ */
+export interface LogEvent {
+  level: LogLevel;
+  component?: string;
+  message: string;
+  /** The job's id (lib/pipeline's name for it); written as jobId. */
+  job?: string;
+  stage?: string;
+  attempt?: number;
+  [field: string]: unknown;
+}
+
+export type EventLog = (event: LogEvent) => void;
+
+/** lib/pipeline's names for fields this logger knows by another name. */
+const EVENT_ALIASES: Record<string, keyof LogFields> = { job: 'jobId', worker: 'workerId', ms: 'durationMs' };
+/** Text a fixed message never holds: a JSON body or a quoted reply. */
+const NOT_A_SENTENCE = /[{}"\n\r]/;
+
+/**
+ * REQ-TECH-65 for code that logs event objects (lib/pipeline's `Log`): a function of that shape that
+ * writes through the same rules as createLogger. The event's component is used if it is an identifier
+ * (else `options.component`); `job`, `worker` and `ms` are written as jobId, workerId and durationMs;
+ * every other property must be one of LogFields' names in its shape or it is dropped and counted. A
+ * string `error` (an error's text, as lib/pipeline's errorText makes it) is dropped: only an Error's
+ * name and code are ever written. A message cannot be checked for being a literal here, so at run time
+ * it is cut to MESSAGE_MAX, refused if it holds a credential, and replaced if it looks like a reply
+ * (braces, quotes or a line break): callers must still pass fixed sentences.
+ *
+ * Adopting it in lib/pipeline: `const log = deps.log ?? createEventLog({ component: 'worker' })` in
+ * place of jsonLog (its Log type is this function's shape).
+ */
+export function createEventLog(options: LoggerOptions): EventLog & { readonly dropped: number; readonly redacted: number } {
+  const { emit, counts } = makeWriter(options);
+  const ev = ((event: LogEvent) => {
+    const e = event !== null && typeof event === 'object' ? event : ({ level: 'error', message: 'log event was not an object' } as LogEvent);
+    const { level, component, message, ...rest } = e;
+    const fields: Record<string, unknown> = {};
+    for (const [name, value] of Object.entries(rest)) {
+      if (value === undefined) continue;
+      if (name === 'error' && !(value instanceof Error)) {
+        fields.errorText = value; // not a LogFields name: dropped and counted
+        continue;
+      }
+      fields[EVENT_ALIASES[name] ?? name] = value;
+    }
+    const text = typeof message === 'string' ? message : String(message);
+    const safeMessage = NOT_A_SENTENCE.test(text) ? '[message dropped: not a fixed sentence]' : text;
+    emit(level, typeof component === 'string' && IDENT.test(component) ? component : options.component, safeMessage, fields as LogFields);
+  }) as EventLog & { readonly dropped: number; readonly redacted: number };
+  Object.defineProperties(ev, {
+    dropped: { get: () => counts.dropped },
+    redacted: { get: () => counts.redacted },
+  });
+  return ev;
 }

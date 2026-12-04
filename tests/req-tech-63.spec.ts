@@ -31,6 +31,7 @@ afterAll(async () => {
 beforeEach(async () => {
   hook.mode = { kind: 'accept' };
   hook.queue = [];
+  hook.refuse = undefined;
   const pending = await t.pool.query(`select alert_id from ops_private.alert_delivery_state where delivered_at is null`);
   for (const { alert_id } of pending.rows) {
     const n = await t.pool.query(`select count(*)::int as n from alert_delivery_attempts where alert_id = $1`, [alert_id]);
@@ -136,6 +137,40 @@ describe('REQ-TECH-63: alert delivery', () => {
     const r2 = await deliverAlerts(t.pool, { webhookUrl: hook.url, config, now: new Date(t0.getTime() + 31_000) });
     expect(r2).toMatchObject({ attempted: 2, delivered: 2, undelivered: 0 });
     expect(hook.received.map((r) => (r.body as { alertId: number }).alertId)).toEqual([ids[0], ids[1], ids[1], ids[2]]);
+  });
+
+  // The phase-3 Verifier's recorded risk: one alert the address always refuses held back every later
+  // alert for ever. Now an alert holds back the ones after it only until it has failed
+  // ALERT_BLOCKING_ATTEMPTS times; then it is set aside (still tried on its own back-off) and the rest go.
+  it('an alert the address always refuses holds the later ones back only for its first ALERT_BLOCKING_ATTEMPTS failures', async () => {
+    const cfg = opsTestConfig({ alertRetryBaseSeconds: 30, alertRetryMaxSeconds: 600, alertBlockingAttempts: 3 });
+    expect(opsTestConfig().alertBlockingAttempts).toBeGreaterThanOrEqual(1);
+    await raiseAlert(t.pool, { kind: 'job_failed', jobId: JOB });
+    const poison = await lastAlertId();
+    await raiseAlert(t.pool, { kind: 'sweep_error', jobId: JOB });
+    const later = await lastAlertId();
+    hook.refuse = (b) => ((b as { alertId?: number })?.alertId === poison ? 400 : undefined);
+    const t0 = new Date();
+    const at = (s: number) => new Date(t0.getTime() + s * 1000);
+    // Failures 1 and 2 stop their runs: the later alert waits behind it, in order.
+    expect(await deliverAlerts(t.pool, { webhookUrl: hook.url, config: cfg, now: at(0) })).toMatchObject({ attempted: 1, failed: 1, delivered: 0 });
+    expect(await deliverAlerts(t.pool, { webhookUrl: hook.url, config: cfg, now: at(31) })).toMatchObject({ attempted: 1, failed: 1, delivered: 0 });
+    expect((await state(later)).attempts).toBe(0);
+    // Its third failure sets it aside: the later alert goes out in the same run.
+    expect(await deliverAlerts(t.pool, { webhookUrl: hook.url, config: cfg, now: at(31 + 61) })).toMatchObject({ attempted: 2, failed: 1, delivered: 1, undelivered: 1 });
+    expect((await state(later)).delivered_at).not.toBeNull();
+    // From now on it waits out its back-off without holding anything back, and is still tried.
+    await raiseAlert(t.pool, { kind: 'reservation_max_age', jobId: JOB });
+    const third = await lastAlertId();
+    expect(await deliverAlerts(t.pool, { webhookUrl: hook.url, config: cfg, now: at(100) })).toMatchObject({ attempted: 1, delivered: 1, undelivered: 1 });
+    expect((await state(third)).delivered_at).not.toBeNull();
+    expect(await deliverAlerts(t.pool, { webhookUrl: hook.url, config: cfg, now: at(92 + 121) })).toMatchObject({ attempted: 1, failed: 1 });
+    expect(await state(poison)).toMatchObject({ delivered_at: null, attempts: 4, last_error: 'http_400' });
+    // The health report still shows it as the oldest undelivered alert, with its attempts.
+    expect((await health(t.pool, { config: cfg, alertDeliveryConfigured: true, now: at(214) })).alerts.oldestUndelivered).toMatchObject({ alertId: poison, attempts: 4 });
+    // Once the address takes it, it is delivered like any other.
+    hook.refuse = undefined;
+    expect(await deliverAlerts(t.pool, { webhookUrl: hook.url, config: cfg, now: at(92 + 121 + 241) })).toMatchObject({ delivered: 1, undelivered: 0 });
   });
 
   it('with no address the alert stays undelivered, nothing is recorded, and the health report says so', async () => {

@@ -13,6 +13,7 @@ import {
   sweepStaleJobs, JobsError, FAILURE_REASONS,
 } from '../lib/jobs';
 import { ledgerTestConfig } from './helpers/ledger-db';
+import { reserve, settle, stageOperationKey } from '../lib/ledger';
 
 let t: LedgerTestDb;
 let A: CreatorFixture;
@@ -258,18 +259,18 @@ describe('REQ-TECH-45 the job record and its allowed moves', () => {
       const db = setup === 'plain' ? t : await createLedgerTestDb(`tech45${setup}`, { supabaseDefaults: setup });
       try {
         const extra: string[] = [];
-        for (const table of ['jobs', 'job_stages', 'job_attempts']) {
+        for (const table of ['jobs', 'job_stages', 'job_attempts', 'job_events']) {
           for (const role of ['anon', 'authenticated', 'service_role']) {
             for (const priv of ['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER']) {
               const { rows } = await db.pool.query(`select has_table_privilege($1, $2, $3) as ok`, [role, 'public.' + table, priv]);
               const allowed =
-                (role === 'service_role' && ['SELECT', 'INSERT', 'UPDATE'].includes(priv)) ||
-                (role === 'authenticated' && priv === 'SELECT' && table !== 'job_attempts');
+                (role === 'service_role' && (table === 'job_events' ? ['SELECT', 'INSERT'] : ['SELECT', 'INSERT', 'UPDATE']).includes(priv)) ||
+                (role === 'authenticated' && priv === 'SELECT' && table !== 'job_attempts' && table !== 'job_events');
               if (rows[0].ok !== allowed) extra.push(`${setup} ${role} ${table} ${priv}=${rows[0].ok}`);
             }
           }
         }
-        for (const seq of ['jobs_seq_seq', 'job_attempts_id_seq']) {
+        for (const seq of ['jobs_seq_seq', 'job_attempts_id_seq', 'job_events_id_seq']) {
           for (const role of ['anon', 'authenticated', 'service_role']) {
             for (const priv of ['USAGE', 'SELECT', 'UPDATE']) {
               const { rows } = await db.pool.query(`select has_sequence_privilege($1, $2, $3) as ok`, [role, 'public.' + seq, priv]);
@@ -356,5 +357,116 @@ describe('REQ-TECH-45 the job record and its allowed moves', () => {
     } finally {
       await session.end();
     }
+  });
+
+  // Phase-3 Verifier's F6: the "waiting for budget" mark was unguarded, so a never-run job could be marked
+  // and discarded 'done' by hand. The database now checks the mark against the stage and the ledger.
+  describe('the database guards the wait-for-budget mark (REQ-TECH-55)', () => {
+    const mark = (id: string, requested: number, shortfall = 1) =>
+      t.pool.query(
+        `update jobs set blocked_at = now(), blocked_shortfall_credits = $3, blocked_cap_credits = 0, blocked_requested_credits = $2,
+                blocked_period = date_trunc('month', now() at time zone 'UTC')::date where id = $1`,
+        [id, requested, shortfall],
+      );
+    const discard = (id: string) =>
+      t.pool.query(
+        `update jobs set state = 'done', stage = null, discarded_at = now(), blocked_at = null, blocked_shortfall_credits = null,
+                blocked_cap_credits = null, blocked_requested_credits = null, blocked_period = null where id = $1`,
+        [id],
+      );
+    /** A job with screening finished, at timeline, on a cap of `cap` credits (fresh creator). */
+    async function atTimeline(cap: number) {
+      const C = await makeCreator(t.pool, { autopilotCap: cap });
+      const j = await newJob(t.pool, C.channelIds[0], clock);
+      await workerStep(t.pool, { workerId: 'w', clock, config, onlyJobId: j.id, behaviour: finishAll });
+      expect((await stateOf(j.id))).toEqual({ state: 'queued', stage: 'timeline' });
+      return { C, j };
+    }
+
+    it('a never-run job (at screen) cannot be marked, so cannot be discarded', async () => {
+      const C = await makeCreator(t.pool, { autopilotCap: 100_000 });
+      const q = await newJob(t.pool, C.channelIds[0], clock);
+      await expect(mark(q.id, 1_000_000_000, 1)).rejects.toMatchObject({ code: '23514' });
+      await expect(discard(q.id)).rejects.toMatchObject({ code: '23514' });
+      expect(await stateOf(q.id)).toEqual({ state: 'queued', stage: 'screen' });
+    });
+
+    it('a mark asking for credits that fit what the cap has left is refused; one that does not fit is accepted', async () => {
+      const { j } = await atTimeline(30);
+      await expect(mark(j.id, 30, 1)).rejects.toMatchObject({ code: '23514' }); // 30 fits a cap of 30
+      await expect(mark(j.id, 31, 2)).rejects.toMatchObject({ code: '23514' }); // short by 1, not 2
+      await mark(j.id, 31, 1);
+      expect((await readJob(t.pool, j.id))!.blocked).toMatchObject({ shortfallCredits: 1 });
+    });
+
+    it('the shortfall is never more than what was asked for, and a stage holding a reservation is not waiting', async () => {
+      const { j } = await atTimeline(30);
+      await expect(mark(j.id, 31, 32)).rejects.toMatchObject({ code: '23514' });
+      // Claim the timeline (it reserves), then let the claim go: the stage now holds a reservation.
+      const c = await claimNextStage(t.pool, { workerId: 'w', now: clock.now(), worstCaseMicros: flatWorstCase(10), onlyJobId: j.id }, config);
+      expect(c).toMatchObject({ stage: 'timeline' });
+      await failAttempt(t.pool, { jobId: j.id, fence: c!.fence, token: c!.token, stage: 'timeline', error: 'x', now: clock.now() }, config);
+      await expect(mark(j.id, 1000, 1)).rejects.toMatchObject({ code: '23514' });
+    });
+
+    it('while marked, only the shortfall, cap and period may change; the credits asked for and the time stay', async () => {
+      const { j } = await atTimeline(30);
+      await mark(j.id, 40, 10);
+      await expect(t.pool.query(`update jobs set blocked_requested_credits = 1 where id = $1`, [j.id])).rejects.toMatchObject({ code: '23514' });
+      await expect(t.pool.query(`update jobs set blocked_shortfall_credits = 41 where id = $1`, [j.id])).rejects.toMatchObject({ code: '23514' });
+      await t.pool.query(`update jobs set blocked_shortfall_credits = 5, blocked_cap_credits = 35 where id = $1`, [j.id]);
+      // A real mark at a charged stage can be discarded (the defined move).
+      await discard(j.id);
+      expect(await stateOf(j.id)).toEqual({ state: 'done', stage: null });
+    });
+
+    it('a claim refused for budget still marks the job through lib/jobs', async () => {
+      const { j } = await atTimeline(30);
+      expect(await claimNextStage(t.pool, { workerId: 'w', now: clock.now(), worstCaseMicros: flatWorstCase(40), onlyJobId: j.id }, config)).toBeNull();
+      expect((await readJob(t.pool, j.id))!.blocked).toMatchObject({ shortfallCredits: 10 });
+    });
+  });
+
+  // Phase-3 Verifier's recorded risk (REQ-TECH-48): a job could be put to running by hand with no attempt.
+  it('the database refuses a job in running with no open attempt for its claim, checked when the transaction commits', async () => {
+    const C = await makeCreator(t.pool, { autopilotCap: 100_000 });
+    const q = await newJob(t.pool, C.channelIds[0], clock);
+    const hand = `update jobs set state = 'running', fence = 1, lease_holder = 'lease-1', lease_expires_at = now() + interval '1 minute' where id = $1`;
+    await expect(t.pool.query(hand, [q.id])).rejects.toMatchObject({ code: '23514' });
+    expect(await stateOf(q.id)).toEqual({ state: 'queued', stage: 'screen' });
+    // With the attempt recorded in the same transaction (as a claim does), it commits.
+    const c = await t.connect();
+    try {
+      await c.query('begin');
+      await c.query(hand, [q.id]);
+      await c.query(`insert into job_stages (job_id, stage, first_claimed_at) values ($1, 'screen', now())`, [q.id]);
+      await c.query(`insert into job_attempts (job_id, stage, attempt_no, fence, worker, claimed_at) values ($1, 'screen', 1, 1, 'w', now())`, [q.id]);
+      await c.query('commit');
+      expect(await stateOf(q.id)).toEqual({ state: 'running', stage: 'screen' });
+      // Ending the attempt while the job stays running is refused too.
+      await expect(c.query(`update job_attempts set outcome = 'failed', ended_at = now() where job_id = $1`, [q.id])).rejects.toMatchObject({ code: '23514' });
+    } finally {
+      await c.end();
+    }
+  });
+
+  // The phase-3 Verifier's recorded risk (REQ-TECH-25): a spend written for a failed job after it ended.
+  it('a spend written for a failed job after it ended, by direct ledger calls, is offset by the next sweep', async () => {
+    const C = await makeCreator(t.pool, { autopilotCap: 100_000 });
+    const j = await newJob(t.pool, C.channelIds[0], clock);
+    for (let i = 0; i < 3; i++) await workerStep(t.pool, { workerId: `w${i}`, clock, config, onlyJobId: j.id, behaviour: () => ({ do: 'fail' }) });
+    expect((await readJob(t.pool, j.id))!.state).toBe('failed');
+    await reserve(t.pool, { channelId: C.channelIds[0], capKind: 'autopilot', worstCaseCostMicros: 90_000, jobId: j.id, stage: 'late-stage' });
+    await settle(t.pool, { operationKey: stageOperationKey(j.id, 'late-stage'), actualCostMicros: 90_000 });
+    const sum = async () => (await t.pool.query(`select coalesce(sum(credits), 0)::int as s from ledger_entries where job_id = $1`, [j.id])).rows[0].s;
+    expect(await sum()).toBe(9);
+    const s = await sweepStaleJobs(t.pool, {}, ledgerTestConfig());
+    expect(s.errors).toEqual([]);
+    expect(await sum()).toBe(0);
+    const alerts = await t.pool.query(`select count(*)::int as n from alerts where job_id = $1 and kind = 'ended_job_held_budget'`, [j.id]);
+    expect(alerts.rows[0].n).toBe(1);
+    // A second sweep finds nothing more.
+    await sweepStaleJobs(t.pool, {}, ledgerTestConfig());
+    expect((await t.pool.query(`select count(*)::int as n from alerts where job_id = $1 and kind = 'ended_job_held_budget'`, [j.id])).rows[0].n).toBe(1);
   });
 });
