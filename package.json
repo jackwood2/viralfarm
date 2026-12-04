@@ -1,7 +1,6 @@
 {
   "name": "viralfarm",
   "private": true,
-  "type": "module",
   "engines": {
     "node": ">=20"
   },

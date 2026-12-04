@@ -37,6 +37,8 @@ Two rules were agreed for the night:
   curator adds files there. Our own measurements go in `docs/research/`.
 - Do not mark anything `passing` in `RTM.md` unless you are the Verifier for it. An
   Implementer's report is a claim.
+- The package is CommonJS by default (the existing `tools/check-rtm.js` needs that). Write Node
+  scripts as `.mjs` or TypeScript, not `.js` with `import`.
 - Say plainly in your report what you ran, what passed, what you did not check.
 
 ## Layout
@@ -65,11 +67,11 @@ Status: `todo` · `running` · `built` (Implementer's claim) · `verified` (a Ve
 | # | Task | Role | Depends on | Status |
 |---|---|---|---|---|
 | 1 | Scaffold: package, test runner, local database, this plan | Orchestrator | — | built |
-| 2 | Evidence: worker-host candidates for `A4` | Source curator | — | todo |
-| 3 | Evidence: provider prices for every paid step (`REQ-PROD-44`) | Source curator | — | todo |
-| 4 | Research: ledgers, charging once, queues on Postgres; headless-Chrome rendering and joining segments | Source curator | — | todo |
-| 5 | `A5`: the engine, a sample scene and the short guide into `engine/` | Implementer | — | todo |
-| 6 | Requirements: break down `REQ-TECH-08`, `12`, `13`, `02`/`14` (new rows from `REQ-TECH-15`), RTM rows | Orchestrator | 2, 3, 4 | todo |
+| 2 | Evidence: worker-host candidates for `A4` | Source curator | — | running |
+| 3 | Evidence: provider prices for every paid step (`REQ-PROD-44`) | Source curator | — | running |
+| 4 | Research: ledgers, charging once, queues on Postgres; headless-Chrome rendering and joining segments | Source curator | — | running |
+| 5 | `A5`: the engine, a sample scene and the short guide into `engine/` | Implementer | — | running |
+| 6 | Requirements: break down `REQ-TECH-08`, `12`, `13` (`REQ-TECH-15`–`44`, v1.3-proposed), RTM rows; `02`/`14` still to do | Orchestrator | 2, 3, 4 | built — to be revised against the research notes |
 | 7 | Budget ledger | Implementer | 6 | todo |
 | 8 | Render pipeline and worker image | Implementer | 5, 6 | todo |
 | 9 | Jobs: stages, resume, attempts, concurrency | Implementer | 7 | todo |

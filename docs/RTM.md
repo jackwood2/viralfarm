@@ -93,4 +93,34 @@ table's Status column until you've seen it pass yourself.
 | `REQ-TECH-12` | `tests/req-tech-12.spec.*` — given a sample three.js scene and a voiceover file, the pipeline produces one valid vertical video file | planned |
 | `REQ-TECH-13` | `tests/req-tech-13.spec.*` — a job runs in its own container; from inside it, another job's files and non-job secrets are unreachable | planned |
 | `REQ-TECH-14` | n/a — model/engine choice, not independently testable; exercised by `REQ-PROD-46`'s test | n/a |
+| `REQ-TECH-15` | `tests/req-tech-15.spec.*` — a channel has one manual and one autopilot cap record; a reservation on one leaves the other's remaining budget unchanged | planned |
+| `REQ-TECH-16` | `tests/req-tech-16.spec.*` — an UPDATE or DELETE on a ledger entry is refused by the database; taking spend back adds an offsetting entry | planned |
+| `REQ-TECH-17` | `tests/req-tech-17.spec.*` — a settled operation's ledger entry carries every listed field, with the credits whole and the provider cost in millionths of a dollar | planned |
+| `REQ-TECH-18` | `tests/req-tech-18.spec.*` — remaining budget equals cap minus (the period's entries plus open reservations) across a sequence of reserve, settle and release | planned |
+| `REQ-TECH-19` | `tests/req-tech-19.spec.*` — many reservations fired at once on one cap never grant more than the cap; a refusal reports the shortfall | planned |
+| `REQ-TECH-20` | `tests/req-tech-20.spec.*` — costs of 1, 9,999, 10,000 and 10,001 millionths of a dollar convert to 1, 1, 1 and 2 credits; no ledger column is a floating-point type | planned |
+| `REQ-TECH-21` | `tests/req-tech-21.spec.*` — settling for less than reserved records the actual and frees the rest; settling for more records only the reserved amount and raises an alert | planned |
+| `REQ-TECH-22` | `tests/req-tech-22.spec.*` — reserving, settling or releasing twice with one operation key leaves one reservation and at most one spend entry, and returns the first outcome | planned |
+| `REQ-TECH-23` | `tests/req-tech-23.spec.*` — a stage that fails twice and succeeds on the third attempt leaves one spend entry, for the third attempt's cost | planned |
+| `REQ-TECH-24` | `tests/req-tech-24.spec.*` — the cost log holds a row for a screening call, a failed attempt and a charged attempt, each marked with who bore it; only the charged one is in the ledger | planned |
+| `REQ-TECH-25` | `tests/req-tech-25.spec.*` — failing or refusing a job with two settled stages and one open reservation leaves the job contributing zero to the cap, with the earlier entries still present | planned |
+| `REQ-TECH-26` | `tests/req-tech-26.spec.*` — a reservation older than `RESERVATION_MAX_AGE` is released and its job failed; a crashed worker alone releases nothing | planned |
+| `REQ-TECH-27` | `tests/req-tech-27.spec.*` — a reservation opened at 23:59 UTC on a month's last day and settled after midnight is recorded in the earlier month and leaves the new month's remaining budget at the full cap | planned |
+| `REQ-TECH-28` | `tests/req-tech-28.spec.*` — spend-vs-cap read straight after each of reserve, settle, release and a cap change returns the cap, spend, reserved and remaining that the ledger implies | planned |
+| `REQ-TECH-29` | `tests/req-tech-29.spec.*` — a cap change taking the creator's caps over the allowance is refused, also when two changes race; lowering a cap below spend is accepted and leaves remaining at zero | planned |
+| `REQ-TECH-30` | `tests/req-tech-30.spec.*` — with a creator's own database role, inserts, updates and deletes on the ledger tables are refused and another creator's rows are not readable | planned |
+| `REQ-TECH-31` | `tests/req-tech-31.spec.*` — the final file's container, codec, size, frame rate, pixel format and audio codec are as stated, and the index is at the front of the file | planned |
+| `REQ-TECH-32` | `tests/req-tech-32.spec.*` — rendering frames 10 to 24 of the sample film yields a segment of exactly 15 frames whose first frame equals a still drawn at time 10 ÷ frame rate | planned |
+| `REQ-TECH-33` | `tests/req-tech-33.spec.*` — a frame drawn first by a fresh browser equals the same frame drawn mid-run; a deliberately history-dependent fixture film fails the render | planned |
+| `REQ-TECH-34` | `tests/req-tech-34.spec.*` — the sample film rendered in three chunks and joined has the same frame count and the same decoded frames as the film rendered in one piece | planned |
+| `REQ-TECH-35` | `tests/req-tech-35.spec.*` — the joined file has one audio track whose length is within one frame of the video's | planned |
+| `REQ-TECH-36` | `tests/req-tech-36.spec.*` — each segment's record names its renderer and image; joining two segments with different records is refused | planned |
+| `REQ-TECH-37` | `tests/req-tech-37.spec.*` — a film whose page throws, and one whose frame never finishes, each fail within the configured limit with the page's error in the message | planned |
+| `REQ-TECH-38` | `tests/req-tech-38.spec.*` — a film that fetches an outside address fails the render and names the address | planned |
+| `REQ-TECH-39` | `tests/req-tech-39.spec.*` — a draft render of the sample film has the draft size and frame rate and the same length in seconds as the final | planned |
+| `REQ-TECH-40` | `tests/req-tech-40.spec.*` — for the sample film and its word timings, every beat's first frame is within the tolerance of its narration's start; a film shifted by more fails | planned |
+| `REQ-TECH-41` | `tests/req-tech-41.spec.*` — a file written outside the work folder during a stage is absent from the next container; the stage's changed files are present | planned |
+| `REQ-TECH-42` | `tests/req-tech-42.spec.*` — inside a job's container no environment variable or file holds a database, storage or provider credential | planned |
+| `REQ-TECH-43` | `tests/req-tech-43.spec.*` — from inside the container a request to an address off the allow-list fails, the process is not root, and a run over the time limit is stopped | planned |
+| `REQ-TECH-44` | `tests/req-tech-44.spec.*` — the image file pins every version (no floating tags); two containers from the image draw an identical frame | planned |
 | `REQ-EVID-01` | Checked by hand, not a script — every third-party claim in `REQUIREMENTS.md` has a matching file in `docs/evidence/` | n/a |

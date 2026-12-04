@@ -1,0 +1,28 @@
+# DECISIONS-PENDING — choices made overnight for Yesh and Jack to confirm or reverse
+
+`HANDOFF.md`: "Decisions belong to the humans, not Claude." Yesh agreed on 2026-12-04 that a
+decision met overnight is proposed, marked and built against, and listed here. Nothing here is
+final. To reverse one: edit its row in `REQUIREMENTS.md` first, then the code and its test.
+
+| # | Row | The choice | Alternatives, and why they lost | State |
+|---|---|---|---|---|
+| 1 | — | Product code written before Saturday, on the side branch `yesh/overnight-2026-12-04`; `main` untouched | Waiting for Saturday (Yesh chose the branch). Whether merging it fits the hackathon's rules is not settled | **for Yesh and Jack** |
+| 2 | `A5` | The engine is **extracted** into `engine/`: reusable parts, a new small sample film, a new short guide. Yesh's films, voice recordings, notes and outputs are not committed, and the "shrink film" is not the committed reference | Committing `hamster/` whole, as `A5` words it (Yesh, 2026-12-04: "don't commit any personal files… only include what is needed") | proposed |
+| 3 | `REQ-TECH-16` | The ledger is append-only; taking spend back is a new offsetting entry | A `spent` counter per cap: cannot be audited | proposed |
+| 4 | `REQ-TECH-17` | What a ledger entry holds | — (open in `HANDOFF.md`) | proposed |
+| 5 | `REQ-TECH-21` | If an operation costs more than was reserved, the cap is charged the reserved amount, ViralFarm bears the excess, the team is alerted | Recording the true amount (could exceed the cap); failing an operation already paid for | proposed |
+| 6 | `REQ-TECH-24` | A separate internal log of every provider cost, including what ViralFarm bears | Not asked for in v1.2. Without it the cost of failures and screening is invisible, and `REQ-MON-11`'s values cannot be set from a measured job | proposed — **new scope, needs a yes** |
+| 7 | `REQ-TECH-26` | A reservation lives as long as its job; a stuck job is failed and released after `RESERVATION_MAX_AGE` | A lease per worker on the reservation: would free budget in the middle of a job | proposed |
+| 8 | `REQ-TECH-27` | A reservation counts in the month it was opened, and settles into that month | The month of settlement: checked against one month, spent from another | proposed |
+| 9 | `REQ-TECH-31` | 1080 × 1920, 30 frames a second, H.264, AAC; length bounds as config constants not yet set | — | proposed; platform limits need an evidence file |
+| 10 | `REQ-TECH-34` | A film can be rendered in chunks and joined without re-encoding | One long render | proposed |
+| 11 | `REQ-TECH-39` | The check stage inspects a small draft; the full-size render happens once, after it passes | Checking at full size: too slow without a graphics card | proposed |
+| 12 | `REQ-TECH-40` | "In sync" means within `SYNC_TOLERANCE_MS`, 100 until measured | — | proposed |
+| 13 | `REQ-TECH-41` | The control plane copies a job's files in and out; the container gets no storage key | A storage key limited to the job | proposed |
+| 14 | — | Build choices: TypeScript, vitest, tests named `tests/req-<area>-<nn>.spec.ts`; tests run against plain Postgres 17 in Docker, with the SQL kept in `supabase/migrations/` | A local Supabase stack (heavier to run; nothing tonight needs Auth or Storage) | proposed |
+
+Config constants still without a value, and what each waits on: `PLAN_MONTHLY_CREDITS`,
+`FREE_TIER_CREDITS`, `MAX_CONCURRENT_JOBS` (one real job's measured cost, `REQ-MON-11`);
+`RESERVATION_MAX_AGE`, `OPERATION_TIMEOUT`; `MIN_VIDEO_SECONDS`, `MAX_VIDEO_SECONDS` (platform
+limits, evidence needed); `DRAFT_SCALE`, `DRAFT_FPS`; the agent ceilings of `REQ-PROD-48`.
+Tests use stated test values; none is a product decision.
