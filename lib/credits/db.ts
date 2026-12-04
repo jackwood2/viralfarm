@@ -13,14 +13,22 @@ export { int, type Db, type Tx } from '../ledger/db';
  * snapshot predates another entry of the same creator (C1, docs/verification/credits-gateway-2026-12-04.md).
  */
 const RETRYABLE = new Set(['40001', '40P01']);
+/** lib/credits' own transactions: READ COMMITTED whatever the session default (F4). */
+export const RC: AtomicallyOptions = { isolation: 'read committed' };
+
 /** Tries in all, when lib/credits owns the transaction. Every function here is idempotent by key, so a retry is safe. */
 export const SERIALIZATION_TRIES = 8;
 
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-async function ownTransaction<T>(client: Tx, fn: (tx: Tx) => Promise<T>): Promise<T> {
+/** `isolation`: when set, the transaction this module opens runs at it whatever the session's default. */
+export interface AtomicallyOptions {
+  isolation?: 'read committed';
+}
+
+async function ownTransaction<T>(client: Tx, fn: (tx: Tx) => Promise<T>, o: AtomicallyOptions): Promise<T> {
   for (let attempt = 1; ; attempt++) {
-    await client.query('begin');
+    await client.query(o.isolation ? `begin isolation level ${o.isolation}` : 'begin');
     try {
       const result = await fn(client);
       await client.query('commit');
@@ -40,12 +48,18 @@ async function ownTransaction<T>(client: Tx, fn: (tx: Tx) => Promise<T>): Promis
  * transaction: BEGIN ... COMMIT on it. When the transaction is this function's own (a pool, a client outside
  * one), a serialization failure or deadlock is retried, up to SERIALIZATION_TRIES tries in all; inside a caller's
  * transaction it is thrown to the caller, whose snapshot cannot be renewed from here.
+ *
+ * `isolation` (lib/credits passes 'read committed' for every transaction of its own, F4 of
+ * docs/verification/credits-gateway-2-2026-12-04.md): the transaction this function opens is begun at that level,
+ * whatever the session's default_transaction_isolation. At READ COMMITTED the insert trigger's counter update waits
+ * for the creator's lock and goes on, instead of failing with 40001 as it does at REPEATABLE READ or SERIALIZABLE.
+ * Inside a caller's transaction the caller's level stands (it cannot be changed there).
  */
-export async function atomically<T>(db: Db, fn: (tx: Tx) => Promise<T>): Promise<T> {
+export async function atomically<T>(db: Db, fn: (tx: Tx) => Promise<T>, opts: AtomicallyOptions = {}): Promise<T> {
   if (db instanceof pg.Pool) {
     const client = await db.connect();
     try {
-      return await ownTransaction(client, fn);
+      return await ownTransaction(client, fn, opts);
     } finally {
       client.release();
     }
@@ -54,7 +68,7 @@ export async function atomically<T>(db: Db, fn: (tx: Tx) => Promise<T>): Promise
     await db.query('savepoint credits_call');
   } catch (e) {
     // 25P01: SAVEPOINT outside a transaction block. Postgres refuses it and changes nothing.
-    if ((e as { code?: string }).code === '25P01') return ownTransaction(db, fn);
+    if ((e as { code?: string }).code === '25P01') return ownTransaction(db, fn, opts);
     throw e;
   }
   try {

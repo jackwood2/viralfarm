@@ -15,7 +15,13 @@
 // worker that died, or closed without a readable cost: counted at their worst case) in the period, as their own
 // line; providerCost above already includes them (they are cost-log rows). Flagged when any was counted unconfirmed
 // within UNCONFIRMED_CALLS_WARN_SECONDS.
+// Model calls through the gateway (credit_model_calls, lib/credits): an open one is a provider call not yet counted
+// too, so it is counted in providerCalls.notYetCounted (calls, open; at 0 micros, since no worst case is recorded) and
+// considered for providerCalls.oldestOpen (jobId, stage and attempt null). providerCalls.modelCalls has them apart;
+// flagged model_calls_open_stale when one is open longer than OPEN_MODEL_CALL_ALERT_MINUTES (lib/credits'
+// raiseOpenModelCalls raises each such call once as an alert; F5 of docs/verification/credits-gateway-2-2026-12-04.md).
 import type pg from 'pg';
+import { readSetting } from '../credits/config';
 import { creditsFromMicros, loadLedgerConfig, type LedgerConfig } from '../ledger';
 import type { JobState } from '../jobs';
 import { loadOpsConfig, type OpsConfig } from './config';
@@ -98,6 +104,14 @@ export interface HealthReport {
     unconfirmed: { calls: number; micros: number };
     /** Counted unconfirmed within the last unconfirmedCallsWarnSeconds. */
     recentUnconfirmed: { windowSeconds: number; calls: number };
+    /** Model calls through the gateway still open (lib/credits credit_model_calls); also counted in the lines above. */
+    modelCalls: {
+      open: number;
+      /** Open longer than OPEN_MODEL_CALL_ALERT_MINUTES. */
+      staleOpen: number;
+      staleAfterSeconds: number;
+      oldestOpen: { callId: string; creatorId: string; projectId: string; model: string; openedAt: Date; ageSeconds: number } | null;
+    };
   };
   scheduler: TaskHealth[];
 }
@@ -215,6 +229,18 @@ export async function health(db: pg.Pool, options: HealthOptions = {}): Promise<
       [now, config.unconfirmedCallsWarnSeconds],
     );
 
+    const staleAfterSeconds = readSetting('OPEN_MODEL_CALL_ALERT_MINUTES') * 60;
+    const mc = await c.query(
+      `select count(*)::int as open,
+              count(*) filter (where opened_at < $1::timestamptz - make_interval(secs => $2))::int as stale
+         from public.credit_model_calls where outcome = 'open'`,
+      [now, staleAfterSeconds],
+    );
+    const mcOldest = await c.query(
+      `select call_id, creator_id, project_id, model, opened_at from public.credit_model_calls
+        where outcome = 'open' order by opened_at, call_id limit 1`,
+    );
+
     const scheduler: TaskHealth[] = [];
     for (const t of tasks) {
       const r = await c.query(
@@ -275,20 +301,34 @@ export async function health(db: pg.Pool, options: HealthOptions = {}): Promise<
         borneByViralfarmCredits: creditsFromMicros(vf, ledgerConfig),
       },
       providerCalls: {
-        notYetCounted: { calls: pend.rows[0].calls, open: pend.rows[0].open, micros: n(pend.rows[0].micros) },
-        oldestOpen: oldestOpen.rows.length
+        notYetCounted: { calls: pend.rows[0].calls + mc.rows[0].open, open: pend.rows[0].open + mc.rows[0].open, micros: n(pend.rows[0].micros) },
+        oldestOpen: oldestOpen.rows.length && (!mcOldest.rows.length || new Date(oldestOpen.rows[0].opened_at) <= new Date(mcOldest.rows[0].opened_at))
           ? {
               callId: oldestOpen.rows[0].call_id, jobId: oldestOpen.rows[0].job_id, stage: oldestOpen.rows[0].stage, attempt: oldestOpen.rows[0].attempt,
               openedAt: oldestOpen.rows[0].opened_at, ageSeconds: ageSeconds(now, oldestOpen.rows[0].opened_at),
             }
-          : null,
+          : mcOldest.rows.length
+            ? { callId: mcOldest.rows[0].call_id, jobId: null, stage: null, attempt: null, openedAt: mcOldest.rows[0].opened_at, ageSeconds: ageSeconds(now, mcOldest.rows[0].opened_at) }
+            : null,
         unconfirmed: { calls: unconf.rows[0].calls, micros: n(unconf.rows[0].micros) },
         recentUnconfirmed: { windowSeconds: config.unconfirmedCallsWarnSeconds, calls: recentUnconf.rows[0].calls },
+        modelCalls: {
+          open: mc.rows[0].open,
+          staleOpen: mc.rows[0].stale,
+          staleAfterSeconds,
+          oldestOpen: mcOldest.rows.length
+            ? {
+                callId: mcOldest.rows[0].call_id, creatorId: mcOldest.rows[0].creator_id, projectId: mcOldest.rows[0].project_id,
+                model: mcOldest.rows[0].model, openedAt: mcOldest.rows[0].opened_at, ageSeconds: ageSeconds(now, mcOldest.rows[0].opened_at),
+              }
+            : null,
+        },
       },
       scheduler,
     };
     const flags = report.flags;
     if (report.providerCalls.recentUnconfirmed.calls) flags.push('provider_calls_unconfirmed');
+    if (report.providerCalls.modelCalls.staleOpen) flags.push('model_calls_open_stale');
     if (report.expiredLeases.count) flags.push('expired_leases');
     if (report.oldOpenReservations.count) flags.push('old_open_reservations');
     if (report.storedTotalMismatches.length) flags.push('stored_total_mismatch');

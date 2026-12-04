@@ -3,7 +3,6 @@
 export { CreditsError, type CreditsErrorCode } from './errors';
 export { readSetting, type Env, type SettingName } from './config';
 export { MICRO_CREDITS_PER_CREDIT, creditsForCost, microCreditsOf, formatCredits } from './money';
-export { atomically } from './db';
 export {
   balance,
   canSpend,
@@ -14,6 +13,12 @@ export {
   purchaseCredits,
   refund,
   rollover,
+  startBillingMonth,
+  expirePurchases,
+  expireDuePurchases,
+  balanceParts,
+  type BillingMonthResult,
+  type BalanceParts,
   type EntryKind,
   type AfterKind,
   type UpfrontKind,
@@ -27,4 +32,9 @@ export {
   type RolloverResult,
 } from './credits';
 export { projectReport, creatorReport, COST_KINDS, type CostKind, type CostLine, type CostReport } from './report';
-export { CreditsCharger, modelCall, unsettledModelCalls, type CreditsChargerOptions, type ModelCallRecord, type ModelCallOutcome } from './charger';
+export {
+  CreditsCharger, modelCall, unsettledModelCalls, raiseOpenModelCalls, settleModelCallByHand,
+  type CreditsChargerOptions, type ModelCallRecord, type ModelCallOutcome, type OpenCallAlert,
+} from './charger';
+export { derive as deriveBuckets, type Lot as PurchaseLot } from './buckets';
+export { atomically, RC, type AtomicallyOptions } from './db';

@@ -1,6 +1,7 @@
-// The settings the credit balance reads. None has a default: each is read from the environment (or
-// the `env` a caller passes) at the moment it is needed, and a missing or malformed value fails loudly,
-// as lib/ledger does for PLAN_MONTHLY_CREDITS. Read per call, so a changed value takes effect without a
+// The settings the credit balance reads. Each is read from the environment (or the `env` a caller passes)
+// at the moment it is needed, and a missing or malformed value fails loudly, as lib/ledger does for
+// PLAN_MONTHLY_CREDITS. Only two have a default: BOUGHT_CREDITS_MONTHS (12, REQ-MON-14 as amended) and
+// OPEN_MODEL_CALL_ALERT_MINUTES (90, an operational threshold, not a product decision). Read per call, so a changed value takes effect without a
 // code change (REQ-PROD-60: "can be changed at any time without a code change").
 import { CreditsError } from './errors';
 
@@ -11,7 +12,9 @@ export type SettingName =
   | 'CREDITS_PER_USD' // REQ-MON-12: credits a dollar of the plan's price buys
   | 'PLAN_MONTHLY_CREDITS' // REQ-MON-12: whole credits a paid plan gives each billing month
   | 'FREE_TIER_CREDITS' // REQ-MON-12: whole credits a creator without a plan gets each billing month
-  | 'ROLLOVER_CAP_CREDITS'; // REQ-MON-14: whole credits a paid creator may carry into the next month
+  | 'ROLLOVER_CAP_CREDITS' // REQ-MON-14: whole credits a paid creator may carry into the next month
+  | 'BOUGHT_CREDITS_MONTHS' // REQ-MON-14 (amended): months after which what is left of a purchase expires
+  | 'OPEN_MODEL_CALL_ALERT_MINUTES'; // REQ-TECH-70: a model call open longer than this is raised to the team
 
 const MIN: Record<SettingName, number> = {
   CREDIT_COVERS_USD_MICROS: 1,
@@ -19,6 +22,17 @@ const MIN: Record<SettingName, number> = {
   PLAN_MONTHLY_CREDITS: 0,
   FREE_TIER_CREDITS: 0,
   ROLLOVER_CAP_CREDITS: 0,
+  BOUGHT_CREDITS_MONTHS: 1,
+  OPEN_MODEL_CALL_ALERT_MINUTES: 1,
+};
+
+/**
+ * The only defaults. BOUGHT_CREDITS_MONTHS: the row's own default. OPEN_MODEL_CALL_ALERT_MINUTES: longer than the
+ * gateway's providerMaxMs (60 minutes) plus its close retries, so a call still being read is never raised.
+ */
+const DEFAULTS: Partial<Record<SettingName, number>> = {
+  BOUGHT_CREDITS_MONTHS: 12,
+  OPEN_MODEL_CALL_ALERT_MINUTES: 90,
 };
 
 const ROW: Record<SettingName, string> = {
@@ -27,11 +41,14 @@ const ROW: Record<SettingName, string> = {
   PLAN_MONTHLY_CREDITS: 'REQ-MON-12',
   FREE_TIER_CREDITS: 'REQ-MON-12',
   ROLLOVER_CAP_CREDITS: 'REQ-MON-14',
+  BOUGHT_CREDITS_MONTHS: 'REQ-MON-14',
+  OPEN_MODEL_CALL_ALERT_MINUTES: 'REQ-TECH-70',
 };
 
 /** A setting as a whole number, or a CreditsError('config') naming it. */
 export function readSetting(name: SettingName, env: Env = process.env): number {
   const raw = env[name];
+  if ((raw === undefined || raw.trim() === '') && DEFAULTS[name] !== undefined) return DEFAULTS[name] as number;
   if (raw === undefined || raw.trim() === '') {
     throw new CreditsError(`${name} is not set: it has no default (docs/REQUIREMENTS.md ${ROW[name]}); set it before credits can be charged or given`, 'config');
   }

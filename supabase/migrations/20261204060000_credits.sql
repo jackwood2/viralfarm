@@ -25,8 +25,18 @@
 --   refund           credits given back by the team, recording who and why (REQ-PROD-64)
 --   plan_grant       the month's PLAN_MONTHLY_CREDITS or FREE_TIER_CREDITS; one per creator and month
 --   purchase         extra credits bought (REQ-MON-13)
---   rollover_expiry  credits that do not carry over at the month's turn (REQ-MON-14); one per creator
---                    and month, of zero credits when nothing expires, so the month is marked as turned
+--   rollover_expiry  plan credits that do not carry over at the month's turn (REQ-MON-14); one per
+--                    creator and month, of zero credits when nothing expires, so the month is marked as
+--                    turned. Records the cap it applied (rollover_cap_micro_credits; 0 without a paid
+--                    plan), so a later turn run out of order can recompute it (lib/credits/buckets.ts)
+--   purchase_expiry  what is left of one purchase BOUGHT_CREDITS_MONTHS after it was bought (REQ-MON-14
+--                    as amended 2026-12-04); one per purchase (expires_entry_id), of zero when nothing
+--                    is left, so the purchase is marked as expired
+--
+-- Which credits a balance holds (plan credits, what is left of each purchase, a deficit) is not stored:
+-- lib/credits/buckets.ts derives it from the entries in order. Bought credits are outside the rollover
+-- cap; spending draws on plan credits first, then on the oldest purchase; whatever arrives fills a
+-- deficit first.
 --
 -- Concurrency. Every insert UPDATES the creator's credit_accounts row first (the trigger below creates
 -- the row the first time), which takes its row lock. So inserts for one creator are serialized, and a
@@ -69,7 +79,8 @@ create table public.credit_entries (
   -- so this is not a foreign key.
   project_id uuid,
   kind text not null check (kind in ('model', 'screening', 'voice', 'renderer', 'voice_return',
-                                     'refund', 'plan_grant', 'purchase', 'rollover_expiry')),
+                                     'refund', 'plan_grant', 'purchase', 'rollover_expiry',
+                                     'purchase_expiry')),
   micro_credits bigint not null,
   provider_cost_usd_micros bigint,
   credit_covers_usd_micros bigint check (credit_covers_usd_micros > 0),
@@ -81,6 +92,10 @@ create table public.credit_entries (
   returns_entry_id bigint unique references public.credit_entries (id),
   refund_by text check (length(refund_by) <= 200),
   refund_reason text check (length(refund_reason) <= 2000),
+  -- A purchase_expiry names the purchase it expires; unique, so one expiry per purchase.
+  expires_entry_id bigint unique references public.credit_entries (id),
+  -- A rollover_expiry records the cap it applied, in millionths of a credit (0 without a paid plan).
+  rollover_cap_micro_credits bigint check (rollover_cap_micro_credits >= 0),
   created_at timestamptz not null default now(),
 
   -- The shape of each kind. Wrapped in coalesce: a CHECK whose expression is null passes, and a
@@ -95,28 +110,39 @@ create table public.credit_entries (
       and -micro_credits = div(provider_cost_usd_micros::numeric * 1000000 + credit_covers_usd_micros - 1,
                                credit_covers_usd_micros)
       and billing_month is null and returns_entry_id is null and refund_by is null and refund_reason is null
+      and expires_entry_id is null and rollover_cap_micro_credits is null
     when kind = 'voice_return' then
       project_id is not null and micro_credits >= 0 and provider_cost_usd_micros <= 0
       and credit_covers_usd_micros is not null and credits_per_usd is not null
       and returns_entry_id is not null
       and billing_month is null and refund_by is null and refund_reason is null
+      and expires_entry_id is null and rollover_cap_micro_credits is null
     when kind = 'refund' then
       micro_credits > 0
       and length(btrim(refund_by)) > 0 and length(btrim(refund_reason)) > 0
       and provider_cost_usd_micros is null and credit_covers_usd_micros is null and credits_per_usd is null
       and billing_month is null and returns_entry_id is null
+      and expires_entry_id is null and rollover_cap_micro_credits is null
     when kind = 'plan_grant' then
       project_id is null and micro_credits >= 0 and billing_month is not null
       and provider_cost_usd_micros is null and credit_covers_usd_micros is null and credits_per_usd is null
       and returns_entry_id is null and refund_by is null and refund_reason is null
+      and expires_entry_id is null and rollover_cap_micro_credits is null
     when kind = 'purchase' then
       project_id is null and micro_credits > 0 and billing_month is null
       and provider_cost_usd_micros is null and credit_covers_usd_micros is null and credits_per_usd is null
       and returns_entry_id is null and refund_by is null and refund_reason is null
+      and expires_entry_id is null and rollover_cap_micro_credits is null
     when kind = 'rollover_expiry' then
       project_id is null and micro_credits <= 0 and billing_month is not null
       and provider_cost_usd_micros is null and credit_covers_usd_micros is null and credits_per_usd is null
       and returns_entry_id is null and refund_by is null and refund_reason is null
+      and expires_entry_id is null and rollover_cap_micro_credits is not null
+    when kind = 'purchase_expiry' then
+      project_id is null and micro_credits <= 0 and expires_entry_id is not null
+      and provider_cost_usd_micros is null and credit_covers_usd_micros is null and credits_per_usd is null
+      and billing_month is null and returns_entry_id is null and refund_by is null and refund_reason is null
+      and rollover_cap_micro_credits is null
   end, false))
 );
 
@@ -135,6 +161,7 @@ language plpgsql set search_path = '' as $$
 declare
   bal bigint;
   orig public.credit_entries%rowtype;
+  bought public.credit_entries%rowtype;
 begin
   new.created_at := now();
 
@@ -166,6 +193,16 @@ begin
        row (orig.creator_id, orig.project_id, -orig.micro_credits, -orig.provider_cost_usd_micros,
             orig.credit_covers_usd_micros, orig.credits_per_usd) then
       raise exception 'voice_return does not mirror voice charge %', orig.id
+        using errcode = 'check_violation';
+    end if;
+  end if;
+
+  -- A purchase_expiry names a purchase of the same creator and expires no more than it bought.
+  if new.kind = 'purchase_expiry' then
+    select * into bought from public.credit_entries where id = new.expires_entry_id;
+    if not found or bought.kind <> 'purchase' or bought.creator_id <> new.creator_id
+       or -new.micro_credits > bought.micro_credits then
+      raise exception 'a purchase_expiry must name a purchase of the same creator and expire no more than it bought (got %)', new.expires_entry_id
         using errcode = 'check_violation';
     end if;
   end if;
@@ -242,7 +279,12 @@ select creator_id, sum(micro_credits)::bigint as micro_credits
 --   abandoned      no usage could be read (a cut-off stream, the provider unreachable, a deduction that
 --                  failed every retry): nothing deducted. Raised to the team (alerts, model_call_abandoned).
 --                  cost_usd_micros and usage hold what was measured, if anything was
--- Settled rows are never changed again; no row is ever deleted.
+--   charged_by_hand  a call left open (a crash between the reply and the deduction), settled by the team at
+--                  a cost it states (settled_by, reason); cost_usd_micros was deducted (entry_id)
+-- Settled rows are never changed again; no row is ever deleted. An entry a settled row names must be this call's
+-- own model charge: same creator and project, kind model, key model_call:<call_id>, the same cost (the guard).
+-- A row still open longer than OPEN_MODEL_CALL_ALERT_MINUTES is raised once (alerts, model_call_open) by
+-- lib/credits' raiseOpenModelCalls.
 -- ---------------------------------------------------------------------------------------------
 create table public.credit_model_calls (
   call_id uuid primary key,
@@ -252,7 +294,7 @@ create table public.credit_model_calls (
   run_id text not null check (run_id <> '' and length(run_id) <= 200),
   model text not null check (model <> '' and length(model) <= 200),
   opened_at timestamptz not null default now(),
-  outcome text not null default 'open' check (outcome in ('open', 'charged', 'charged_floor', 'abandoned')),
+  outcome text not null default 'open' check (outcome in ('open', 'charged', 'charged_floor', 'abandoned', 'charged_by_hand')),
   settled_at timestamptz,
   cost_usd_micros bigint check (cost_usd_micros >= 0),
   -- The deduction, when cost_usd_micros > 0 (key model_call:<call_id>).
@@ -260,13 +302,18 @@ create table public.credit_model_calls (
   usage jsonb,
   provider_request_id text check (length(provider_request_id) <= 200),
   reason text check (length(reason) <= 4000),
+  -- Who in the team settled a call by hand (charged_by_hand only).
+  settled_by text check (settled_by <> '' and length(settled_by) <= 200),
   constraint credit_model_calls_shape check (coalesce(case outcome
     when 'open' then settled_at is null and cost_usd_micros is null and entry_id is null and usage is null and reason is null
+                     and settled_by is null
     when 'charged' then settled_at is not null and cost_usd_micros is not null and usage is not null and reason is null
-                        and (entry_id is not null) = (cost_usd_micros > 0)
+                        and (entry_id is not null) = (cost_usd_micros > 0) and settled_by is null
     when 'charged_floor' then settled_at is not null and cost_usd_micros is not null and usage is not null and reason is not null
-                        and (entry_id is not null) = (cost_usd_micros > 0)
-    when 'abandoned' then settled_at is not null and entry_id is null and reason is not null
+                        and (entry_id is not null) = (cost_usd_micros > 0) and settled_by is null
+    when 'abandoned' then settled_at is not null and entry_id is null and reason is not null and settled_by is null
+    when 'charged_by_hand' then settled_at is not null and cost_usd_micros is not null and reason is not null
+                        and settled_by is not null and (entry_id is not null) = (cost_usd_micros > 0)
   end, false))
 );
 
@@ -275,6 +322,8 @@ create index credit_model_calls_by_creator on public.credit_model_calls (creator
 
 create function credits_private.credit_model_calls_guard() returns trigger
 language plpgsql set search_path = '' as $$
+declare
+  e public.credit_entries%rowtype;
 begin
   if tg_op = 'INSERT' then
     if new.outcome <> 'open' then
@@ -287,6 +336,17 @@ begin
   if old.outcome = 'open' and new.outcome <> 'open'
      and row (new.call_id, new.creator_id, new.project_id, new.run_id, new.model, new.opened_at)
          is not distinct from row (old.call_id, old.creator_id, old.project_id, old.run_id, old.model, old.opened_at) then
+    -- The entry a settlement names must be this call's own model charge, at the settled cost (risk e of
+    -- docs/verification/credits-gateway-2-2026-12-04.md). entry_id is unique, so no other call can name it.
+    if new.entry_id is not null then
+      select * into e from public.credit_entries where id = new.entry_id;
+      if not found or e.kind <> 'model' or e.creator_id <> new.creator_id or e.project_id is distinct from new.project_id
+         or e.idempotency_key <> 'model_call:' || new.call_id::text
+         or e.provider_cost_usd_micros is distinct from new.cost_usd_micros then
+        raise exception 'model call % cannot be settled with entry %: it is not this call''s own model charge at this cost', old.call_id, new.entry_id
+          using errcode = 'check_violation';
+      end if;
+    end if;
     new.settled_at := now();
     return new;
   end if;
@@ -304,6 +364,10 @@ create trigger credit_model_calls_no_delete
 create trigger credit_model_calls_no_truncate
   before truncate on public.credit_model_calls
   for each statement execute function credits_private.refuse_change();
+
+-- A call left open is raised once: one model_call_open alert per call (operation_key model_call_open:<call_id>),
+-- whoever runs the sweep and however often (lib/credits raiseOpenModelCalls).
+create unique index alerts_one_open_model_call_alert on public.alerts (operation_key) where kind = 'model_call_open';
 
 -- ---------------------------------------------------------------------------------------------
 -- Grants and row-level security, in the style of 20261204010200_budget_ledger_rls.sql: first take

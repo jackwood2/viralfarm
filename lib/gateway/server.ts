@@ -22,6 +22,7 @@ import { loadPriceTable, type PriceEntry } from '../agent/prices';
 import { ReplyMeter, type Measured } from './meter';
 import { defaultCreditRefusal, gatewayError } from './refusal';
 import { isPricedModel, priceReading, unpriceableRequest, ZERO_USAGE } from './usage';
+import { duplicateKey } from './json';
 import type { Charger, CloseCall, CreditRefusal, GatewayLogEntry, GatewayOptions, MeasuredCall, ReportedUsage } from './types';
 
 const MESSAGES = '/v1/messages';
@@ -56,6 +57,11 @@ const ENV_FORBIDDEN = [
   /^(HTTP|HTTPS|ALL|NO|FTP)_PROXY$/i, /^NODE_TLS_/i, /^NODE_EXTRA_CA_CERTS$/i, /^SSL_CERT_/i, /^NODE_OPTIONS$/i,
 ];
 const envForbidden = (k: string) => ENV_FORBIDDEN.some((r) => r.test(k));
+/**
+ * Names that look like a secret, refused in `extra` (risk d): *_KEY, *_TOKEN, *_SECRET, anything with PASSWORD. Not a
+ * guarantee: what else `extra` holds is the caller's responsibility (a database address, a key encoded).
+ */
+const ENV_SECRET_NAME = /(_KEY|_TOKEN|_SECRET)$|PASSWORD/i;
 /** Set on every agent environment, and not overridable (the probe, section 7 and "What this means"). */
 const ENV_FORCED = { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' } as const;
 
@@ -83,7 +89,12 @@ function filterRaw(raw: string[], drop: Set<string>): string[] {
 export interface Gateway {
   /** Starts listening. Returns the address to give the agent as ANTHROPIC_BASE_URL. */
   listen(port?: number, host?: string): Promise<{ url: string; port: number }>;
-  close(): Promise<void>;
+  /**
+   * Stops taking connections, refuses new requests on open ones (503), and lets every call in flight finish and be
+   * charged; resolves when all are settled. A call still running after `graceMs` (default: the closeGraceMs option,
+   * 30 s) is cut and abandoned (raised). Each call is also bounded by providerStallMs and providerMaxMs.
+   */
+  close(opts?: { graceMs?: number }): Promise<void>;
   /**
    * A fresh, unguessable credential for one run of the agent, tied to its creator and project (REQ-TECH-73). `runId`
    * names the run in the call records (default: a fresh UUID).
@@ -106,6 +117,11 @@ export interface Gateway {
   agentEnvironment(token: string, base?: Record<string, string | undefined>, extra?: Record<string, string | undefined>): Record<string, string>;
   /** Resolves when every request received so far has been answered and its call closed or abandoned. */
   settled(): Promise<void>;
+  /**
+   * What the gateway holds for clients that read slowly (F1): bytes written to clients and not yet taken by them, now
+   * and at the most, and how many clients were dropped for reading too slowly.
+   */
+  stats(): { clientBufferedBytes: number; peakClientBufferedBytes: number; droppedClients: number };
   /** The request handler, for mounting in another server. */
   handler: (req: http.IncomingMessage, res: http.ServerResponse) => void;
 }
@@ -127,6 +143,13 @@ class ModelGateway implements Gateway {
   readonly #stallMs: number;
   readonly #maxMs: number;
   readonly #closeDelays: number[];
+  readonly #clientMax: number;
+  readonly #clientTotalMax: number;
+  readonly #closeGraceMs: number;
+  #closing = false;
+  #buffered = 0;
+  #peakBuffered = 0;
+  #dropped = 0;
   readonly #runs = new Map<string, Run>();
   /** Every forward still running, by the function that ends it (close() ends them all). */
   readonly #forwards = new Set<(reason: string) => void>();
@@ -159,6 +182,9 @@ class ModelGateway implements Gateway {
     this.#stallMs = ms(o.providerStallMs, 10 * 60_000, 'providerStallMs');
     this.#maxMs = ms(o.providerMaxMs, 60 * 60_000, 'providerMaxMs');
     this.#closeDelays = (o.closeRetryDelaysMs ?? [100, 500, 2000]).map((d) => ms(d, 0, 'closeRetryDelaysMs'));
+    this.#clientMax = ms(o.clientBufferBytes, 8 * MiB, 'clientBufferBytes');
+    this.#clientTotalMax = ms(o.clientBufferTotalBytes, 256 * MiB, 'clientBufferTotalBytes');
+    this.#closeGraceMs = ms(o.closeGraceMs, 30_000, 'closeGraceMs');
     this.#agent = up.protocol === 'https:' ? new https.Agent({ keepAlive: true }) : new http.Agent({ keepAlive: true });
     this.handler = (req, res) => this.#track(this.#handle(req, res));
   }
@@ -181,18 +207,29 @@ class ModelGateway implements Gateway {
     return { url: this.#url, port: a.port };
   }
 
-  async close() {
+  async close(opts: { graceMs?: number } = {}) {
+    // Risk (c): calls in flight are let finish and charged, within the grace period; only then are they cut.
+    this.#closing = true;
     const s = this.#server;
     this.#server = null;
-    if (s) {
-      const closed = new Promise<void>((r) => s.close(() => r()));
-      for (const sock of this.#sockets) sock.destroy();
-      await closed;
-    }
-    // A forward that goes on after its client left (it reads the reply to its end) would keep close() waiting.
-    for (const end of [...this.#forwards]) end('the gateway was shut down before the reply ended');
+    const closed = s ? new Promise<void>((r) => s.close(() => r())) : Promise.resolve();
+    s?.closeIdleConnections();
+    const grace = opts.graceMs ?? this.#closeGraceMs;
+    let timer: NodeJS.Timeout | undefined;
+    const timedOut = await Promise.race([
+      this.settled().then(() => false),
+      new Promise<boolean>((r) => { timer = setTimeout(() => r(true), grace); }),
+    ]);
+    clearTimeout(timer);
+    if (timedOut) for (const end of [...this.#forwards]) end(`the gateway was shut down before the reply ended (after a grace of ${grace} ms)`);
     await this.settled();
+    for (const sock of this.#sockets) sock.destroy();
+    await closed;
     this.#agent.destroy();
+  }
+
+  stats() {
+    return { clientBufferedBytes: this.#buffered, peakClientBufferedBytes: this.#peakBuffered, droppedClients: this.#dropped };
   }
 
   async settled() {
@@ -254,6 +291,7 @@ class ModelGateway implements Gateway {
     for (const [k, v] of Object.entries(extra)) {
       if (v === undefined) continue;
       if (envForbidden(k) || k in ENV_FORCED) throw new Error(`gateway: ${k} cannot be given to the agent: it is another route or credential for model calls, or set by the gateway`);
+      if (ENV_SECRET_NAME.test(k)) throw new Error(`gateway: ${k} looks like a secret (*_KEY, *_TOKEN, *_SECRET, *PASSWORD*) and is not given to the agent`);
       if (typeof v !== 'string') throw new Error(`gateway: ${k} must be a string`);
       if (v.includes(this.#key)) throw new Error(`gateway: ${k} holds the provider's key`);
       env[k] = v;
@@ -299,6 +337,11 @@ class ModelGateway implements Gateway {
       return;
     }
 
+    if (this.#closing) {
+      req.resume();
+      return this.#reply(res, { ...gatewayError(503, 'api_error', 'the gateway is shutting down; try again', true), headers: { 'content-type': 'application/json', 'x-should-retry': 'true', connection: 'close' } });
+    }
+
     const run = this.#authenticate(req.rawHeaders);
     if (!run) {
       req.resume();
@@ -324,10 +367,18 @@ class ModelGateway implements Gateway {
     }
 
     let parsed: unknown;
-    try { parsed = JSON.parse(body.toString('utf8')); } catch { parsed = undefined; }
+    const text = body.toString('utf8');
+    try { parsed = JSON.parse(text); } catch { parsed = undefined; }
     const model = isObj(parsed) ? parsed.model : undefined;
     if (!isObj(parsed) || typeof model !== 'string' || model === '') {
       return this.#reply(res, gatewayError(400, 'invalid_request_error', 'the request body must be a JSON object with a model', false));
+    }
+    // Risk (a): with no key given twice, the provider reads the same object the check reads (./json.ts), so the raw
+    // bytes are forwarded unchanged (REQ-TECH-72).
+    const dup = duplicateKey(text);
+    if (dup !== null) {
+      this.#log({ level: 'warn', event: 'request.refused', creatorId: run.creatorId, projectId: run.projectId, model: clip(model, 100)!, status: 400, reason: `duplicate key ${dup}` });
+      return this.#reply(res, gatewayError(400, 'invalid_request_error', `the request body gives the key ${JSON.stringify(dup.slice(0, 100))} more than once; nothing was forwarded`, false));
     }
     if (!isPricedModel(model, this.#prices)) {
       this.#log({ level: 'warn', event: 'request.refused', creatorId: run.creatorId, projectId: run.projectId, model: clip(model, 100)!, status: 400, reason: 'model not in the price table' });
@@ -401,7 +452,13 @@ class ModelGateway implements Gateway {
    * If the client leaves mid-reply, the provider's reply is still read to its end (REQ-PROD-58: the provider bills
    * the call whether or not the agent is still listening), measured and charged; only a count_tokens request is cut.
    * The provider is given up on, and the call abandoned, if it sends nothing for providerStallMs, if the reply has
-   * not ended within providerMaxMs, or if the gateway is closed.
+   * not ended within providerMaxMs, or if the gateway is closed past its grace.
+   *
+   * F1: the provider's stream is NEVER paused for a slow client. What the client has not taken yet is held for it, up
+   * to clientBufferBytes for this client and clientBufferTotalBytes for all clients together; past either bound the
+   * client is dropped (its connection closed) and the reply is still read to its end, measured and charged. So the
+   * stall deadline measures only the provider's silence, and the call is settled when the provider's reply ends,
+   * whatever the client does.
    */
   #forward(req: http.IncomingMessage, res: http.ServerResponse, client: { gone: boolean }, pathAndQuery: string, body: Buffer, call: Call | null): Promise<void> {
     const up = this.#upstream;
@@ -418,6 +475,27 @@ class ModelGateway implements Gateway {
       let upEnded = false;
       let stallTimer: NodeJS.Timeout | undefined;
       const clientGone = () => client.gone || res.destroyed;
+
+      // What this client has not taken yet, as last counted into this.#buffered (F1).
+      let accounted = 0;
+      const account = () => {
+        const now = res.destroyed ? 0 : res.writableLength;
+        this.#buffered += now - accounted;
+        accounted = now;
+        if (this.#buffered > this.#peakBuffered) this.#peakBuffered = this.#buffered;
+      };
+      const release = () => { this.#buffered -= accounted; accounted = 0; };
+      res.on('drain', account);
+      res.once('close', release);
+      const dropSlowClient = () => {
+        this.#dropped++;
+        this.#log({
+          level: 'warn', event: 'call.client_dropped', callId: call?.callId, creatorId: call?.run.creatorId, projectId: call?.run.projectId,
+          reason: `the client did not take the reply fast enough (${res.writableLength} bytes waiting); dropped, the reply is still read to its end and charged`,
+        });
+        res.destroy();
+        release();
+      };
 
       const stop = (reason: string) => cut(reason);
       const done = () => { clearTimeout(stallTimer); clearTimeout(maxTimer); this.#forwards.delete(stop); };
@@ -481,16 +559,16 @@ class ModelGateway implements Gateway {
           armStall();
           meter?.push(chunk);
           if (clientGone()) return;
-          if (!res.write(chunk)) {
-            r.pause();
-            res.once('drain', () => r.resume());
-          }
+          res.write(chunk);
+          account();
+          if (accounted > this.#clientMax || this.#buffered > this.#clientTotalMax) dropSlowClient();
         });
         r.on('end', () => {
           if (ended) return;
           upEnded = true;
-          if (clientGone()) complete();
-          else res.end(() => complete());
+          // Settled now, from the copy: a client that has not taken the end yet does not hold the charge back.
+          if (!clientGone()) res.end();
+          complete();
         });
         r.on('error', () => {});
         r.on('close', () => { if (!r.complete) cut('the provider connection dropped before the reply ended'); });

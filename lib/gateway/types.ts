@@ -19,6 +19,8 @@ export interface ReportedUsage {
   webSearchRequests?: number;
   /** `usage.inference_geo`, when "us": every token kind at 1.1 times (evidence 1.3). */
   inferenceGeo?: 'us';
+  /** `usage.speed`, when "fast": a floor, at evidence 1.3's fast-mode prices where it lists the model. */
+  speed?: 'fast';
 }
 
 /** A call's settlement, once its reply has been read and its usage measured. All amounts in millionths of a dollar. */
@@ -121,4 +123,13 @@ export interface GatewayOptions {
   providerMaxMs?: number;
   /** Pauses before each retry of a closeCall that threw. Default [100, 500, 2000] ms: four tries in all. */
   closeRetryDelaysMs?: number[];
+  /**
+   * F1: the most held for one client that reads slower than the provider sends (default 8 MiB); past it the client is
+   * dropped and the reply is still read to its end and charged. The provider's stream is never paused.
+   */
+  clientBufferBytes?: number;
+  /** F1: the most held for all slow clients together (default 256 MiB); past it the client being written to is dropped. */
+  clientBufferTotalBytes?: number;
+  /** How long close() lets calls in flight finish and be charged before cutting them (default 30,000 ms). */
+  closeGraceMs?: number;
 }

@@ -257,7 +257,7 @@ describe('REQ-TECH-70 the gateway measures and charges each call from the reply'
     expect(charger.balance('alice')).toBe(10_000_000 - 4 * 300 - 10_300);
   });
 
-  it('W1: a creator at 1 millionth whose call is priced only as a floor is stopped by the next check', async () => {
+  it('W1: a creator at 1 millionth whose call is priced only as a floor is stopped by the next check; a fast-mode reply is floored at evidence 1.3\'s fast price (risk b)', async () => {
     const c = new FakeCharger({ tiny: 1 });
     const g = createGateway({ upstreamBaseUrl: up.url, providerApiKey: KEY, charger: c });
     const gurl = (await g.listen(0, '127.0.0.1')).url;
@@ -268,7 +268,8 @@ describe('REQ-TECH-70 the gateway measures and charges each call from the reply'
     const second = await send(gurl, { headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-opus-5-5', false) });
     await g.close();
     expect([first.status, second.status]).toEqual([200, 402]);
-    expect(c.balance('tiny')).toBe(1 - (50_000 * 4 + 8_000 * 20));
+    // Opus 5.5 fast mode: $8 / $40 per million (evidence 1.3), twice the standard $4 / $20
+    expect(c.balance('tiny')).toBe(1 - (50_000 * 8 + 8_000 * 40));
     expect(c.floors).toHaveLength(1);
   });
 
@@ -319,7 +320,7 @@ describe('REQ-TECH-70 the gateway measures and charges each call from the reply'
     expect(logs).toEqual([]);
   });
 
-  it('iterations or output_tokens_details that report more than the totals are deducted at the totals and raised', async () => {
+  it('iterations that add up to more than the totals are deducted at their sums (risk b); output_tokens_details larger than the total, or unreadable iterations, at the totals; each raised', async () => {
     const token = gw.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
     const base = wireUsage({ input: 100, output: 10 });
     for (const extra of [
@@ -331,7 +332,26 @@ describe('REQ-TECH-70 the gateway measures and charges each call from the reply'
       await send(url, { headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-sonnet-5-5', false) });
     }
     await gw.settled();
-    expect(charger.list().map((c) => [c.state, c.confirmed, c.costUsdMicros])).toEqual([['closed', false, 300], ['closed', false, 300], ['closed', false, 300]]);
+    // the iterations: 150 in x 2 + 15 out x 10 = 450
+    expect(charger.list().map((c) => [c.state, c.confirmed, c.costUsdMicros])).toEqual([['closed', false, 450], ['closed', false, 300], ['closed', false, 300]]);
+  });
+
+  it('risk b: fast mode on a model evidence 1.3 lists prices cache kinds at the same multiple; on a model it does not list, the standard price; an unknown cache-write kind is counted as 5-minute writes', async () => {
+    const token = gw.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
+    const replies: [string, object][] = [
+      ['claude-opus-5-5', { ...wireUsage({ input: 1000, output: 100, cacheRead: 1000, cache5m: 100, cache1h: 100 }), speed: 'fast' }],
+      ['claude-sonnet-5-5', { ...wireUsage({ input: 1000, output: 100 }), speed: 'fast' }],
+      ['claude-sonnet-5-5', { ...wireUsage({ input: 100, output: 10 }), cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 0, ephemeral_24h_input_tokens: 400 } }],
+    ];
+    for (const [model, u] of replies) {
+      up.handle(jsonReply(messageJson(model, u as never)));
+      await send(url, { headers: ANTHROPIC_HEADERS(token), body: requestBody(model, false) });
+    }
+    await gw.settled();
+    // Opus 5.5 standard: 1000x4 + 1000x0.2 + 100x5 + 100x8 + 100x20 = 7,500; fast is twice: 15,000.
+    // Sonnet 5.5 has no fast price in evidence: 3,000. The 24-hour kind: 300 + 400 x 2.5 = 1,300.
+    expect(charger.list().map((c) => [c.confirmed, c.costUsdMicros])).toEqual([[false, 15_000], [false, 3_000], [false, 1_300]]);
+    expect(charger.floors).toHaveLength(3);
   });
 
   it('W1: a request asking for something the gateway cannot price is refused before anything is recorded or forwarded: 400, x-should-retry false', async () => {
@@ -505,5 +525,144 @@ describe('REQ-TECH-70 the gateway measures and charges each call from the reply'
     expect(r.status).toBe(200);
     expect(charger.list()).toHaveLength(0);
     expect(charger.balance('alice')).toBe(10_000_000);
+  });
+});
+
+describe('REQ-TECH-70, REQ-PROD-58: whatever the client does, the reply is read to its end and charged (F1); the request check judges what the provider reads (risk a); close lets calls finish (risk c)', () => {
+  const big = (model: string) => {
+    const events = sseEvents(model, wireUsage({ input: 1000, output: 1 }), 100);
+    const filler = `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'x'.repeat(16_000) } })}\n\n`;
+    return { head: events.slice(0, 2).join(''), filler, tail: events.slice(2).join('') };
+  };
+
+  it('F1: 20 clients that never read, each sent 4 MB: every call charged, each client dropped past its bound, and what the gateway holds for them never passes the stated bound', async () => {
+    const c = new FakeCharger({ alice: 1e12 });
+    // bounds: 256 KiB a client, 1 MiB for all; a chunk from the provider socket is at most 64 KiB
+    const g = createGateway({ upstreamBaseUrl: up.url, providerApiKey: KEY, charger: c, clientBufferBytes: 256 * 1024, clientBufferTotalBytes: 1024 * 1024, providerStallMs: 2_000 });
+    const gurl = new URL((await g.listen(0, '127.0.0.1')).url);
+    const { head, filler, tail } = big('claude-sonnet-5-5');
+    up.handle(async (_req, res) => { res.writeHead(200, ['content-type', 'text/event-stream']); res.write(head); for (let i = 0; i < 250; i++) res.write(filler); res.end(tail); });
+    const token = g.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
+    const http = await import('node:http');
+    const body = requestBody('claude-sonnet-5-5', true);
+    const held: import('node:http').ClientRequest[] = [];
+    for (let i = 0; i < 20; i++) {
+      const req = http.request({ host: gurl.hostname, port: gurl.port, method: 'POST', path: '/v1/messages', headers: ['Host', gurl.host, ...ANTHROPIC_HEADERS(token), 'Content-Length', String(Buffer.byteLength(body))], agent: false }, (res) => res.pause());
+      req.on('error', () => {});
+      req.end(body);
+      held.push(req);
+    }
+    while (c.list().filter((x) => x.state !== 'open').length < 20 || c.list().length < 20) await sleep(20);
+    await g.settled();
+    const st = g.stats();
+    for (const r of held) r.destroy();
+    await g.close();
+    expect(c.list().map((x) => [x.state, x.costUsdMicros])).toEqual(Array(20).fill(['closed', 3000]));
+    expect(st.droppedClients).toBe(20);
+    expect(st.peakClientBufferedBytes).toBeLessThanOrEqual(1024 * 1024 + 20 * 64 * 1024);
+    expect(g.stats().clientBufferedBytes).toBe(0);
+  });
+
+  it('F1: a client slower than the provider but within its bound gets the whole reply byte for byte, and the call is charged when the provider ends, not when the client catches up', async () => {
+    const c = new FakeCharger({ alice: 1e12 });
+    const g = createGateway({ upstreamBaseUrl: up.url, providerApiKey: KEY, charger: c, providerStallMs: 300 });
+    const gurl = (await g.listen(0, '127.0.0.1')).url;
+    const { head, filler, tail } = big('claude-sonnet-5-5');
+    const sent = head + filler.repeat(100) + tail; // about 1.6 MB, under the default 8 MiB
+    up.handle(async (_req, res) => { res.writeHead(200, ['content-type', 'text/event-stream']); res.end(sent); });
+    const token = g.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
+    const http = await import('node:http');
+    const u = new URL(gurl);
+    const body = requestBody('claude-sonnet-5-5', true);
+    let chargedBeforeRead = false;
+    const got = await new Promise<string>((resolve) => {
+      const req = http.request({ host: u.hostname, port: u.port, method: 'POST', path: '/v1/messages', headers: ['Host', u.host, ...ANTHROPIC_HEADERS(token), 'Content-Length', String(Buffer.byteLength(body))], agent: false }, (res) => {
+        res.pause();
+        setTimeout(() => {
+          chargedBeforeRead = c.list()[0]?.state === 'closed';
+          const chunks: Buffer[] = [];
+          res.on('data', (d: Buffer) => chunks.push(d));
+          res.on('end', () => resolve(Buffer.concat(chunks).toString()));
+          res.resume();
+        }, 800);
+      });
+      req.end(body);
+    });
+    await g.settled();
+    await g.close();
+    const r = { body: Buffer.from(got) };
+    expect(r.body.toString()).toBe(sent);
+    expect(chargedBeforeRead).toBe(true);
+    expect(c.list().map((x) => [x.state, x.costUsdMicros])).toEqual([['closed', 3000]]);
+  });
+
+  it('risk a: a key given twice in any object (escaped or not) is refused before forwarding; a key differing only in case from a checked one; container; a context edit that is not a clearing edit', async () => {
+    const token = gw.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
+    const refused = [
+      '{"model":"claude-opus-5-5","max_tokens":100,"speed":"fast","messages":[{"role":"user","content":"go"}],"speed":"standard"}',
+      '{"model":"claude-opus-5-5","max_tokens":100,"sp\\u0065ed":"fast","messages":[],"speed":"standard"}',
+      '{"model":"claude-opus-5-5","max_tokens":100,"tools":[{"type":"code_execution_20250825","name":"c","type":"custom","input_schema":{"type":"object"}}],"messages":[]}',
+      '{"model":"claude-opus-5-5","max_tokens":100,"messages":[{"role":"user","content":[{"type":"text","text":"a","text":"b"}]}]}',
+      JSON.stringify({ model: 'claude-opus-5-5', max_tokens: 100, messages: [], Speed: 'fast' }),
+      JSON.stringify({ model: 'claude-opus-5-5', max_tokens: 100, messages: [], tools: [{ Type: 'code_execution_20250825', name: 'c' }] }),
+      JSON.stringify({ model: 'claude-opus-5-5', max_tokens: 100, messages: [], container: { skills: [] } }),
+      JSON.stringify({ model: 'claude-opus-5-5', max_tokens: 100, messages: [], context_management: { edits: [{ type: 'compact_20260112' }] } }),
+      JSON.stringify({ model: 'claude-opus-5-5', max_tokens: 100, messages: [], context_management: { edits: [], compaction: true } }),
+    ];
+    for (const b of refused) {
+      const r = await send(url, { headers: ANTHROPIC_HEADERS(token), body: b });
+      expect(r.status, b).toBe(400);
+      expect(r.headers['x-should-retry'], b).toBe('false');
+    }
+    expect(up.requests).toHaveLength(0);
+    expect(charger.list()).toHaveLength(0);
+  });
+
+  it('risk a: a body with no duplicate is forwarded byte for byte, whitespace and escapes as sent; clearing context edits (what the SDK sends) are allowed', async () => {
+    up.handle(jsonReply(messageJson('claude-opus-5-5', wireUsage({ input: 10, output: 1 }))));
+    const token = gw.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
+    const allowed = [
+      '{ "model" : "claude-opus-5-5", "max_tokens":100, "messages":[{"role":"user","content":"caf\\u00e9 \\"q\\" a,b"}], "metadata":{"user_id":"u"} }',
+      JSON.stringify({ model: 'claude-opus-5-5', max_tokens: 100, messages: [{ role: 'user', content: 'go' }], context_management: { edits: [{ type: 'clear_thinking_20251015', keep: 'all' }, { type: 'clear_tool_uses_20250919' }] } }),
+      JSON.stringify({ model: 'claude-opus-5-5', max_tokens: 100, messages: [{ role: 'user', content: [{ type: 'text', text: 'a' }, { type: 'text', text: 'a' }] }], container: null }),
+    ];
+    for (const b of allowed) expect((await send(url, { headers: ANTHROPIC_HEADERS(token), body: b })).status, b).toBe(200);
+    await gw.settled();
+    expect(up.requests.map((r) => r.body.toString())).toEqual(allowed);
+  });
+
+  it('risk c: close() lets the calls in flight finish and be charged, refuses new requests meanwhile (503), and cuts what is still running after its grace', async () => {
+    const c = new FakeCharger({ alice: 1e12 });
+    const g = createGateway({ upstreamBaseUrl: up.url, providerApiKey: KEY, charger: c });
+    const gurl = (await g.listen(0, '127.0.0.1')).url;
+    up.handle(async (_req, res) => {
+      res.writeHead(200, ['content-type', 'text/event-stream']);
+      for (const e of sseEvents('claude-sonnet-5-5', wireUsage({ input: 1000, output: 1 }), 100)) { res.write(e); await sleep(60); }
+      res.end();
+    });
+    const token = g.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
+    const replies = Array.from({ length: 5 }, () => send(gurl, { headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-sonnet-5-5', true) }));
+    await sleep(150);
+    const closing = g.close();
+    const late = await send(gurl, { headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-sonnet-5-5', true) }).catch(() => null);
+    await closing;
+    const done = await Promise.all(replies);
+    expect(done.map((r) => r.status)).toEqual(Array(5).fill(200));
+    expect(c.list().map((x) => [x.state, x.costUsdMicros])).toEqual(Array(5).fill(['closed', 3000]));
+    expect(late === null || late.status === 503).toBe(true);
+
+    // a provider that never answers: cut after the grace, abandoned and raised
+    const c2 = new FakeCharger({ alice: 1e12 });
+    const g2 = createGateway({ upstreamBaseUrl: up.url, providerApiKey: KEY, charger: c2 });
+    const g2url = (await g2.listen(0, '127.0.0.1')).url;
+    up.handle(() => { /* never answers */ });
+    const t2 = g2.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
+    void send(g2url, { headers: ANTHROPIC_HEADERS(t2), body: requestBody('claude-sonnet-5-5', false) }).catch(() => null);
+    await sleep(100);
+    const started = Date.now();
+    await g2.close({ graceMs: 300 });
+    expect(Date.now() - started).toBeGreaterThanOrEqual(290);
+    expect(c2.list().map((x) => x.state)).toEqual(['abandoned']);
+    expect(c2.alerts[0].reason).toMatch(/shut down/);
   });
 });

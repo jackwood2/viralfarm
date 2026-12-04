@@ -75,6 +75,11 @@ describe('REQ-TECH-69 model requests go through the gateway, which alone holds t
       expect(() => gw.agentEnvironment(token, {}, { [k]: 'x' }), k).toThrow();
     }
     expect(() => gw.agentEnvironment(token, {}, { SOMETHING: `a${PROVIDER_KEY}b` })).toThrow();
+    // risk d: names that look like a secret are refused; what else extra holds is the caller's responsibility
+    for (const k of ['GITHUB_TOKEN', 'STRIPE_SECRET_KEY', 'stripe_key', 'SUPABASE_SERVICE_ROLE_SECRET', 'DB_PASSWORD', 'PGPASSWORD']) {
+      expect(() => gw.agentEnvironment(token, {}, { [k]: 'x' }), k).toThrow(/looks like a secret/);
+    }
+    expect(gw.agentEnvironment(token, {}, { CLAUDE_CODE_MAX_OUTPUT_TOKENS: '8000', KEYBOARD_LAYOUT: 'us' })).toMatchObject({ CLAUDE_CODE_MAX_OUTPUT_TOKENS: '8000', KEYBOARD_LAYOUT: 'us' });
     gw.endRun(token);
   });
 

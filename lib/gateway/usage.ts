@@ -7,6 +7,19 @@
 //   usage.server_tool_use.web_search_requests                        $10 per 1,000 searches, on top (1.4)
 //   usage.server_tool_use.web_fetch_requests                         no charge beyond the tokens (1.4)
 //
+// Floors (risk b of docs/verification/credits-gateway-2-2026-12-04.md) count every token the reply reports in a
+// known shape, at the standard table, never less:
+//   usage.speed "fast"                    input and output at evidence 1.3's fast-mode prices for the models it lists
+//                                          (Fable 5.2, Opus 5.5, Opus 5); cache kinds at the same multiple of the base
+//                                          input price (evidence 1.1 states them as multiples of it). Other models:
+//                                          standard
+//   a cache-write kind the table lacks      counted as 5-minute writes (the cheapest write)
+//   iterations adding up to more            each kind priced at the larger of the total and the iterations' sum
+//   (a compaction or advisor step)
+// Kinds no evidence prices (a priority tier, a count field the gateway does not know) stay at the standard price or
+// uncounted: such a request is refused before forwarding (unpriceableRequest), so they reach a floor only if the
+// provider reports them anyway, and the floor is raised to the team.
+//
 // A reading has one of three results:
 //   exact      every billed kind in the usage is one of the above: the cost is the call's cost
 //   floor      input and output counts can be read, but something else cannot be priced exactly (fast mode, a
@@ -24,6 +37,16 @@ import type { ReportedUsage } from './types';
 
 /** provider-prices.md 1.4: "web search costs $10 USD per 1,000 searches" = 10,000 millionths of a dollar a search. */
 export const WEB_SEARCH_USD_MICROS_EACH = 10_000;
+/**
+ * provider-prices.md 1.3, "Fast mode": "Fable 5.2 $16 in / $80 out; Opus 5.5 $8 / $40; Opus 5 $10 / $50", in millionths
+ * of a dollar per million tokens. Used only to price a reply that reports `speed: "fast"` (a floor); a request asking
+ * for fast mode is refused.
+ */
+export const FAST_MODE_FROM_EVIDENCE: Readonly<Record<string, { inputMicrosPerMTok: number; outputMicrosPerMTok: number }>> = {
+  'claude-fable-5-2': { inputMicrosPerMTok: 16_000_000, outputMicrosPerMTok: 80_000_000 },
+  'claude-opus-5-5': { inputMicrosPerMTok: 8_000_000, outputMicrosPerMTok: 40_000_000 },
+  'claude-opus-5': { inputMicrosPerMTok: 10_000_000, outputMicrosPerMTok: 50_000_000 },
+};
 /** provider-prices.md 1.3: "using `inference_geo: "us"` applies a 1.1x pricing multiplier" on all token categories. */
 const US_NUM = 11n;
 const US_DEN = 10n;
@@ -115,10 +138,10 @@ export function readUsage(raw: unknown, model: unknown): UsageReading {
         if (v === null || v === undefined) continue;
         if (!isCount(v)) { floor.push(`usage.cache_creation.${k} is not a whole number (${show(v)}); counted as 0`); continue; }
         if (!CACHE_KINDS.has(k)) {
-          if (v > 0) floor.push(`usage.cache_creation.${k} (${v}) is a cache-write kind the price table does not price; not counted`);
+          if (v > 0) { floor.push(`usage.cache_creation.${k.slice(0, 60)} (${v}) is a cache-write kind the price table does not price; counted as 5-minute writes`); c5 += v; }
           continue;
         }
-        if (k === 'ephemeral_5m_input_tokens') c5 = v; else c1 = v;
+        if (k === 'ephemeral_5m_input_tokens') c5 += v; else c1 = v;
       }
     }
   }
@@ -158,7 +181,11 @@ export function readUsage(raw: unknown, model: unknown): UsageReading {
     floor.push(`usage.${field} is ${show(v)}, which the price table does not price; priced as standard`);
   };
   standard('service_tier', ['standard']);
-  standard('speed', ['standard']);
+  let fast = false;
+  if (raw.speed === 'fast') {
+    fast = true;
+    floor.push('usage.speed is "fast": priced at evidence 1.3\'s fast-mode prices where it lists the model (cache kinds at the same multiple of the base input price), else at the standard price');
+  } else standard('speed', ['standard']);
   let us = false;
   if (raw.inference_geo === 'us') us = true;
   else standard('inference_geo', ['global']);
@@ -177,6 +204,7 @@ export function readUsage(raw: unknown, model: unknown): UsageReading {
   // iterations: on the one real reply seen, a single entry repeating the top-level counts. What it holds with more
   // than one iteration was not observed; if the entries add up to more than the top-level counts, the difference
   // may be billed and is not priced here, so the call is raised.
+  const iterOver: Record<string, number> = {};
   const its = raw.iterations;
   if (its !== undefined && its !== null) {
     if (!Array.isArray(its)) floor.push('usage.iterations is not a list');
@@ -197,7 +225,10 @@ export function readUsage(raw: unknown, model: unknown): UsageReading {
       else {
         const top: Record<string, number> = { input_tokens: raw.input_tokens as number, output_tokens: raw.output_tokens as number, cache_read_input_tokens: cacheRead, cache_creation_input_tokens: hasCacheTotal ? cacheTotal : c5 + c1 };
         const over = ITERATION_COUNTS.filter((k) => (sums[k] ?? 0) > top[k]);
-        if (over.length) floor.push(`usage.iterations add up to more than the totals for ${over.join(', ')}; only the totals priced`);
+        if (over.length) {
+          floor.push(`usage.iterations add up to more than the totals for ${over.join(', ')}; priced at the iterations' sums`);
+          for (const k of over) iterOver[k] = (sums[k] as number) - top[k];
+        }
       }
     }
   }
@@ -210,14 +241,16 @@ export function readUsage(raw: unknown, model: unknown): UsageReading {
 
   const usage: ReportedUsage = {
     model: name,
-    inputTokens: raw.input_tokens as number,
-    outputTokens: raw.output_tokens as number,
-    cacheReadInputTokens: cacheRead,
-    cacheWrite5mInputTokens: c5,
+    inputTokens: (raw.input_tokens as number) + (iterOver.input_tokens ?? 0),
+    outputTokens: (raw.output_tokens as number) + (iterOver.output_tokens ?? 0),
+    cacheReadInputTokens: cacheRead + (iterOver.cache_read_input_tokens ?? 0),
+    // Cache writes the iterations add beyond the total: priced as 5-minute writes, the cheaper of the two.
+    cacheWrite5mInputTokens: c5 + (iterOver.cache_creation_input_tokens ?? 0),
     cacheWrite1hInputTokens: c1,
   };
   if (searches > 0) usage.webSearchRequests = searches;
   if (us) usage.inferenceGeo = 'us';
+  if (fast) usage.speed = 'fast';
   if (floor.length) return { ok: false, reason: floor.join('; ').slice(0, 2000), floor: { usage, unknownFields } };
   return { ok: true, usage };
 }
@@ -251,13 +284,22 @@ export function costUsdMicros(u: ReportedUsage, table: Record<string, PriceEntry
   const tiers = tiersOf(u.model);
   const tier = tiers.find((t) => t.maxPromptTokens === null || prompt <= t.maxPromptTokens) ?? tiers[tiers.length - 1];
   const p = table[tier.priceKey];
-  let total =
+  const inputSide =
     BigInt(u.inputTokens) * BigInt(p.inputMicrosPerMTok) +
-    BigInt(u.outputTokens) * BigInt(p.outputMicrosPerMTok) +
     BigInt(u.cacheReadInputTokens) * BigInt(p.cacheReadMicrosPerMTok) +
     BigInt(u.cacheWrite5mInputTokens) * BigInt(p.cacheWrite5mMicrosPerMTok) +
     BigInt(u.cacheWrite1hInputTokens) * BigInt(p.cacheWrite1hMicrosPerMTok);
+  const outputSide = BigInt(u.outputTokens) * BigInt(p.outputMicrosPerMTok);
+  let total = inputSide + outputSide;
   let den = 1_000_000n;
+  const f = u.speed === 'fast' && has(FAST_MODE_FROM_EVIDENCE, tier.priceKey) ? FAST_MODE_FROM_EVIDENCE[tier.priceKey] : null;
+  if (f) {
+    // Every input-side kind scaled by fast input / standard input, output by fast output / standard output.
+    const si = BigInt(p.inputMicrosPerMTok);
+    const so = BigInt(p.outputMicrosPerMTok);
+    total = inputSide * BigInt(f.inputMicrosPerMTok) * so + outputSide * BigInt(f.outputMicrosPerMTok) * si;
+    den *= si * so;
+  }
   if (u.inferenceGeo === 'us') { total *= US_NUM; den *= US_DEN; }
   const micros = (total + den - 1n) / den + BigInt(u.webSearchRequests ?? 0) * BigInt(WEB_SEARCH_USD_MICROS_EACH);
   if (micros > BigInt(Number.MAX_SAFE_INTEGER)) return { ok: false, reason: 'the cost is past a safe integer' };
@@ -305,6 +347,16 @@ const PRICED_SERVER_TOOL_TYPE = /^(web_search|web_fetch)_[0-9]{8}$/;
  */
 export function unpriceableRequest(body: Record<string, unknown>): string | null {
   const s = (k: string) => body[k];
+  // A key that differs from a checked one only in case: what the provider makes of it is not in evidence (risk a).
+  for (const k of Object.keys(body)) {
+    const lk = k.toLowerCase();
+    if (CHECKED_TOP.has(lk) && k !== lk) return `the field ${show(k)} differs only in case from ${lk}, which the gateway checks`;
+  }
+  // container: skills and code run in a container, billed per container-hour against an allowance the organisation
+  // shares (evidence 1.4): no one call can be priced.
+  if (s('container') !== undefined && s('container') !== null) return 'container (code execution and skills, billed per container-hour) has no price the gateway can apply';
+  const cm = contextManagementProblem(s('context_management'));
+  if (cm) return cm;
   if (s('speed') !== undefined && s('speed') !== null && s('speed') !== 'standard') return `speed ${show(s('speed'))} has no price the gateway can apply`;
   if (s('service_tier') !== undefined && s('service_tier') !== null && s('service_tier') !== 'standard_only') return `service_tier ${show(s('service_tier'))} can select a tier the gateway has no price for (only "standard_only" is accepted)`;
   if (s('inference_geo') !== undefined && s('inference_geo') !== null && s('inference_geo') !== 'global' && s('inference_geo') !== 'us') return `inference_geo ${show(s('inference_geo'))} has no price the gateway can apply`;
@@ -314,6 +366,7 @@ export function unpriceableRequest(body: Record<string, unknown>): string | null
   if (Array.isArray(tools)) {
     for (let i = 0; i < tools.length && i < 10_000; i++) {
       const t = tools[i];
+      if (isObj(t)) for (const k of Object.keys(t)) if (k !== 'type' && k.toLowerCase() === 'type') return `tools[${i}] has a field ${show(k)} that differs only in case from type`;
       if (!isObj(t) || t.type === undefined || t.type === null || t.type === 'custom') continue;
       if (typeof t.type !== 'string') return `tools[${i}] has a type that is not a string`;
       if (CLIENT_TOOL_TYPE.test(t.type) || PRICED_SERVER_TOOL_TYPE.test(t.type)) continue;
@@ -321,5 +374,34 @@ export function unpriceableRequest(body: Record<string, unknown>): string | null
     }
     if (tools.length > 10_000) return 'more than 10,000 tools';
   }
+  return null;
+}
+
+/** Top-level fields the request check reads; a key equal to one of them but for case is refused. */
+const CHECKED_TOP = new Set(['model', 'speed', 'service_tier', 'inference_geo', 'mcp_servers', 'tools', 'container', 'context_management']);
+
+/**
+ * context_management. The Agent SDK sends it on every turn (docs/research/agent-sdk-gateway-probe-2026-12-04.md,
+ * section 1), so it cannot be refused outright. Allowed: `{ edits: [...] }` whose every edit is a clearing edit
+ * (`clear_tool_uses_*`, `clear_thinking_*`): it removes content from the prompt, whose tokens the reply's usage reports
+ * and the table prices. Refused: any other edit (`compact_*` runs a summarising step of its own, reported in
+ * `iterations` beyond the totals, which no evidence prices) and any other key. If the real SDK sends something else,
+ * every call is refused with a 400 naming it: loud, not silent.
+ */
+const CLEARING_EDIT = /^clear_(tool_uses|thinking)_[0-9]{8}$/;
+function contextManagementProblem(cm: unknown): string | null {
+  if (cm === undefined || cm === null) return null;
+  if (!isObj(cm)) return 'context_management is not an object';
+  for (const k of Object.keys(cm)) if (k !== 'edits') return `context_management.${k.slice(0, 60)} has no price the gateway can apply`;
+  const edits = cm.edits;
+  if (edits === undefined || edits === null) return null;
+  if (!Array.isArray(edits)) return 'context_management.edits is not a list';
+  for (let i = 0; i < edits.length && i < 1_000; i++) {
+    const e = edits[i];
+    if (!isObj(e)) return `context_management.edits[${i}] is not an object`;
+    for (const k of Object.keys(e)) if (k !== 'type' && k.toLowerCase() === 'type') return `context_management.edits[${i}] has a field ${show(k)} that differs only in case from type`;
+    if (typeof e.type !== 'string' || !CLEARING_EDIT.test(e.type)) return `context_management.edits[${i}] of type ${show(e.type)} is not a clearing edit; it has no price the gateway can apply`;
+  }
+  if (edits.length > 1_000) return 'more than 1,000 context_management edits';
   return null;
 }

@@ -18,6 +18,7 @@ const gateway = createGateway({
   // priceTable: defaults to lib/agent/prices.ts loadPriceTable()
   // creditRefusal: defaults to defaultCreditRefusal() (see below)
   // providerStallMs: 600000, providerMaxMs: 3600000, closeRetryDelaysMs: [100, 500, 2000] (see below)
+  // clientBufferBytes: 8 MiB, clientBufferTotalBytes: 256 MiB, closeGraceMs: 30000 (see below)
 });
 const { url } = await gateway.listen(8787, '127.0.0.1');
 ```
@@ -54,7 +55,9 @@ section 4):
   `CLAUDE_CODE_SKIP_*AUTH*`, `CLAUDE_CODE_OAUTH*`, `CLAUDE_CODE_API_KEY*`, `CLAUDE_CODE_CLIENT_CERT/KEY`,
   `AWS_*`, `GOOGLE_*`, `GCLOUD_*`, `CLOUDSDK_*`, `AZURE_*`, `VERTEX_*`, `HTTP(S)_PROXY`, `ALL_PROXY`,
   `NO_PROXY`, `FTP_PROXY` (any case), `NODE_TLS_*`, `NODE_EXTRA_CA_CERTS`, `SSL_CERT_*`, `NODE_OPTIONS`;
-  so does a value holding the provider's key;
+  so does a name that looks like a secret (`*_KEY`, `*_TOKEN`, `*_SECRET`, anything with `PASSWORD`, any
+  case), and a value holding the provider's key. **Anything else in `extra` is the caller's
+  responsibility**: a database address, or the key encoded, is passed if the caller passes it;
 - then, overriding anything: `ANTHROPIC_BASE_URL` (the gateway), `ANTHROPIC_API_KEY` (the run
   credential), `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` and `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`.
   Without the first, the probe (`docs/research/agent-sdk-gateway-probe-2026-12-04.md`) saw the SDK
@@ -68,12 +71,13 @@ If the gateway is reached at a different address than the one it bound (a contai
 
 | Request | What happens |
 |---|---|
-| `POST /v1/messages` (any query string) | credential checked → model must be in the price table, and nothing asked for that has no price (else 400) → `canSpend` (else the credit refusal) → `openCall` → forwarded → reply passed on as it arrives → measured → `closeCall` (exact or floor) or `abandonCall` |
+| `POST /v1/messages` (any query string) | credential checked → no key given twice in any object, model must be in the price table, and nothing asked for that has no price (else 400) → `canSpend` (else the credit refusal) → `openCall` → forwarded → reply passed on as it arrives → measured → `closeCall` (exact or floor) or `abandonCall` |
 | `POST /v1/messages/count_tokens` | credential checked → forwarded; no balance check, not recorded, not charged |
 | `HEAD` or `GET /api/hello` | the SDK's reachability check (it carries no credential): 200, empty, not logged, nothing forwarded |
 | anything else | 404; nothing forwarded |
 
-No credential, an unknown one, an ended run's, or two that disagree: 401, nothing forwarded.
+No credential, an unknown one, an ended run's, or two that disagree: 401, nothing forwarded. While
+`close()` runs: 503 with `x-should-retry: true`, nothing forwarded.
 
 ## Guaranteed (tested: `tests/req-tech-69.spec.ts` … `73`)
 
@@ -100,7 +104,19 @@ No credential, an unknown one, an ended run's, or two that disagree: 401, nothin
   should a reply ever report a tier other than standard, it is charged as a floor and raised); an `inference_geo`
   other than `global` or `us`; a tool whose `type` is a server tool other than `web_search_*` and
   `web_fetch_*` (code execution is billed per container-hour against an allowance the organisation
-  shares, so no one call can be priced; other server tools have no price); a non-empty `mcp_servers`.
+  shares, so no one call can be priced; other server tools have no price); a non-empty `mcp_servers`;
+  **a key given twice in any object at any depth** (keys compared after their escapes are decoded); a
+  top-level key differing only in case from one the check reads (`Speed`, `Service_Tier`, ...), or a tool's
+  or context edit's `Type`; a non-null **`container`** (skills and code execution, billed per container-hour,
+  evidence 1.4: no one call can be priced); a **`context_management`** other than `{edits: [...]}` whose every
+  edit is a clearing edit (`clear_tool_uses_*`, `clear_thinking_*`). Clearing edits are allowed because the
+  Agent SDK sends `context_management` on every turn (the probe, section 1) and they only shrink the prompt,
+  whose tokens the reply reports; `compact_*` runs a summarising step reported beyond the totals, which no
+  evidence prices. If the real SDK sends another edit, every call is refused with a 400 naming it.
+  **Why raw bytes are still forwarded** (risk a): the only way the provider can read a different value from
+  a body `JSON.parse` accepts is a duplicated key (`JSON.parse` keeps the last; RFC 8259 leaves it open);
+  with none, every conforming parser builds the same object, so the check judges what the provider reads
+  and the body passes unchanged (`REQ-TECH-72`). (`lib/gateway/json.ts`.)
   Why 400 and not 402: these requests come only from a misconfiguration of ours, never from a creator; a
   402 is what the host reads as "out of credits" and turns into a pause asking the creator to pay. The
   probe measured that the SDK re-sends a 400 up to five times with fewer betas: each is refused here at
@@ -114,8 +130,12 @@ No credential, an unknown one, an ended run's, or two that disagree: 401, nothin
   does not know (any positive number in it), `output_tokens_details` parts larger than `output_tokens`,
   `iterations` that add up to more than the totals, an optional count that is not a whole number
   (counted as 0), or a reply naming a model the table lacks (a dated id: priced at the requested model).
-  The floor is what can be priced at the standard table, so the creator at zero is stopped by the next
-  check. `output_tokens_details` and `iterations` as real replies carry them are priced exactly, with no
+  **The floor counts every token the reply reports in a known shape** (risk b): `speed: "fast"` at evidence
+  1.3's fast-mode prices for the models it lists (Fable 5.2, Opus 5.5, Opus 5: input and output as quoted,
+  cache kinds at the same multiple of the base input price; other models standard); a cache-write kind the
+  table lacks counted as 5-minute writes; `iterations` that add up to more than the totals priced at their
+  sums, kind by kind. A priority tier or an unknown count field has no price in evidence: standard price, or
+  uncounted (such requests are refused up front). A floor is zero only when the reply reports no token. `output_tokens_details` and `iterations` as real replies carry them are priced exactly, with no
   warning.
 - **Left unconfirmed → `abandonCall`, once**, with nothing deducted: the provider connection drops or
   cannot be reached, it sends nothing for `providerStallMs` (default 10 minutes) or the reply has not
@@ -126,7 +146,22 @@ No credential, an unknown one, an ended run's, or two that disagree: 401, nothin
   iteratively, never recursed into).
 - **A client that disconnects mid-reply does not cut the provider off**: the reply is read to its end
   (within the deadlines above), measured and charged, because the provider bills it either way
-  (REQ-PROD-58). A client that leaves before its request is forwarded has nothing forwarded (if the call
+  (REQ-PROD-58).
+- **The provider's stream is never paused for a slow client** (F1 of
+  `docs/verification/credits-gateway-2-2026-12-04.md`). What a client has not taken yet is held for it, up
+  to `clientBufferBytes` (default 8 MiB) for that client and `clientBufferTotalBytes` (default 256 MiB) for
+  all clients together; past either, that client is dropped (connection closed, logged
+  `call.client_dropped`) and the reply is still read to its end, measured and charged. So
+  `providerStallMs` measures only the provider's silence, and **the call is settled when the provider's
+  reply ends**, not when the client has taken it. Memory held for slow clients: at most
+  `clientBufferTotalBytes` plus one provider chunk (≤ 64 KiB) per call; `stats()` reports it
+  (`clientBufferedBytes`, `peakClientBufferedBytes`, `droppedClients`). Why buffer-then-drop rather than a
+  short client deadline: a client that is briefly slow over a large reply keeps its reply; one that does not
+  read costs bounded memory, and losing its reply costs it only a retry, never ViralFarm the call.
+  (Separately, each non-streamed reply's measuring copy is up to `maxReplyCopyBytes`, 64 MiB.)
+- **`close({graceMs?})`** stops taking connections, answers new requests 503, and lets every call in flight
+  finish and be charged; only a call still running after `graceMs` (default `closeGraceMs`, 30 s) is cut and
+  abandoned (raised). Give a deploy at least that long before killing the process. A client that leaves before its request is forwarded has nothing forwarded (if the call
   was already recorded, it is closed at 0). Only a `count_tokens` request is cut when its client leaves.
 - **A `closeCall` that throws is retried** after each of `closeRetryDelaysMs` (default 100, 500, 2,000
   ms: four tries), each failure logged as `call.close_failed` with the cost. If every try fails, the call
@@ -162,8 +197,11 @@ measured; any other encoding leaves the call unconfirmed.
   raised) until the lists are corrected.
 - What `iterations` holds when a reply has more than one iteration was not observed: the gateway prices
   the top-level totals and raises the call if the iterations add up to more.
-- The request checks read the top level of the body and each tool's `type` only; the server-tool lists
-  are by `type` prefix and will need a look when the API adds tools.
+- The request checks read the top level of the body, each tool's `type` and `context_management`, and
+  scan every object for duplicated keys; the server-tool lists are by `type` prefix and will need a look
+  when the API adds tools. What the provider does with a duplicated key or a differently cased field is not
+  in evidence: both are refused rather than guessed. What the SDK's real `context_management` holds was not
+  recorded by the probe (only the field's name).
 - Run credentials live in memory: a restarted gateway forgets them (runs must be re-issued).
 - Balance checks are per request; concurrent calls for one creator can each pass at a small positive
   balance, so the deficit is bounded only by the calls in flight (`REQ-PROD-62` allows this).

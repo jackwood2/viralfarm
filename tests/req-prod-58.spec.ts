@@ -15,7 +15,11 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { createLedgerTestDb, newCreator, project, key, env, CREDIT, sumOfEntries, type LedgerTestDb } from './helpers/credits-db';
 import { startUpstream, send, jsonReply, sseReply, messageJson, wireUsage, sseEvents, ANTHROPIC_HEADERS, requestBody, type Upstream } from './helpers/gateway';
 import { createGateway, type Gateway, type Charger } from '../lib/gateway';
-import { CreditsCharger, balance, purchaseCredits, unsettledModelCalls, modelCall } from '../lib/credits';
+import pg from 'pg';
+import { randomUUID } from 'node:crypto';
+import { CreditsCharger, balance, purchaseCredits, unsettledModelCalls, modelCall, raiseOpenModelCalls, settleModelCallByHand } from '../lib/credits';
+import { health } from '../lib/ops';
+import { opsTestConfig } from './helpers/ops-db';
 
 const KEY = 'sk-ant-test-provider-key-58';
 let t: LedgerTestDb;
@@ -221,5 +225,86 @@ describe('REQ-PROD-58 every model call is deducted from its creator, through the
     // The team can settle it afterwards through the same adapter.
     await charger.closeCall({ callId: open[0].callId, costUsdMicros: 3000, usage: { model: 'claude-sonnet-5-5', inputTokens: 1000, outputTokens: 100, cacheReadInputTokens: 0, cacheWrite5mInputTokens: 0, cacheWrite1hInputTokens: 0 }, providerRequestId: null, confirmed: true });
     expect(await balance(t.pool, creatorId)).toBe(4 * CREDIT);
+  });
+});
+
+describe('REQ-PROD-58, REQ-TECH-70: a call left open is raised to the team once and settled by hand; deductions are never lost to the isolation level', () => {
+  const later = (minutes: number) => new Date(Date.now() + minutes * 60_000);
+
+  it('raiseOpenModelCalls raises each call open longer than OPEN_MODEL_CALL_ALERT_MINUTES exactly once, with creator, project, model and age; the health report counts and flags it', async () => {
+    const { creatorId } = await newCreator(t.pool);
+    const projectId = project();
+    const callId = randomUUID();
+    await charger.openCall({ callId, creatorId, projectId, runId: 'run-crashed', model: 'claude-sonnet-5-5' });
+    // not yet old enough (default 90 minutes)
+    expect((await raiseOpenModelCalls(t.pool, { now: later(60), env: env() })).filter((a) => a.callId === callId)).toEqual([]);
+    // run twice, and twice at once: one alert
+    const runs = await Promise.all([raiseOpenModelCalls(t.pool, { now: later(120), env: env() }), raiseOpenModelCalls(t.pool, { now: later(120), env: env() })]);
+    const again = await raiseOpenModelCalls(t.pool, { now: later(240), env: env() });
+    const mine = [...runs.flat(), ...again].filter((a) => a.callId === callId);
+    expect(mine).toHaveLength(1);
+    expect(mine[0]).toMatchObject({ creatorId, projectId, model: 'claude-sonnet-5-5', runId: 'run-crashed' });
+    expect(mine[0].ageSeconds).toBeGreaterThanOrEqual(119 * 60);
+    const { rows } = await t.pool.query(`select kind from alerts where detail->>'callId' = $1`, [callId]);
+    expect(rows.map((r) => r.kind)).toEqual(['model_call_open']);
+    // a setting changes the threshold
+    const c2 = randomUUID();
+    await charger.openCall({ callId: c2, creatorId, projectId, runId: 'r', model: 'claude-sonnet-5-5' });
+    expect((await raiseOpenModelCalls(t.pool, { now: later(6), env: env({ OPEN_MODEL_CALL_ALERT_MINUTES: '5' }) })).map((a) => a.callId)).toContain(c2);
+    const h = await health(t.pool, { now: later(120), config: opsTestConfig(), alertDeliveryConfigured: true, tasks: [] });
+    expect(h.providerCalls.modelCalls.open).toBeGreaterThanOrEqual(2);
+    expect(h.providerCalls.modelCalls.staleOpen).toBeGreaterThanOrEqual(2);
+    expect(h.providerCalls.notYetCounted.open).toBeGreaterThanOrEqual(2);
+    expect(h.flags).toContain('model_calls_open_stale');
+  });
+
+  it('settleModelCallByHand deducts the stated cost as the call\'s own model charge and records who and why; a replay changes nothing; a settled call is refused', async () => {
+    const { creatorId } = await newCreator(t.pool);
+    await buy(creatorId, 10 * CREDIT);
+    const callId = randomUUID();
+    await charger.openCall({ callId, creatorId, projectId: project(), runId: 'r', model: 'claude-sonnet-5-5' });
+    const input = { callId, costUsdMicros: 3000, settledBy: 'ops@team', reason: 'provider console: req_01 billed $0.003' };
+    const rec = await settleModelCallByHand(t.pool, input, { env: env() });
+    expect(rec).toMatchObject({ outcome: 'charged_by_hand', costUsdMicros: 3000, settledBy: 'ops@team' });
+    expect(await settleModelCallByHand(t.pool, input, { env: env() })).toMatchObject({ outcome: 'charged_by_hand' });
+    expect(await balance(t.pool, creatorId)).toBe(4 * CREDIT);
+    await expect(settleModelCallByHand(t.pool, { ...input, costUsdMicros: 1 }, { env: env() })).rejects.toMatchObject({ code: 'already_settled' });
+    await expect(settleModelCallByHand(t.pool, { ...input, settledBy: ' ' }, { env: env() })).rejects.toMatchObject({ code: 'invalid' });
+  });
+
+  it('the database refuses a settlement naming an entry that is not the call\'s own model charge at its cost (another creator\'s, another call\'s, another amount)', async () => {
+    const A = await newCreator(t.pool);
+    const projectId = project();
+    const callId = randomUUID();
+    await charger.openCall({ callId, creatorId: A.creatorId, projectId, runId: 'r', model: 'claude-sonnet-5-5' });
+    const other = randomUUID();
+    await charger.openCall({ callId: other, creatorId: A.creatorId, projectId, runId: 'r', model: 'claude-sonnet-5-5' });
+    await charger.closeCall({ callId: other, costUsdMicros: 500, usage: { model: 'claude-sonnet-5-5', inputTokens: 250, outputTokens: 0, cacheReadInputTokens: 0, cacheWrite5mInputTokens: 0, cacheWrite1hInputTokens: 0 }, providerRequestId: null, confirmed: true });
+    const otherEntry = (await modelCall(t.pool, other))!.entryId;
+    const r = await t.pool.query(`update credit_model_calls set outcome = 'charged', cost_usd_micros = 500, entry_id = $2, usage = '{}'::jsonb where call_id = $1`, [callId, otherEntry]).then(() => 'ok', (e) => e.code);
+    expect(r).toBe('23514');
+    expect((await modelCall(t.pool, callId))!.outcome).toBe('open');
+  });
+
+  it('F4: at SERIALIZABLE and REPEATABLE READ session defaults, the charger\'s own transactions run at READ COMMITTED: 100 calls of one creator answered at once are all charged', async () => {
+    for (const level of ['serializable', 'repeatable\\ read']) {
+      const pool = new pg.Pool({ connectionString: t.url, max: 50, options: `-c default_transaction_isolation=${level}` });
+      const g = createGateway({ upstreamBaseUrl: up.url, providerApiKey: KEY, charger: new CreditsCharger(pool, { env: env() }), closeRetryDelaysMs: [] });
+      const gurl = (await g.listen(0, '127.0.0.1')).url;
+      try {
+        const { creatorId } = await newCreator(t.pool);
+        await buy(creatorId, 1_000 * CREDIT);
+        const token = g.issueRunCredential({ creatorId, projectId: project() });
+        up.handle(jsonReply(messageJson('claude-sonnet-5-5', SONNET_3000)));
+        await Promise.all(Array.from({ length: 100 }, () => send(gurl, { headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-sonnet-5-5', false) })));
+        await g.settled();
+        const { rows } = await t.pool.query(`select outcome, count(*)::int as n from credit_model_calls where creator_id = $1 group by 1`, [creatorId]);
+        expect(rows, level).toEqual([{ outcome: 'charged', n: 100 }]);
+        expect(await balance(t.pool, creatorId)).toBe(400 * CREDIT);
+      } finally {
+        await g.close();
+        await pool.end();
+      }
+    }
   });
 });

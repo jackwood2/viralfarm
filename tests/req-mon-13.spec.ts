@@ -2,11 +2,13 @@
 // the same balance and fill a deficit first.
 // RTM: a verified purchase of extra credits by a creator on a paid plan adds them to the balance, a
 // deficit filled first; without a paid plan the purchase is refused.
+// REQ-MON-14 as amended (DECISIONS-PENDING 82): bought credits are held apart from plan credits (one balance shown;
+// the parts derived from the entries), outside the rollover cap, spent after plan credits.
 // The purchase's verification (Stripe) is not built here: the caller says it is verified, and whether
 // the creator has a paid plan.
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { createLedgerTestDb, newCreator, project, key, env, CREDIT, entryCount, type LedgerTestDb } from './helpers/credits-db';
-import { balance, charge, purchaseCredits } from '../lib/credits';
+import { balance, balanceParts, charge, grantPlanCredits, purchaseCredits, rollover } from '../lib/credits';
 
 let t: LedgerTestDb;
 beforeAll(async () => (t = await createLedgerTestDb('cmon13')));
@@ -56,5 +58,15 @@ describe('REQ-MON-13 buying extra credits', () => {
     expect(b.duplicate).toBe(true);
     expect(b.entry.id).toBe(a.entry.id);
     expect(await balance(t.pool, creatorId)).toBe(50 * CREDIT);
+  });
+
+  it('bought credits join the one balance but are held apart from plan credits: the deficit is filled first, the rest is bought, and the month\'s turn does not touch it (REQ-MON-14 as amended)', async () => {
+    const { creatorId } = await newCreator(t.pool);
+    await charge(t.pool, { creatorId, projectId: project(), kind: 'model', providerCostUsdMicros: 1_500, idempotencyKey: key() }, { env: env() }); // -3
+    await purchaseCredits(t.pool, { creatorId, microCredits: 100 * CREDIT, hasPaidPlan: true, verified: true, idempotencyKey: key() });
+    await grantPlanCredits(t.pool, { creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env() });
+    expect(await balanceParts(t.pool, creatorId, { env: env() })).toMatchObject({ balanceMicroCredits: 20_097 * CREDIT, planMicroCredits: 20_000 * CREDIT, boughtMicroCredits: 97 * CREDIT, deficitMicroCredits: 0 });
+    await rollover(t.pool, { creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env() });
+    expect(await balance(t.pool, creatorId)).toBe(5_097 * CREDIT);
   });
 });

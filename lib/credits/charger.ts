@@ -8,12 +8,15 @@
 // "Raised to the team" is a row of the alerts table (kinds model_call_floor, model_call_abandoned), written in the
 // same transaction as the settlement, the channel REQ-TECH-67's alerts already use.
 import type { Charger, CloseCall, MeasuredCall } from '../gateway/types';
-import { atomically, int, type Db, type Tx } from './db';
-import type { Env } from './config';
+import { atomically as atomicallyAt, int, RC, type Db, type Tx } from './db';
+import { readSetting, type Env } from './config';
 import { CreditsError } from './errors';
 import { canSpend, charge } from './credits';
 
-export type ModelCallOutcome = 'open' | 'charged' | 'charged_floor' | 'abandoned';
+/** The charger's writes run in their own READ COMMITTED transaction whatever the session default (F4). */
+const atomically = <T>(db: Db, fn: (tx: Tx) => Promise<T>): Promise<T> => atomicallyAt(db, fn, RC);
+
+export type ModelCallOutcome = 'open' | 'charged' | 'charged_floor' | 'abandoned' | 'charged_by_hand';
 
 export interface ModelCallRecord {
   callId: string;
@@ -29,6 +32,8 @@ export interface ModelCallRecord {
   usage: unknown;
   providerRequestId: string | null;
   reason: string | null;
+  /** charged_by_hand: who in the team settled it. */
+  settledBy: string | null;
 }
 
 export interface CreditsChargerOptions {
@@ -62,6 +67,7 @@ function toRecord(r: Record<string, unknown>): ModelCallRecord {
     usage: r.usage ?? null,
     providerRequestId: (r.provider_request_id as string | null) ?? null,
     reason: (r.reason as string | null) ?? null,
+    settledBy: (r.settled_by as string | null) ?? null,
   };
 }
 
@@ -175,4 +181,85 @@ export async function unsettledModelCalls(db: Db, opts: { openedBefore?: Date } 
     [opts.openedBefore ?? null],
   );
   return rows.map(toRecord);
+}
+
+export interface OpenCallAlert {
+  alertId: number;
+  callId: string;
+  creatorId: string;
+  projectId: string;
+  runId: string;
+  model: string;
+  openedAt: Date;
+  ageSeconds: number;
+}
+
+/**
+ * F5 of docs/verification/credits-gateway-2-2026-12-04.md (REQ-TECH-70: "raised to the team"). For the ops side to
+ * call on a timer: raises one alert (kind model_call_open) for every model call still open longer than
+ * OPEN_MODEL_CALL_ALERT_MINUTES (default 90: longer than the gateway's providerMaxMs and its close retries, so a call
+ * still being read is never raised), with the creator, project, run, model and age, so the team can settle it
+ * (settleModelCallByHand). Exactly once per call, however often or concurrently it runs: a unique index on the alert's
+ * operation_key (model_call_open:<call id>). Returns the alerts written by this run. `now` defaults to the database's
+ * clock.
+ */
+export async function raiseOpenModelCalls(db: Db, opts: { now?: Date; env?: Env } = {}): Promise<OpenCallAlert[]> {
+  const minutes = readSetting('OPEN_MODEL_CALL_ALERT_MINUTES', opts.env ?? process.env);
+  const { rows } = await db.query(
+    `with t as (select coalesce($1::timestamptz, now()) as now)
+     insert into alerts (kind, operation_key, detail)
+     select 'model_call_open', 'model_call_open:' || c.call_id::text,
+            jsonb_build_object('callId', c.call_id, 'creatorId', c.creator_id, 'projectId', c.project_id, 'runId', c.run_id,
+                               'model', c.model, 'openedAt', c.opened_at,
+                               'ageSeconds', floor(extract(epoch from (t.now - c.opened_at)))::bigint,
+                               'reason', 'a model call is still open: the gateway stopped between forwarding it and settling its reply; settle it by hand (settleModelCallByHand) at the provider''s cost')
+       from credit_model_calls c, t
+      where c.outcome = 'open' and c.opened_at < t.now - make_interval(mins => $2)
+      order by c.opened_at, c.call_id
+     on conflict (operation_key) where kind = 'model_call_open' do nothing
+     returning id, detail`,
+    [opts.now ?? null, minutes],
+  );
+  return rows.map((r) => {
+    const d = r.detail as Record<string, unknown>;
+    return {
+      alertId: int(r.id), callId: d.callId as string, creatorId: d.creatorId as string, projectId: d.projectId as string,
+      runId: d.runId as string, model: d.model as string, openedAt: new Date(d.openedAt as string), ageSeconds: Number(d.ageSeconds),
+    };
+  });
+}
+
+/**
+ * The team settles by hand a model call left open (a crash between the reply and the deduction): `costUsdMicros`
+ * (the provider's cost, from its console or logs; 0 if it billed nothing) is deducted as the call's model charge (key
+ * model_call:<call id>) and the call is settled charged_by_hand, recording who and why, in one transaction. A replay
+ * with the same cost returns the record; a call already settled otherwise throws `already_settled`.
+ */
+export async function settleModelCallByHand(
+  db: Db,
+  input: { callId: string; costUsdMicros: number; settledBy: string; reason: string; providerRequestId?: string | null },
+  opts: { env?: Env } = {},
+): Promise<ModelCallRecord> {
+  const callId = uuid(input.callId, 'callId');
+  const cost = input.costUsdMicros;
+  if (!Number.isSafeInteger(cost) || cost < 0) throw new CreditsError(`costUsdMicros must be a whole number of at least 0; got ${String(cost)}`, 'invalid');
+  const settledBy = text(typeof input.settledBy === 'string' ? input.settledBy.trim() : input.settledBy, 'settledBy', 200);
+  const reason = text(typeof input.reason === 'string' ? input.reason.trim() : input.reason, 'reason', 4000);
+  return atomically(db, async (tx) => {
+    const call = await lockCall(tx, callId);
+    if (call.outcome !== 'open') {
+      if (call.outcome === 'charged_by_hand' && call.costUsdMicros === cost) return call;
+      throw new CreditsError(`model call ${callId} is already settled (${call.outcome})`, 'already_settled');
+    }
+    let entryId: number | null = null;
+    if (cost > 0) {
+      const w = await charge(tx, { creatorId: call.creatorId, projectId: call.projectId, kind: 'model', providerCostUsdMicros: cost, idempotencyKey: `model_call:${callId}` }, { env: opts.env });
+      entryId = w.entry.id;
+    }
+    const { rows } = await tx.query(
+      `update credit_model_calls set outcome = 'charged_by_hand', cost_usd_micros = $2, entry_id = $3, settled_by = $4, reason = $5, provider_request_id = $6 where call_id = $1 returning *`,
+      [callId, cost, entryId, settledBy, reason, clip(input.providerRequestId ?? null, 200)],
+    );
+    return toRecord(rows[0]);
+  });
 }

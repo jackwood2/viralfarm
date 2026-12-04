@@ -11,7 +11,7 @@ neither reads nor writes. Tables: `supabase/migrations/20261204060000_credits.sq
 - **Millionths of a dollar** (`...UsdMicros`) for every money amount.
 - Whole numbers only, in `bigint` columns; arithmetic in BigInt. No floating point anywhere.
 
-## Settings (no defaults; read when needed, from `process.env` or the `env` passed in)
+## Settings (read when needed, from `process.env` or the `env` passed in; only the last two have a default)
 
 | Setting | Meaning | Unit |
 |---|---|---|
@@ -19,9 +19,13 @@ neither reads nor writes. Tables: `supabase/migrations/20261204060000_credits.sq
 | `CREDITS_PER_USD` | Credits a dollar of the plan's price buys (`REQ-MON-12`); recorded on every charge | credits, ≥ 1 |
 | `PLAN_MONTHLY_CREDITS` | Monthly grant with a paid plan | whole credits, ≥ 0 |
 | `FREE_TIER_CREDITS` | Monthly grant without one | whole credits, ≥ 0 |
-| `ROLLOVER_CAP_CREDITS` | Most a paid creator carries into the next month | whole credits, ≥ 0 |
+| `ROLLOVER_CAP_CREDITS` | Most plan credits a paid creator carries into the next month (a call may pass its plan's own cap instead) | whole credits, ≥ 0 |
+| `BOUGHT_CREDITS_MONTHS` | Months after purchase at which what is left of a purchase expires (`REQ-MON-14` as amended); default 12 | months, ≥ 1 |
+| `OPEN_MODEL_CALL_ALERT_MINUTES` | A model call open longer than this is raised to the team (`raiseOpenModelCalls`, the health report); default 90, longer than the gateway's `providerMaxMs` and its close retries | minutes, ≥ 1 |
 
-An unset or malformed setting throws `CreditsError` (`code: 'config'`) naming it, before anything is
+`FREE_TIER_CREDITS` stays a setting at 0 (`DECISIONS-PENDING` 83): nothing is built for a free tier.
+
+An unset (without a default) or malformed setting throws `CreditsError` (`code: 'config'`) naming it, before anything is
 written. Because they are read on each call, a change takes effect without a code change.
 
 ## Functions
@@ -34,10 +38,15 @@ or a client outside one (given its own transaction).
 Postgres and Supabase default) the check then reads every committed entry. At REPEATABLE READ or
 SERIALIZABLE a writer whose snapshot predates another entry of the same creator gets a serialization
 failure (40001) instead of making the check on a stale sum (C1 of
-`docs/verification/credits-gateway-2026-12-04.md`). When lib/credits owns the transaction (a pool, a
-client outside one) it retries a 40001 or a deadlock, up to `SERIALIZATION_TRIES` (8) tries in all with a
-short jittered pause; every function is idempotent by key, so a retry is safe. Inside a caller's
-transaction the 40001 is thrown to the caller, who must retry the whole transaction. So at any isolation
+`docs/verification/credits-gateway-2026-12-04.md`). **Every transaction lib/credits opens itself (a pool, a
+client outside one) is begun `isolation level read committed`, whatever the session's
+`default_transaction_isolation`** (F4 of `docs/verification/credits-gateway-2-2026-12-04.md`): the counter
+update then waits for the creator's lock and goes on, so a model charge is not lost to serialization
+failures however many land at once. A 40001 or deadlock is still retried, up to `SERIALIZATION_TRIES` (8)
+tries in all with a short jittered pause; every function is idempotent by key, so a retry is safe. Inside a
+caller's transaction the caller's level stands and a 40001 is thrown to the caller, who must retry the
+whole transaction. (`atomically` is exported unchanged for lib/projects; its new third argument
+`{ isolation: 'read committed' }`, exported as `RC`, is what lib/credits passes.) So at any isolation
 level two upfront charges that together exceed the balance never both pass, for lib/credits and for a
 direct SQL writer alike; through a pool the loser is refused for lack of cover.
 
@@ -62,16 +71,30 @@ direct SQL writer alike; through a pool the loser is refused for lack of cover.
   Use the payment's id as the key.
 - `refund(db, {creatorId, projectId?, microCredits, givenBy, reason, idempotencyKey})` — the team's
   refund, recording who and why.
-- `rollover(db, {creatorId, billingMonth, hasPaidPlan})` — call at the end of the billing month. Paid:
-  the balance above `ROLLOVER_CAP_CREDITS` expires. Not paid: all of a positive balance expires. A
-  negative balance is left as it is. Always writes one `rollover_expiry` entry (zero if nothing expires),
-  so it is idempotent per creator and month. Takes the creator's lock first, so a charge committed while
-  it waits is counted. **Safe to run late:** the balance the cap applies to is the balance at the month's
-  end, taken as the sum of the creator's entries written before the first grant of any later month (by
-  entry id); with no later grant yet, the balance now. So a turn run after the next month's grant expires
-  what an on-time turn would have and never expires a later grant. Credits spent in the new month before
-  a late turn are not counted against the cap; if they were the credits that expire, the turn leaves a
-  deficit, which the next credits fill. (`out_of_order` is no longer thrown.)
+- `rollover(db, {creatorId, billingMonth, hasPaidPlan, capCredits?})` — the month's turn (`REQ-MON-14`). The
+  **plan credits** the creator holds above the cap (`capCredits`, a plan's own cap, else
+  `ROLLOVER_CAP_CREDITS`; 0 without a paid plan) expire, **as the balance stands when the turn runs** (the
+  owner's rule, 2026-12-04): nothing is computed as of a past month's end. Bought credits are never counted
+  or expired here. A deficit is left as it is. Always writes one `rollover_expiry` entry (zero if nothing
+  expires), recording the cap it applied, so it is idempotent per creator and month; a turn run late, twice,
+  or for several missed months at once removes the excess once and then finds nothing more. Takes the
+  creator's lock first, so a charge committed while it waits is counted. Also expires purchases that are due
+  (below), in the same transaction.
+- `startBillingMonth(db, {creatorId, billingMonth, hasPaidPlan, capCredits?})` — **the one operation the
+  payment side calls when a plan payment for `billingMonth` arrives**: atomically, the turn of the month
+  before (skipped if that month was turned already), then the month's grant. Idempotent per creator and
+  billing month: called again, it writes nothing and returns the grant (`duplicate: true`). After a
+  downgrade, pass the lower plan's cap: the excess expires. Without a paid plan every plan credit expires and
+  `FREE_TIER_CREDITS` (0) is granted.
+- `expirePurchases(db, {creatorId, now?})` — what is left of each purchase `BOUGHT_CREDITS_MONTHS` after it
+  was bought expires: one `purchase_expiry` entry per purchase (naming it, `expires_entry_id`; zero if
+  nothing is left). Idempotent. `expireDuePurchases(db, {now?})` does it for every creator with a purchase
+  due: **for the ops side to run on a timer** (not yet in lib/ops' task list). Until it runs, credits past
+  their expiry still count in the balance, but nothing is drawn from them: spending in between draws plan
+  credits or becomes a deficit, so the expiry takes exactly what was left at the expiry time.
+- `balanceParts(db, creator)` — how the balance is made up: `{balanceMicroCredits, planMicroCredits,
+  boughtMicroCredits, deficitMicroCredits, purchases}` (balance = plan + bought − deficit). For the team and
+  the payment side; the creator sees one number.
 - `projectReport(db, project, {creatorId?})`, `creatorReport(db, creator)` — per kind (model, voice,
   renderer, screening): provider cost, credits deducted, what they sold for, and the difference.
   Per entry, value = round(deducted micro-credits / that entry's `credits_per_usd`) in millionths of a
@@ -80,8 +103,21 @@ direct SQL writer alike; through a pool the loser is refused for lack of cover.
 - `formatCredits(microCredits, decimals = 0)` — for display only: rounded **down**, so a balance never
   shows as more than it is (12.99 → "12", −0.4 → "−1").
 
-Credits added (grant, purchase, refund, voice return) fill a deficit first only because the balance is
-a sum: nothing more is needed.
+## Plan credits and bought credits (`buckets.ts`)
+
+The balance is one number, the sum of the entries. Which part of it is plan credits, what is left of each
+purchase, and the deficit are **not stored**: `buckets.ts` derives them from the creator's entries in id
+order (exact, append-only; checked against the sum every time):
+
+- **Arriving credits fill the deficit first** (`REQ-PROD-62`, `REQ-MON-13`): a grant or a refund, then the
+  rest is plan credits; a purchase, then the rest is that purchase's lot; a voice return, then the rest goes
+  back to the purchase lots its voice charge drew from (if not past their expiry), then plan credits.
+- **A charge draws plan credits first, then the oldest purchase** not yet past its expiry time, then becomes
+  a deficit (`DECISIONS-PENDING` 82: what expires soonest is used first).
+- **A `rollover_expiry` takes plan credits only.** A **`purchase_expiry`** takes what is left of its lot.
+- Refunds are plan credits (the cap counts them; they expire at the turn of a creator without a plan).
+
+Cost: each turn, purchase expiry and `balanceParts` reads all of one creator's entries.
 
 ## The gateway's Charger (`charger.ts`)
 
@@ -100,10 +136,25 @@ a sum: nothing more is needed.
   measured cost and usage kept on it when given, and an `alerts` row of kind `model_call_abandoned`. A
   call already settled is left as it is.
 - `unsettledModelCalls(db, {openedBefore?})` — rows still `open`: calls whose reply was never settled
-  (the gateway stopped between the provider's reply and the deduction). For the team to find and settle
-  (`closeCall` or `abandonCall` through the same adapter). `modelCall(db, callId)` reads one.
+  (the gateway stopped between the provider's reply and the deduction). `modelCall(db, callId)` reads one.
+- `raiseOpenModelCalls(db, {now?})` — **for the ops side to call on a timer** (F5): one `alerts` row of kind
+  `model_call_open` (creator, project, run, model, opened at, age) for every call open longer than
+  `OPEN_MODEL_CALL_ALERT_MINUTES`, **exactly once per call** however often or concurrently it runs (a unique
+  index on the alert's `operation_key`, `model_call_open:<call id>`). Returns the alerts it wrote. lib/ops'
+  `health()` also counts open model calls (`providerCalls.notYetCounted`, `oldestOpen`, and
+  `providerCalls.modelCalls`) and flags `model_calls_open_stale`. Not yet in lib/ops' scheduled task list.
+- `settleModelCallByHand(db, {callId, costUsdMicros, settledBy, reason, providerRequestId?})` — the team
+  settles an open call at a cost it states (from the provider's console): deducted as the call's own model
+  charge (key `model_call:<call id>`) and the row settled `charged_by_hand` with who and why, in one
+  transaction. A replay with the same cost returns the record; a settled call is refused (`already_settled`).
 
-A settled row never changes again and no row is ever deleted (triggers, the owner included). No creator
+Every charger transaction runs at READ COMMITTED (above). A deduction that still fails every retry is
+abandoned with the measured cost on the record and an alert (`model_call_abandoned`); if even that cannot be
+written (the database unreachable for every try), the call stays open and `raiseOpenModelCalls` raises it.
+
+A settled row never changes again and no row is ever deleted (triggers, the owner included). The entry a
+settled row names must be **that call's own model charge**: same creator and project, kind `model`, key
+`model_call:<call id>`, the settled cost (the update trigger refuses anything else, for every role; risk e). No creator
 reads `credit_model_calls` (it holds the provider cost); `service_role` may select, insert and update
 (the trigger allows one update, from `open` to a settled outcome).
 
