@@ -116,11 +116,12 @@ describe('verify3: an ended job holds nothing (N5)', () => {
     expect(a.rows[0].n).toBe(1);
   });
 
-  // Not reachable through lib/jobs (a claim never reserves for an ended job, and a settle after the end
-  // finds its reservation released). The ledger itself does not know a job has ended, so a direct
-  // reserve and settle naming an ended job charges it, and releaseEndedJobsHolds looks only for open
-  // reservations. Recorded, not a fault against the rows' words through the code that is meant to call it.
-  it('RISK: a spend written for a failed job after it ended, by direct ledger calls, stays: the sweep offsets nothing (it looks only for open reservations)', async () => {
+  // Rewritten in phase 4 (docs/verification/ledger-jobs-ops-agent-phase4-2026-12-04.md): this was a RISK test
+  // recording that the spend stayed. Commit 9c60f81 makes releaseEndedJobsHolds offset a failed or refused
+  // job's un-offset spend too, which is what REQ-TECH-25 says ("After it, the job contributes zero"). The old
+  // assertion (9 credits stay) recorded behaviour the row never wanted, so it now asserts the row: zero after
+  // the sweep, one alert, and a second sweep changes nothing.
+  it('(was RISK, fixed in 9c60f81) a spend written for a failed job after it ended, by direct ledger calls, is offset by the next sweep: the job contributes zero again', async () => {
     const C = await makeCreator(t.pool, { autopilotCap: 100_000 });
     const clock = new FakeClock();
     const job = await newJob(t.pool, C.channelIds[0], clock);
@@ -132,9 +133,13 @@ describe('verify3: an ended job holds nothing (N5)', () => {
     expect(await jobRecordedCredits(t.pool, job.id)).toBe(9);
     const s = await sweepStaleJobs(t.pool, {}, ledgerTestConfig());
     expect(s.errors).toEqual([]);
-    // The sweep looks for ended jobs with an OPEN reservation; this one has none left, only a spend.
-    console.log('[jobs-verify3] failed job with a stray settled spend, after a sweep:', await jobRecordedCredits(t.pool, job.id));
-    expect(await jobRecordedCredits(t.pool, job.id)).toBe(9);
+    expect(await jobRecordedCredits(t.pool, job.id)).toBe(0);
+    const alerts = async () => (await t.pool.query(`select count(*)::int as n from alerts where job_id = $1 and kind = 'ended_job_held_budget'`, [job.id])).rows[0].n;
+    expect(await alerts()).toBe(1);
+    const again = await sweepStaleJobs(t.pool, {}, ledgerTestConfig());
+    expect(again.errors).toEqual([]);
+    expect(await jobRecordedCredits(t.pool, job.id)).toBe(0);
+    expect(await alerts()).toBe(1);
   });
 });
 
@@ -162,13 +167,17 @@ describe('verify3: direct SQL around the move rules (REQ-TECH-45, 48), recorded 
     expect(r, 'the database should refuse ending a never-run job done this way').not.toBe('accepted');
   });
 
-  it('RISK: a job can be put to running by hand with no attempt recorded; attempts are counted only by claimNextStage', async () => {
+  // Rewritten in phase 4: this RISK test recorded that the update was accepted. Commit 9c60f81 adds a deferred
+  // constraint trigger (a running job must have an open attempt for its fence and stage at commit), so the
+  // database now refuses it, which is what REQ-TECH-48 ("an attempt is counted when a stage is claimed") wants.
+  it('(was RISK, fixed in 9c60f81) putting a job to running by hand with no attempt recorded is refused at commit', async () => {
     const C = await makeCreator(t.pool, { autopilotCap: 100_000 });
     const job = await newJob(t.pool, C.channelIds[0], new FakeClock());
     const r = await t.pool
       .query(`update jobs set state = 'running', fence = 1, lease_holder = 'lease-1', lease_expires_at = now() + interval '1 minute' where id = $1`, [job.id])
       .then(() => 'accepted', (e) => e.code);
-    expect(r).toBe('accepted');
+    expect(r).toBe('23514');
+    expect((await readJob(t.pool, job.id))!.state).toBe('queued');
     const n = await t.pool.query(`select count(*)::int as n from job_attempts where job_id = $1`, [job.id]);
     expect(n.rows[0].n).toBe(0);
     void randomUUID;
@@ -176,11 +185,12 @@ describe('verify3: direct SQL around the move rules (REQ-TECH-45, 48), recorded 
 });
 
 describe('verify3: a late worker\'s cost above its stage\'s worst case (REQ-TECH-47, 24)', () => {
-  // REQ-TECH-47: "The provider cost it reports is still written to the cost log as ViralFarm's"; REQ-TECH-24:
-  // "Every provider call's actual cost ... is written to a separate internal cost log". Commit d4fa331
-  // writes min(reported, the stage's reserved worst case) and puts the reported figure only in an alert.
-  // A deliberate hardening, but not what the rows say: either the rows or the code must change.
-  it('FAULT (low, row conflict): a late worker\'s reported cost above the worst case is not what the cost log holds', async () => {
+  // Rewritten in phase 4: this FAULT test asserted the old words of REQ-TECH-47 (the reported cost written as
+  // reported). The row was amended (commit f446232, after this report's F4): the cost is written "at no more
+  // than the stage's worst-case cost; a reported figure above that is written at the worst case and an alert
+  // carries the figure reported". The test now asserts the amended row: logged at the worst case the stage's
+  // first claim reserved (usd(30)), all ViralFarm's (nothing charged), one alert carrying the reported figure.
+  it('(was FAULT F4, row amended) a late worker\'s reported cost above the worst case is logged at the worst case, with an alert carrying the reported figure', async () => {
     const C = await makeCreator(t.pool, { autopilotCap: 100_000 });
     const clock = new FakeClock();
     const job = await newJob(t.pool, C.channelIds[0], clock);
@@ -195,9 +205,14 @@ describe('verify3: a late worker\'s cost above its stage\'s worst case (REQ-TECH
       cost: { provider: 'fake', unit: 'tokens', unitsUsed: 1, costMicros: reported },
     });
     expect(r).toMatchObject({ ok: false, reason: 'not_current' });
-    const rows = await t.pool.query(`select cost_micros::bigint::int as c, borne_by from cost_log where job_id = $1 and operation_key like '%:late'`, [job.id]);
-    console.log('[jobs-verify3] late cost reported', reported, 'logged', JSON.stringify(rows.rows));
-    expect(rows.rows).toEqual([{ c: reported, borne_by: 'viralfarm' }]);
+    const rows = await t.pool.query(
+      `select cost_micros::bigint::int as c, borne_by, charged_micros::int as ch, viralfarm_micros::int as vf from cost_log where job_id = $1 and operation_key like '%:late'`,
+      [job.id],
+    );
+    expect(rows.rows).toEqual([{ c: usd(30), borne_by: 'viralfarm', ch: 0, vf: usd(30) }]);
+    const al = await t.pool.query(`select detail from alerts where job_id = $1 and kind = 'late_cost_over_worst_case'`, [job.id]);
+    expect(al.rows).toHaveLength(1);
+    expect(al.rows[0].detail).toMatchObject({ reportedCostMicros: reported, loggedCostMicros: usd(30) });
   });
 });
 

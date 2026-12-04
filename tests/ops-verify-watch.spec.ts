@@ -58,24 +58,35 @@ describe('verify3: job history (REQ-TECH-62)', () => {
 });
 
 describe('verify3: scheduler (REQ-TECH-64)', () => {
-  it('RISK, recorded as it is: with a pool of 3 connections, the three real tasks each hold one for their lock and then wait for another; nothing runs and nothing is recorded, even after the task timeout', async () => {
-    const small = new pg.Pool({ connectionString: t.url, max: 3 });
-    small.on('error', () => {});
-    // The drop at the end kills these connections while they hang: keep that from being an unhandled error.
-    small.on('connect', (c) => c.on('error', () => {}));
+  // Rewritten in phase 4 (docs/verification/ledger-jobs-ops-agent-phase4-2026-12-04.md): this RISK test recorded
+  // the scheduler hanging for ever on a pool of 3, writing no heartbeat. Commit 9c60f81 refuses to make a
+  // scheduler on a pool smaller than it needs (8 for the three real tasks). REQ-TECH-64 wants every run recorded,
+  // so the refusal (loud, at start-up) is what the row needs; the test now asserts the refusal at 3 and at 7, and
+  // that at exactly 8 the three real tasks all run and write their heartbeats.
+  it('(was RISK, fixed in 9c60f81) a pool too small for the three real tasks is refused when the scheduler is made; at the size it asks for, all three run and record', async () => {
     const controller = new AbortController();
-    const s = createScheduler(small, opsTasks(small, { ops: opsTestConfig(), jobs: config, webhookUrl: undefined }), {
-      clock: new VirtualClock(new Date()),
-      signal: controller.signal,
-      timeoutSeconds: 1,
-    });
-    const tick = s.tick().then((r) => r.map((x) => x.outcome).join(','), (e) => `threw ${String(e)}`);
-    const outcome = await Promise.race([tick, new Promise<string>((r) => setTimeout(() => r('still waiting after 6 s'), 6000))]);
-    const runs = await t.pool.query(`select count(*)::int as n from ops_task_runs`);
-    console.log('[ops-verify] scheduler on a 3-connection pool:', outcome, 'heartbeats:', runs.rows[0].n);
-    expect(outcome).toBe('still waiting after 6 s');
-    expect(runs.rows[0].n).toBe(0);
-    controller.abort();
-    // Leave the pool to the database drop (force), which ends its connections.
+    for (const max of [3, 7]) {
+      const small = new pg.Pool({ connectionString: t.url, max });
+      small.on('error', () => {});
+      expect(() => createScheduler(small, opsTasks(small, { ops: opsTestConfig(), jobs: config, webhookUrl: undefined }), {
+        clock: new VirtualClock(new Date()), signal: controller.signal, timeoutSeconds: 1,
+      })).toThrow(/needs 8 database connections/);
+      await small.end();
+    }
+    const enough = new pg.Pool({ connectionString: t.url, max: 8 });
+    enough.on('error', () => {});
+    try {
+      const before = (await t.pool.query(`select count(*)::int as n from ops_task_runs`)).rows[0].n;
+      const s = createScheduler(enough, opsTasks(enough, { ops: opsTestConfig(), jobs: config, webhookUrl: undefined }), {
+        clock: new VirtualClock(new Date()), signal: controller.signal, timeoutSeconds: 5,
+      });
+      const outcomes = await s.tick();
+      expect(outcomes.map((o) => o.outcome).sort()).toEqual(['ok', 'ok', 'ok']);
+      const runs = (await t.pool.query(`select count(*)::int as n from ops_task_runs`)).rows[0].n;
+      expect(runs - before).toBe(3);
+    } finally {
+      controller.abort();
+      await enough.end();
+    }
   });
 });

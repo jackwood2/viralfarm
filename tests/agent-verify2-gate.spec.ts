@@ -44,13 +44,20 @@ function budgetFor(model: string, ceilings: Ceilings, extra: Partial<Constructor
 }
 
 describe('agent-verify2: faults in the gate', () => {
-  it('FAULT REQ-TECH-53: two model calls made at the same time through one run\'s gate are both admitted against the same remaining budget, so the run passes its token ceiling and its reservation', async () => {
+  // Rewritten in phase 4 (docs/verification/ledger-jobs-ops-agent-phase4-2026-12-04.md). The first assertion here was
+  // `toEqual([9_000, 9_000])`: it recorded the fault (each call given everything left) as the expected outcome, so it
+  // could only pass while P1 was present. Commit 17f5a73 holds a call's tokens when it is admitted: the first call
+  // holds its 1,000-token prompt and 9,000 output tokens, which is the whole ceiling, so the second is refused at the
+  // token ceiling and never sent. The two bound assertions below (the ones that state REQ-TECH-53) are unchanged.
+  it('(was FAULT P1, fixed in 17f5a73) two model calls made at the same time through one run\'s gate are not both admitted against the same remaining budget', async () => {
     const ceilings = { maxRounds: 5, maxTokens: 10_000 };
     const { budget, worst } = budgetFor('claude-sonnet-5-5', ceilings);
     const c = client({ prompt: P(1_000), delayMs: 20 });
     // a runner that fans out two calls at once (parallel subagents, or a parallel review of two files)
-    await Promise.all([gatedModelCall(budget, c, req('claude-sonnet-5-5')), gatedModelCall(budget, c, req('claude-sonnet-5-5'))]);
-    expect(c.sent.map((s) => s.maxOutputTokens)).toEqual([9_000, 9_000]); // each was given everything that was left
+    const [a, b] = await Promise.all([gatedModelCall(budget, c, req('claude-sonnet-5-5')), gatedModelCall(budget, c, req('claude-sonnet-5-5'))]);
+    expect(c.sent.map((s) => s.maxOutputTokens)).toEqual([9_000]); // only the first is sent; it held the rest
+    expect(a.ok).toBe(true);
+    expect(b.ok).toBe(false); // what it is told is discussed in agent-verify3-gate (RISK: reported as ceiling_reached)
     expect(budget.tokensUsed, `tokens used ${budget.tokensUsed} against a ceiling of 10,000`).toBeLessThanOrEqual(10_000);
     expect(budget.spentMicros, `spent ${budget.spentMicros} against a reservation of ${worst}`).toBeLessThanOrEqual(worst);
   });
