@@ -1,0 +1,170 @@
+// REQ-TECH-47: finishing a stage is one transaction: the result is recorded, the stage's reservation
+// settled and the job moved to its next stage. A worker whose lease has run out cannot finish: its
+// late result is refused and changes nothing.
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import type pg from 'pg';
+import { createLedgerTestDb, makeCreator, allAtOnce, type LedgerTestDb } from './helpers/ledger-db';
+import { FakeClock, jobsTestConfig, newJob, flatWorstCase, workerStep, usd, jobRecordedCredits, openReservedCredits } from './helpers/jobs-db';
+import { claimNextStage, finishStage, expireLeases, readJob } from '../lib/jobs';
+
+let t: LedgerTestDb;
+beforeAll(async () => (t = await createLedgerTestDb('tech47')));
+afterAll(async () => t?.drop());
+
+const config = jobsTestConfig({ leaseSeconds: 60, maxConcurrentJobs: 10 });
+const cost = (credits: number) => ({ provider: 'fake', unit: 'tokens', unitsUsed: 1, costMicros: usd(credits) });
+
+/** A job past screening, with its timeline stage claimed by `worker` on `db`. */
+async function jobAtTimeline(clock: FakeClock, db: pg.Pool | pg.Client = t.pool, worker = 'A') {
+  const { channelIds } = await makeCreator(t.pool, { autopilotCap: 10_000 });
+  const job = await newJob(t.pool, channelIds[0], clock);
+  await workerStep(t.pool, { workerId: 'screener', clock, config, onlyJobId: job.id, behaviour: () => ({ do: 'finish' }) });
+  const claim = await claimNextStage(db, { workerId: worker, now: clock.now(), worstCaseMicros: flatWorstCase(30), onlyJobId: job.id }, config);
+  expect(claim).toMatchObject({ stage: 'timeline', attempt: 1 });
+  return { job, claim: claim!, channelId: channelIds[0] };
+}
+
+async function snapshot(jobId: string) {
+  const job = await t.pool.query(`select state, stage, fence, lease_holder from jobs where id = $1`, [jobId]);
+  const stages = await t.pool.query(`select stage, result_ref from job_stages where job_id = $1 order by stage`, [jobId]);
+  const res = await t.pool.query(`select stage, state from reservations where job_id = $1 order by id`, [jobId]);
+  const entries = await t.pool.query(`select stage, kind, credits::int from ledger_entries where job_id = $1 order by id`, [jobId]);
+  const attempts = await t.pool.query(`select stage, attempt_no, outcome from job_attempts where job_id = $1 order by id`, [jobId]);
+  return { job: job.rows[0], stages: stages.rows, res: res.rows, entries: entries.rows, attempts: attempts.rows };
+}
+
+describe('REQ-TECH-47 finishing a stage', () => {
+  it('records the result, settles the reservation and advances the job together', async () => {
+    const clock = new FakeClock();
+    const { job, claim } = await jobAtTimeline(clock);
+    expect(await openReservedCredits(t.pool, job.id)).toBe(30);
+
+    const r = await finishStage(t.pool, { jobId: job.id, fence: claim.fence, stage: 'timeline', resultRef: 'jobs/j/timeline/attempt-1', cost: cost(7), now: clock.now() });
+    expect(r).toMatchObject({ ok: true, job: { state: 'queued', stage: 'scene_code', leaseHolder: null } });
+    const s = await snapshot(job.id);
+    expect(s.stages).toContainEqual({ stage: 'timeline', result_ref: 'jobs/j/timeline/attempt-1' });
+    expect(s.res).toEqual([{ stage: 'timeline', state: 'settled' }]);
+    expect(s.entries).toEqual([{ stage: 'timeline', kind: 'spend', credits: 7 }]);
+    expect(s.attempts.at(-1)).toEqual({ stage: 'timeline', attempt_no: 1, outcome: 'finished' });
+
+    // Finishing twice with the same claim is refused and changes nothing.
+    const again = await finishStage(t.pool, { jobId: job.id, fence: claim.fence, stage: 'timeline', resultRef: 'other', cost: cost(7), now: clock.now() });
+    expect(again).toMatchObject({ ok: false, reason: 'not_current' });
+    expect(await snapshot(job.id)).toEqual(s);
+  });
+
+  it('if any part fails, none of it happens', async () => {
+    const clock = new FakeClock();
+    const { job, claim } = await jobAtTimeline(clock);
+    const before = await snapshot(job.id);
+    // A cost the ledger refuses (not a whole number) fails the settle after the result was written.
+    await expect(
+      finishStage(t.pool, { jobId: job.id, fence: claim.fence, stage: 'timeline', resultRef: 'r', cost: { ...cost(1), costMicros: 1.5 }, now: clock.now() }),
+    ).rejects.toThrow();
+    expect(await snapshot(job.id)).toEqual(before);
+    // And the stage can still be finished properly.
+    expect(await finishStage(t.pool, { jobId: job.id, fence: claim.fence, stage: 'timeline', resultRef: 'r', cost: cost(2), now: clock.now() })).toMatchObject({ ok: true });
+  });
+
+  it('a late worker finishing after its lease ran out, while its replacement works, is refused and changes nothing', async () => {
+    const clock = new FakeClock();
+    const connA = await t.connect();
+    const connB = await t.connect();
+    try {
+      const { job, claim: a } = await jobAtTimeline(clock, connA, 'A');
+      clock.advance(61); // A stops renewing (it is slow), the lease runs out
+      const b = await claimNextStage(connB, { workerId: 'B', now: clock.now(), worstCaseMicros: flatWorstCase(30), onlyJobId: job.id }, config);
+      expect(b).toMatchObject({ stage: 'timeline', attempt: 2, fence: a.fence + 1 });
+      const during = await snapshot(job.id);
+
+      // A wakes up and reports its result, while B is still working.
+      const late = await finishStage(connA, { jobId: job.id, fence: a.fence, stage: 'timeline', resultRef: 'from-A', cost: cost(9), now: clock.now() });
+      expect(late).toMatchObject({ ok: false, reason: 'not_current' });
+      expect(await snapshot(job.id)).toEqual(during);
+      expect(during.entries).toEqual([]);
+
+      // B finishes: charged once, with B's result.
+      expect(await finishStage(connB, { jobId: job.id, fence: b!.fence, stage: 'timeline', resultRef: 'from-B', cost: cost(4), now: clock.now() })).toMatchObject({ ok: true });
+      const s = await snapshot(job.id);
+      expect(s.stages).toContainEqual({ stage: 'timeline', result_ref: 'from-B' });
+      expect(s.entries).toEqual([{ stage: 'timeline', kind: 'spend', credits: 4 }]);
+      expect(await jobRecordedCredits(t.pool, job.id)).toBe(4);
+    } finally {
+      await connA.end();
+      await connB.end();
+    }
+  });
+
+  it('a finish racing a lease expiry: exactly one of the two takes effect, never both', async () => {
+    const outcomes = { finished: 0, expired: 0 };
+    for (let i = 0; i < 12; i++) {
+      const clock = new FakeClock();
+      const { job, claim } = await jobAtTimeline(clock);
+      const leaseEnd = claim.leaseExpiresAt.getTime();
+      const conns = [await t.connect(), await t.connect()];
+      try {
+        // The worker's own clock says it is just in time; the sweeper's says the lease has run out.
+        const [fin, exp] = await allAtOnce(2, async (k, ready) => {
+          await ready;
+          if (k === 0) {
+            if (i % 2) await new Promise((r) => setImmediate(r));
+            return finishStage(conns[0], { jobId: job.id, fence: claim.fence, stage: 'timeline', resultRef: 'r', cost: cost(5), now: new Date(leaseEnd - 1000) });
+          }
+          if (i % 2 === 0) await new Promise((r) => setImmediate(r));
+          return expireLeases(conns[1], { now: new Date(leaseEnd + 1000) }, config);
+        });
+        const s = await snapshot(job.id);
+        const finished = (fin as { ok: boolean }).ok;
+        const expired = (exp as { requeued: string[] }).requeued.includes(job.id);
+        expect(finished !== expired, JSON.stringify({ finished, expired })).toBe(true);
+        if (finished) {
+          outcomes.finished++;
+          expect(s.job).toMatchObject({ state: 'queued', stage: 'scene_code' });
+          expect(s.res).toEqual([{ stage: 'timeline', state: 'settled' }]);
+          expect(s.entries).toEqual([{ stage: 'timeline', kind: 'spend', credits: 5 }]);
+        } else {
+          outcomes.expired++;
+          expect(s.job).toMatchObject({ state: 'queued', stage: 'timeline', lease_holder: null });
+          expect(s.res).toEqual([{ stage: 'timeline', state: 'open' }]); // stays open for the next attempt (REQ-TECH-23)
+          expect(s.entries).toEqual([]);
+          expect(s.attempts.at(-1)).toEqual({ stage: 'timeline', attempt_no: 1, outcome: 'lease_expired' });
+        }
+      } finally {
+        await Promise.all(conns.map((c) => c.end()));
+      }
+    }
+    expect(outcomes.finished + outcomes.expired).toBe(12);
+  });
+
+  it('a finish and a lease expiry, each order made certain: whichever commits first wins, the other changes nothing', async () => {
+    // Expiry first: the late finish is refused.
+    {
+      const clock = new FakeClock();
+      const { job, claim } = await jobAtTimeline(clock);
+      const leaseEnd = claim.leaseExpiresAt.getTime();
+      expect((await expireLeases(t.pool, { now: new Date(leaseEnd + 1000) }, config)).requeued).toEqual([job.id]);
+      const before = await snapshot(job.id);
+      const fin = await finishStage(t.pool, { jobId: job.id, fence: claim.fence, stage: 'timeline', resultRef: 'r', cost: cost(5), now: new Date(leaseEnd - 1000) });
+      expect(fin).toMatchObject({ ok: false, reason: 'not_current' });
+      expect(await snapshot(job.id)).toEqual(before);
+    }
+    // Finish first: the expiry finds nothing to expire.
+    {
+      const clock = new FakeClock();
+      const { job, claim } = await jobAtTimeline(clock);
+      const leaseEnd = claim.leaseExpiresAt.getTime();
+      expect(await finishStage(t.pool, { jobId: job.id, fence: claim.fence, stage: 'timeline', resultRef: 'r', cost: cost(5), now: new Date(leaseEnd - 1000) })).toMatchObject({ ok: true });
+      const before = await snapshot(job.id);
+      expect(await expireLeases(t.pool, { now: new Date(leaseEnd + 1000) }, config)).toEqual({ requeued: [], failed: [] });
+      expect(await snapshot(job.id)).toEqual(before);
+    }
+  });
+
+  it('a finish with the wrong stage name is refused', async () => {
+    const clock = new FakeClock();
+    const { job, claim } = await jobAtTimeline(clock);
+    expect(await finishStage(t.pool, { jobId: job.id, fence: claim.fence, stage: 'render', resultRef: 'r', cost: cost(1), now: clock.now() }))
+      .toMatchObject({ ok: false, reason: 'wrong_stage' });
+    expect((await readJob(t.pool, job.id))!.stage).toBe('timeline');
+  });
+});
