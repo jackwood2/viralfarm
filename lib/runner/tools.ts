@@ -91,6 +91,8 @@ export interface VoiceTool { speak(r: VoiceRequest): Promise<VoiceResult> }
 export interface Frame { seconds: number; mimeType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'; data: Buffer }
 
 export interface FrameViewer {
+  /** The most frames one look returns (look_at_frames refuses more); MAX_FRAMES_PER_LOOK when not given. */
+  readonly maxFrames?: number;
   /** Frames of a video file (absolute path) at the given times. */
   frames(r: { videoPath: string; seconds: number[]; signal: AbortSignal }): Promise<{ frames: Frame[]; costMicroCredits: number }>;
 }
@@ -218,6 +220,7 @@ export function turnServer(ctx: TurnContext, state: TurnState) {
   };
   const videoOf = (which: 'draft' | 'final'): string | null => state.lastVideo[which] ?? existingFile(ctx.workspaceDir, VIDEO_NAMES[which]);
 
+  const lookMax = Number.isSafeInteger(ctx.tools.viewer.maxFrames) && ctx.tools.viewer.maxFrames! >= 1 ? ctx.tools.viewer.maxFrames! : MAX_FRAMES_PER_LOOK;
   const beatsSchema = z.array(z.object({ shot: z.string().min(1), word: z.number().int().min(0) })).min(1);
   const render = (kind: 'draft' | 'final') => guarded<{ beats: { shot: string; word: number }[]; film?: string; voice?: string }>(`render_${kind}`, async (a) => {
     const film = a.film ?? FILM_ENTRY;
@@ -287,7 +290,7 @@ export function turnServer(ctx: TurnContext, state: TurnState) {
       })),
     tool('render_draft', `Render a small, cheap draft of the film with the voice, and get check reports. beats: [{shot, word}] = each shot name and the index in the voice's words.json of its first word. film defaults to ${FILM_ENTRY}; voice (a name) to the one made last.`, { beats: beatsSchema, film: z.string().optional(), voice: z.string().optional() }, render('draft')),
     tool('render_final', 'Render the full-size final video. Costs more than a draft: only when the draft is right.', { beats: beatsSchema, film: z.string().optional(), voice: z.string().optional() }, render('final')),
-    tool('look_at_frames', `See frames of the latest draft or final at the given seconds (at most ${MAX_FRAMES_PER_LOOK}).`, { seconds: z.array(z.number().min(0)).min(1).max(MAX_FRAMES_PER_LOOK), video: z.enum(['draft', 'final']).optional() },
+    tool('look_at_frames', `See frames of the latest draft or final at the given seconds (at most ${lookMax}).`, { seconds: z.array(z.number().min(0)).min(1).max(lookMax), video: z.enum(['draft', 'final']).optional() },
       guarded<{ seconds: number[]; video?: 'draft' | 'final' }>('look_at_frames', async (a) => {
         const which = a.video ?? (videoOf('final') ? 'final' : 'draft');
         const v = videoOf(which);

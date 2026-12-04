@@ -1,0 +1,93 @@
+# lib/render: the render tool
+
+REQ-PROD-61, 62 (renderer blocks, charged first), REQ-PROD-71 (checks are reports, only technical faults refuse),
+REQ-TECH-33 (frames depend on the time only), REQ-TECH-39 (the draft against the final), DECISIONS-PENDING 80, 81.
+lib/runner's `Renderer` (`render_draft`, `render_final`) and `FrameViewer` (`look_at_frames`) on the worker's real
+pipeline, in place of lib/runner's stand-ins:
+
+```ts
+const { renderer, viewer } = createRenderTools({ db: pool });          // every setting checked here
+const runner = createSdkRunner({ gateway, sessions, tools: { renderer, viewer, voice, balanceOf }, ... });
+```
+
+## Settings (`./config.ts`)
+
+No product value has a default; a missing or malformed one throws, naming it, when the tool is made.
+
+| Name | Meaning |
+|---|---|
+| `RENDER_MODE` | `sandbox` (or unset): production. `local-gpu-test-only`: TEST-ONLY, below. Anything else throws. |
+| `RENDER_BLOCK_SECONDS` | Whole seconds of running time in one block. Open (REQ-PROD-61). |
+| `RENDER_USD_MICROS_PER_SECOND` | What a second of the renderer costs ViralFarm, millionths of a dollar. A block's price is this × the block. |
+| `LOOK_MAX_FRAMES` | The most frames one `look_at_frames` returns (1 to 20). lib/runner's tool schema uses it. |
+
+The render's own sizes and limits are lib/pipeline's (`FINAL_SCALE`, `DRAFT_CHUNK_FRAMES`, `FINAL_CHUNK_FRAMES`,
+`RENDER_CONCURRENCY`, `RENDER_TIMEOUT_MS`, `PROBE_*`, `TIME_CHECK_*`, `MAX_STILL_SECONDS`, `MIN_VIDEO_SECONDS`,
+`MAX_VIDEO_SECONDS`, `WORKER_IMAGE`, `JOB_CONTAINER_PREFIX`), the worker's (`DRAFT_SCALE`, `DRAFT_FPS`, `FINAL_FPS`,
+the check limits) and lib/host's (`JOB_RENDER_CPUS`, `JOB_RENDER_MEMORY_MB`, ...), read from the same environment.
+
+## What one render guarantees
+
+1. **Nothing is charged for a request that cannot be rendered.** The film must be a `.js` file under `film/`, the
+   voice's audio and word timings under `voice/`, no link anywhere in `film/`, the beats in spoken order with word
+   indices inside the word timings. Otherwise: refused `error`, nothing charged, nothing started.
+2. **Every block is charged before its time begins** (`./blocks.ts`). Block 1 before anything starts (refused: nothing
+   starts). Block k + 1 when the running time reaches k × `RENDER_BLOCK_SECONDS`, while the render keeps running.
+   Each block is one lib/credits `chargeUpfront`, kind `renderer`, naming the project, priced
+   `RENDER_USD_MICROS_PER_SECOND × RENDER_BLOCK_SECONDS`, key `renderer:<render id>:<block>`. No estimate is made
+   before a render; unused time in the last block is not returned. A render that finishes is charged exactly
+   ceil(running time / block) blocks. Draft and final are charged alike.
+3. **A refused block stops the render at once.** The paid blocks stay paid; the result is the `credits` refusal (which
+   lib/runner turns into the out-of-credits pause); nothing is put in `renders/`.
+4. **The clock** is monotonic (`performance.now()`), in the process that drives the render, outside any container.
+   Running time is the box's lifetime: from the start of the container (or local folder) to its removal, copy-in,
+   render, probe and copy-out included. The checks run after, on the control plane, are not charged.
+5. **The film's words are the voice's.** The voice's `<name>.words.json` is copied in as `words.json` beside the
+   film's entry, replacing whatever the agent wrote there; the voice's audio is mixed in as the film declares it.
+6. **Only a whole file appears in `renders/`.** The video is copied beside its place under a name nothing reads, its
+   sha256 checked against the one taken as it left the box, then renamed over `renders/draft.mp4` or
+   `renders/final.mp4`. The result carries that path, the sha256, the length in bytes and in seconds, so lib/runner's
+   `onToolOutput` reports them to lib/projects. A record `renders/<kind>.json` (film hash, size, frame rate, mode)
+   lets a later final in the same workspace find its draft.
+7. **Checks are reports; only technical faults refuse** (`./checks.ts`, lib/pipeline's measurements, its thresholds,
+   not copies). Refused (`technical`, with each fault named): the video does not play; the wrong size; the wrong
+   length (frame count, frame rate, `MIN_VIDEO_SECONDS` / `MAX_VIDEO_SECONDS`); no sound or a silent track (the film
+   always declares the voice); frames that depend on what was drawn before (REQ-TECH-33, the worker's time check).
+   Reported with where and how much: blank or unchanging picture, bands, still stretches, clipped sound, frame
+   geometry, a beat's subject out of frame, no hook text, a shot out of sync with its first word, a declared cut not
+   seen, a cut no shot declares, the draft against a full-size render of the same frames, and on a final, the draft
+   of the same film files against the final (REQ-TECH-39).
+8. **The film's own errors come back readable** (`error`, with the worker's code and message: the page threw, a frame
+   timed out, a request outside the page); the blocks it used are charged.
+
+`look_at_frames` (`./viewer.ts`): JPEG frames of the latest draft or final at the asked times, 360 × 640 (a third of
+the final each way: every image is model input the creator pays for; the whole picture, the hook text and the
+captions stay legible). A time past the end gives the last frame. At most `LOOK_MAX_FRAMES` a request. No credits.
+
+## TEST-ONLY: `RENDER_MODE=local-gpu-test-only`
+
+**In this mode the agent's film code runs UNSANDBOXED on the machine that runs the tool**: in the system Chrome, on the
+graphics card, as the user that runs the tests, with no container, no network fence but the engine page's own, and
+no resource limits. It exists to render fast on a developer's machine with a graphics card, and for nothing else.
+
+- It is selected only by that exact value; it is refused when `NODE_ENV=production`.
+- A loud warning (`process.emitWarning`, code `VIRALFARM_UNSANDBOXED_RENDER`, and a log entry) when the tool is made
+  and at every render.
+- Every result is marked: a report `unsandboxed` on every video, `TEST-ONLY, unsandboxed render:` before every
+  refusal's message, `unsandboxed: true` in `renders/<kind>.json` and in what `onRendered` reports.
+- The work folder is `tmp/render-local/<id>/` under the repository (the engine's page serves the repository); the
+  processes run in their own process group with a minimal environment (no key, no setting of the control plane's)
+  and a throwaway home, and are killed at a stop or the end.
+
+## Not built
+
+- A per-request render size or frame rate: the draft is `DRAFT_SCALE` / `DRAFT_FPS`, the final `FINAL_SCALE` /
+  `FINAL_FPS`, for every film.
+- Rendering in chunks across several containers or machines (one container per render).
+- A charge for `look_at_frames` (it runs on the control plane: no credits).
+- The draft against the final across turns: `renders/` is not kept between turns (lib/projects copies only the video
+  out), so a final is compared with a draft only when both were made in the same turn.
+- An exact bound on unpaid running time: the next block's charge is made at the boundary, while the render runs; if it
+  is refused, the render ran for one database round trip and the stop into a block nobody paid for.
+- Measured token cost of one 360 × 640 frame (no evidence file yet; measure before tuning the size).
+- The graphics-card path inside a container (a GPU passed into the job container): not tried.
