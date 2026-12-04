@@ -1,0 +1,22 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>engine</title>
+<link rel="icon" href="data:,">
+<style>
+  html, body { margin: 0; background: #000; }
+  #stage { position: relative; width: 1080px; height: 1920px; overflow: hidden; }
+  #c, #o { position: absolute; left: 0; top: 0; width: 1080px; height: 1920px; display: block; }
+</style>
+<!-- served from the repository root, so three.js comes from its node_modules; nothing is fetched from outside -->
+<script type="importmap">
+{ "imports": { "three": "/node_modules/three/build/three.module.js", "three/addons/": "/node_modules/three/examples/jsm/" } }
+</script>
+</head>
+<body>
+<!-- #c: the 3D picture (WebGL); #o: the lettering drawn over it (2D). Open as index.html?film=/engine/films/<name>/film.js -->
+<div id="stage"><canvas id="c" width="1080" height="1920"></canvas><canvas id="o" width="1080" height="1920"></canvas></div>
+<script type="module" src="/engine/src/driver.js"></script>
+</body>
+</html>
