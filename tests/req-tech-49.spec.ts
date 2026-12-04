@@ -94,6 +94,36 @@ describe('REQ-TECH-49 the per-creator limit on running jobs', () => {
     }
   });
 
+  it('one job whose worst case cannot be had (throws, 0, not a whole number) never stops another creator\'s claim; it fails alone, with an alert', async () => {
+    const config = jobsTestConfig({ maxConcurrentJobs: 5 });
+    // Its own database, so the only queued jobs are this test's: the bad one first, the good one next.
+    const outer = t;
+    t = await createLedgerTestDb('tech49bad');
+    try {
+    for (const bad of [() => { throw new Error('no script to price'); }, () => 0, () => 1.5, () => Number.NaN, () => -5]) {
+      const clock = new FakeClock();
+      const A = await makeCreator(t.pool, { autopilotCap: 1000 });
+      const B = await makeCreator(t.pool, { autopilotCap: 1000 });
+      const badJob = await newJob(t.pool, A.channelIds[0], clock);
+      await workerStep(t.pool, { workerId: 'w', clock, config, onlyJobId: badJob.id, behaviour: () => ({ do: 'finish' }) }); // screen: no worst case asked
+      clock.advance(1);
+      const good = await newJob(t.pool, B.channelIds[0], clock);
+      const c = await claimNextStage(t.pool, {
+        workerId: 'w', now: clock.now(), worstCaseMicros: (j) => (j.id === badJob.id ? (bad() as number) : 500_000),
+      }, config);
+      expect(c?.jobId).toBe(good.id);
+      expect(await readJob(t.pool, badJob.id)).toMatchObject({ state: 'failed', endCode: 'internal' });
+      const alerts = await t.pool.query(`select kind from alerts where job_id = $1`, [badJob.id]);
+      expect(alerts.rows.map((r) => r.kind)).toContain('job_failed');
+      await finishStage(t.pool, { jobId: c!.jobId, fence: c!.fence, stage: c!.stage, resultRef: 'r', cost: { provider: 'p', unit: 'u', unitsUsed: 0, costMicros: 0 }, now: clock.now() });
+      await runToEnd(t.pool, good.id, clock, config);
+    }
+    } finally {
+      await t.drop();
+      t = outer;
+    }
+  });
+
   it('a job waiting for approval does not count as running', async () => {
     const config = jobsTestConfig({ maxConcurrentJobs: 1 });
     const clock = new FakeClock();

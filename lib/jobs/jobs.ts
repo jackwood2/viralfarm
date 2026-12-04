@@ -21,6 +21,7 @@
 import pg from 'pg';
 import {
   inTransaction,
+  LedgerError,
   int,
   periodOf,
   reserve,
@@ -101,7 +102,15 @@ export interface Job {
    * For a revision (REQ-PROD-54): the revised job's saved results, which the revision starts from,
    * and the approved timeline (found up the chain of revisions).
    */
-  revisionBase: { jobId: string; results: Partial<Record<WorkerStage, StageResult>>; approvedTimelineRef: string | null } | null;
+  revisionBase: {
+    jobId: string;
+    /** The revised job's saved results, with the timeline result of the first generation it descends from. */
+    results: Partial<Record<WorkerStage, StageResult>>;
+    /** The approved (edited) timeline of the first generation, if it was a manual one. */
+    approvedTimelineRef: string | null;
+    /** The timeline the video was generated from: the approved one (manual) or the timeline stage's result (autopilot). */
+    timelineRef: string | null;
+  } | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -114,6 +123,12 @@ export interface Claim {
   /** 1, 2 or 3. */
   attempt: number;
   workerId: string;
+  /**
+   * An unguessable token for this claim. Pass it with every write for this attempt: a write that
+   * carries a token is refused unless it is this claim's. (The fence is a small counter anyone could
+   * guess; the token is not.) Optional for now: a write without one is checked by fence alone.
+   */
+  token: string;
   leaseExpiresAt: Date;
   job: Job;
 }
@@ -218,17 +233,27 @@ export async function readJob(db: Db, jobId: string): Promise<Job | null> {
   if (j.rows[0].revision_of) {
     const prevId: string = j.rows[0].revision_of;
     const ps = await db.query(`select ${STAGE_COLUMNS} from public.job_stages where job_id = $1`, [prevId]);
-    // The approved timeline is the nearest one up the chain of revisions.
-    const tl = await db.query(
+    // A revision makes no timeline of its own: the timeline is the first generation's, at the root of
+    // the chain of revisions (its approved, edited timeline in the manual flow; its timeline stage's
+    // result in autopilot).
+    const root = await db.query(
       `with recursive chain as (
-         select id, revision_of, approved_timeline_ref, 0 as depth from public.jobs where id = $1
+         select id, revision_of, kind, approved_timeline_ref, 0 as depth from public.jobs where id = $1
          union all
-         select p.id, p.revision_of, p.approved_timeline_ref, c.depth + 1 from public.jobs p join chain c on p.id = c.revision_of
+         select p.id, p.revision_of, p.kind, p.approved_timeline_ref, c.depth + 1 from public.jobs p join chain c on p.id = c.revision_of
        )
-       select approved_timeline_ref from chain where approved_timeline_ref is not null order by depth limit 1`,
+       select id, approved_timeline_ref from chain where kind = 'first' order by depth limit 1`,
       [prevId],
     );
-    base = { jobId: prevId, results: toResults(ps.rows), approvedTimelineRef: tl.rows[0]?.approved_timeline_ref ?? null };
+    const results = toResults(ps.rows);
+    const rootRow = root.rows[0];
+    if (rootRow && !results.timeline) {
+      const rt = await db.query(`select ${STAGE_COLUMNS} from public.job_stages where job_id = $1 and stage = 'timeline'`, [rootRow.id]);
+      const inherited = toResults(rt.rows).timeline;
+      if (inherited) results.timeline = inherited;
+    }
+    const approvedTimelineRef: string | null = rootRow?.approved_timeline_ref ?? null;
+    base = { jobId: prevId, results, approvedTimelineRef, timelineRef: approvedTimelineRef ?? results.timeline?.resultRef ?? null };
   }
   return toJob(j.rows[0], s.rows, base);
 }
@@ -259,9 +284,10 @@ export type CreateJobInput = {
  *
  * A revision (REQ-PROD-54) is a new job on the same project and channel as `revisionOf`, which must be
  * the creator's own and have ended `done` (not discarded). It starts from that job's saved results
- * (readJob's `revisionBase`): it screens the revision text, then re-runs scene code, voice, render and
- * check; no new timeline and no approval wait. It is charged to the cap its flow names, like any
- * generation. NOT checked here: that the creator has an active plan, which REQ-PROD-54 requires for a
+ * (readJob's `revisionBase`, which carries the timeline the video was generated from): it screens the
+ * revision text, then re-runs scene code, voice, render and check; no new timeline and no approval
+ * wait. It keeps the flow of the video it revises, so it is charged to that flow's cap, and a manual
+ * revision always starts from a timeline the creator approved. NOT checked here: that the creator has an active plan, which REQ-PROD-54 requires for a
  * revision (and REQ-PROD-35 for the autopilot flow). Plans are another task: the caller must check
  * before calling, and must decide the flow from the request, never from the client.
  */
@@ -279,7 +305,7 @@ export async function createJob(db: Db, input: CreateJobInput): Promise<Job> {
     }
     if (input.kind === 'revision') {
       const prev = await tx.query(
-        `select project_id, channel_id, creator_id, state, discarded_at from public.jobs where id = $1 for share`,
+        `select project_id, channel_id, creator_id, state, discarded_at, flow from public.jobs where id = $1 for share`,
         [input.revisionOf],
       );
       const p = prev.rows[0];
@@ -290,6 +316,10 @@ export async function createJob(db: Db, input: CreateJobInput): Promise<Job> {
       if (p.state !== 'done' || p.discarded_at !== null) {
         throw new JobsError('only a finished video can be revised', 'invalid');
       }
+      // A revision keeps the flow of the job it revises (the database enforces it too): a manual
+      // video's revision generates from the timeline the creator approved (REQ-PROD-19); an autopilot
+      // video's stays on autopilot's cap and its no-approval exception (REQ-PROD-36).
+      if (p.flow !== input.flow) throw new JobsError('a revision keeps the flow of the video it revises', 'invalid');
     }
     const ins = await tx.query(
       `insert into public.jobs (creator_id, channel_id, project_id, kind, revision_of, flow, stage, state, created_at, updated_at)
@@ -305,18 +335,42 @@ export async function createJob(db: Db, input: CreateJobInput): Promise<Job> {
 // ---------------------------------------------------------------------------------------------
 
 /**
- * Wakes every job waiting for budget whose cap has been raised since it was refused, or whose
- * refusal was in an earlier budget period: the mark is cleared and the next claim tries it again.
- * Run by every claim and every lease sweep, so nobody has to call it by hand; callable on its own.
+ * Re-evaluates every job waiting for budget against what its cap has left in the current period
+ * (the credits it last asked for against cap - spent - reserved):
+ * - it now fits: the mark is cleared and the next claim tries it;
+ * - a new budget period has started: the shortfall is recomputed in the new period;
+ * - the cap was raised, or budget freed by other jobs brings it closer: the lower shortfall is shown.
+ * A job still short stays marked, so its shortfall is always shown and its creator can always end it.
+ * Lowering the cap leaves the mark as it was. Rows another transaction holds are skipped (no waiting),
+ * so this never deadlocks with a claim. Run by every claim and every lease sweep; callable on its own.
+ * Returns the jobs whose mark was cleared or changed.
  */
 export async function wakeWaitingJobs(db: Db, input: { now?: Date } = {}): Promise<string[]> {
   const r = await db.query(
-    `update public.jobs j
-        set blocked_at = null, blocked_shortfall_credits = null, blocked_cap_credits = null, blocked_period = null
-       from public.budget_caps c
-      where j.state = 'queued' and j.blocked_at is not null
-        and c.channel_id = j.channel_id and c.kind = j.flow
-        and (c.cap_credits > j.blocked_cap_credits or ${periodOf('$1')} > j.blocked_period)
+    `with cur as (select ${periodOf('$1')} as p),
+     w as (
+       select j.id, j.blocked_shortfall_credits as old_short, j.blocked_cap_credits as bcap, j.blocked_period as bp,
+              j.blocked_requested_credits as req, c.cap_credits as cap, cur.p,
+              j.blocked_requested_credits
+                - greatest(0, c.cap_credits - coalesce((select pp.spent_credits + pp.reserved_credits from public.cap_periods pp
+                                                        where pp.cap_id = c.id and pp.period_start = cur.p), 0)) as new_short
+         from public.jobs j
+         join public.budget_caps c on c.channel_id = j.channel_id and c.kind = j.flow
+         cross join cur
+        where j.state = 'queued' and j.blocked_at is not null
+        for update of j skip locked
+     ),
+     d as (select * from w where new_short <= 0 or p > bp or new_short < old_short or cap > bcap)
+     update public.jobs j
+        set blocked_at = case when d.new_short <= 0 then null else j.blocked_at end,
+            blocked_shortfall_credits = case when d.new_short <= 0 then null
+                                             when d.p > d.bp or d.cap > d.bcap then d.new_short
+                                             else least(d.old_short, d.new_short) end,
+            blocked_cap_credits = case when d.new_short <= 0 then null else greatest(d.bcap, d.cap) end,
+            blocked_requested_credits = case when d.new_short <= 0 then null else j.blocked_requested_credits end,
+            blocked_period = case when d.new_short <= 0 then null else greatest(d.bp, d.p) end
+       from d
+      where j.id = d.id
       returning j.id`,
     [input.now ?? null],
   );
@@ -327,7 +381,7 @@ export async function wakeWaitingJobs(db: Db, input: { now?: Date } = {}): Promi
 export async function unblockJobs(db: Db, input: { jobId?: string; channelId?: string }): Promise<number> {
   if (!input.jobId && !input.channelId) throw new JobsError('unblock a job or a channel', 'invalid');
   const r = await db.query(
-    `update public.jobs set blocked_at = null, blocked_shortfall_credits = null, blocked_cap_credits = null, blocked_period = null
+    `update public.jobs set blocked_at = null, blocked_shortfall_credits = null, blocked_cap_credits = null, blocked_requested_credits = null, blocked_period = null
       where state = 'queued' and blocked_at is not null and ($1::uuid is null or id = $1) and ($2::uuid is null or channel_id = $2)`,
     [input.jobId ?? null, input.channelId ?? null],
   );
@@ -409,15 +463,21 @@ export async function claimNextStage(
       if (outcome.kind === 'blocked') {
         await tx.query(
           `update public.jobs set blocked_at = ${NOW('$2')}, blocked_shortfall_credits = $3, blocked_cap_credits = $4,
-                  blocked_period = ${periodOf('$2')}
+                  blocked_requested_credits = $5, blocked_period = ${periodOf('$2')}
             where id = $1 and state = 'queued'`,
-          [id, now, outcome.shortfallCredits, outcome.capCredits],
+          [id, now, outcome.shortfallCredits, outcome.capCredits, outcome.requestedCredits],
         );
-      } else if (outcome.kind === 'exhausted' || outcome.kind === 'not_held') {
+      } else if (outcome.kind === 'exhausted' || outcome.kind === 'not_held' || outcome.kind === 'no_worst_case') {
+        // This job alone cannot be run: it fails (with an alert), and the claim goes on to the next
+        // candidate. One job's fault never stops another's claim (REQ-TECH-49).
         const row = await tx.query(`select stage from public.jobs where id = $1 and state = 'queued' for update`, [id]);
         if (row.rows.length) {
           const code: FailureCode = outcome.kind === 'exhausted' ? 'attempts_exhausted' : 'internal';
-          await failJob(tx, id, row.rows[0].stage, code, outcome.kind === 'exhausted' ? 'no attempts left' : `stage reservation ${outcome.state}`, now);
+          const detail =
+            outcome.kind === 'exhausted' ? 'no attempts left'
+            : outcome.kind === 'not_held' ? `stage reservation ${outcome.state}`
+            : `the stage's worst case could not be computed: ${outcome.message}`;
+          await failJob(tx, id, row.rows[0].stage, code, detail, now);
         }
       }
       await tx.query('release savepoint claim_candidate');
@@ -429,7 +489,8 @@ export async function claimNextStage(
 type CandidateOutcome =
   | { kind: 'claimed'; claim: Claim }
   | { kind: 'skipped' }
-  | { kind: 'blocked'; shortfallCredits: number; capCredits: number }
+  | { kind: 'blocked'; shortfallCredits: number; capCredits: number; requestedCredits: number }
+  | { kind: 'no_worst_case'; message: string }
   | { kind: 'not_held'; state: string }
   | { kind: 'exhausted' };
 
@@ -462,16 +523,35 @@ async function tryCandidate(
 
   if (isChargedStage(stage)) {
     const job = await mustRead(tx, jobId);
-    const micros = await input.worstCaseMicros(job, stage);
-    const r = await reserve(
-      tx,
-      // `at` only when a test passes a clock: the ledger refuses it on a database not marked for tests.
-      { channelId: row.channel_id, capKind: row.flow as CapKind, worstCaseCostMicros: micros, jobId, stage, ...(now ? { at: now } : {}) },
-      ledgerConfig,
-    );
+    // The caller's figure for this one job: if it cannot be had, or is not a whole, positive number of
+    // millionths (a stage that costs nothing is still reserved at least one credit), this job is
+    // failed, never run free and never shown as short of budget.
+    let micros: number;
+    try {
+      micros = await input.worstCaseMicros(job, stage);
+    } catch (e) {
+      return { kind: 'no_worst_case', message: e instanceof Error ? e.message : String(e) };
+    }
+    if (typeof micros !== 'number' || !Number.isSafeInteger(micros) || micros < 1) {
+      return { kind: 'no_worst_case', message: `worstCaseMicros returned ${String(micros)}` };
+    }
+    let r: Awaited<ReturnType<typeof reserve>>;
+    try {
+      r = await reserve(
+        tx,
+        // `at` only when a test passes a clock: the ledger refuses it on a database not marked for tests.
+        { channelId: row.channel_id, capKind: row.flow as CapKind, worstCaseCostMicros: micros, jobId, stage, ...(now ? { at: now } : {}) },
+        ledgerConfig,
+      );
+    } catch (e) {
+      // The ledger refusing this job's input (LedgerError) is this job's fault; anything else (the
+      // database) is everyone's, and is thrown.
+      if (e instanceof LedgerError || e instanceof RangeError) return { kind: 'no_worst_case', message: e.message };
+      throw e;
+    }
     if (!r.granted) {
       const cap = await tx.query(`select cap_credits from public.budget_caps where channel_id = $1 and kind = $2`, [row.channel_id, row.flow]);
-      return { kind: 'blocked', shortfallCredits: r.shortfallCredits, capCredits: int(cap.rows[0].cap_credits) };
+      return { kind: 'blocked', shortfallCredits: r.shortfallCredits, capCredits: int(cap.rows[0].cap_credits), requestedCredits: r.requestedCredits };
     }
     // A stage runs only on budget actually held for it (the ledger's rule).
     if (!r.held) return { kind: 'not_held', state: r.reservation.state };
@@ -482,7 +562,7 @@ async function tryCandidate(
     `update public.jobs
         set state = 'running', fence = $2::bigint, lease_holder = 'lease-' || $2::bigint::text,
             lease_expires_at = ${NOW('$3')} + make_interval(secs => $4),
-            blocked_at = null, blocked_shortfall_credits = null, blocked_cap_credits = null, blocked_period = null
+            blocked_at = null, blocked_shortfall_credits = null, blocked_cap_credits = null, blocked_requested_credits = null, blocked_period = null
       where id = $1
       returning lease_expires_at`,
     [jobId, fence, now, config.leaseSeconds],
@@ -491,13 +571,14 @@ async function tryCandidate(
     `insert into public.job_stages (job_id, stage, first_claimed_at) values ($1, $2, ${NOW('$3')}) on conflict do nothing`,
     [jobId, stage, now],
   );
-  await tx.query(
-    `insert into public.job_attempts (job_id, stage, attempt_no, fence, worker, claimed_at) values ($1, $2, $3, $4, $5, ${NOW('$6')})`,
+  const att = await tx.query(
+    `insert into public.job_attempts (job_id, stage, attempt_no, fence, worker, claimed_at) values ($1, $2, $3, $4, $5, ${NOW('$6')})
+     returning claim_token`,
     [jobId, stage, attempt, fence, input.workerId, now],
   );
   return {
     kind: 'claimed',
-    claim: { jobId, stage, fence, attempt, workerId: input.workerId, leaseExpiresAt: upd.rows[0].lease_expires_at, job: await mustRead(tx, jobId) },
+    claim: { jobId, stage, fence, attempt, workerId: input.workerId, token: att.rows[0].claim_token, leaseExpiresAt: upd.rows[0].lease_expires_at, job: await mustRead(tx, jobId) },
   };
 }
 
@@ -508,9 +589,15 @@ async function tryCandidate(
 export interface HolderRef {
   jobId: string;
   fence: number;
+  /** The claim's token (Claim.token). When given, the write is refused unless it matches. */
+  token?: string;
   /** Tests only. */
   now?: Date;
 }
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** A token that cannot be a uuid can match nothing; it is passed on as null with `bad` set. */
+const tokenParam = (token?: string) => (token === undefined ? { given: false, value: null } : { given: true, value: UUID.test(token) ? token : null });
 
 /** REQ-TECH-46: extends the lease. Refused if the lease has already run out or was taken over. */
 export async function renewLease(
@@ -519,11 +606,14 @@ export async function renewLease(
   config: JobsConfig = loadJobsConfig(),
 ): Promise<{ ok: true; leaseExpiresAt: Date } | { ok: false; reason: 'not_current' }> {
   const now = input.now ?? null;
+  const tk = tokenParam(input.token);
   const r = await db.query(
-    `update public.jobs set lease_expires_at = ${NOW('$3')} + make_interval(secs => $4)
-      where id = $1 and fence = $2 and state = 'running' and lease_expires_at > ${NOW('$3')}
+    `update public.jobs j set lease_expires_at = ${NOW('$3')} + make_interval(secs => $4)
+      where j.id = $1 and j.fence = $2 and j.state = 'running' and j.lease_expires_at > ${NOW('$3')}
+        and (not $5::boolean or exists (select 1 from public.job_attempts a
+                                         where a.job_id = j.id and a.fence = j.fence and a.claim_token = $6::uuid))
       returning lease_expires_at`,
-    [input.jobId, input.fence, now, config.leaseSeconds],
+    [input.jobId, input.fence, now, config.leaseSeconds, tk.given, tk.value],
   );
   return r.rows.length ? { ok: true, leaseExpiresAt: r.rows[0].lease_expires_at } : { ok: false, reason: 'not_current' };
 }
@@ -540,8 +630,10 @@ async function holding(
   if (!j.rows.length) return { ok: false, reason: 'not_found' };
   const r = j.rows[0];
   if (r.state !== 'running' || int(r.fence) !== input.fence || !r.live) return { ok: false, reason: 'not_current' };
+  const a = await tx.query(`select attempt_no, claim_token from public.job_attempts where job_id = $1 and fence = $2`, [input.jobId, input.fence]);
+  const tk = tokenParam(input.token);
+  if (tk.given && a.rows[0].claim_token !== tk.value) return { ok: false, reason: 'not_current' };
   if (r.stage !== input.stage) return { ok: false, reason: 'wrong_stage' };
-  const a = await tx.query(`select attempt_no from public.job_attempts where job_id = $1 and fence = $2`, [input.jobId, input.fence]);
   return { ok: true, flow: r.flow, kind: r.kind, attempt: int(a.rows[0].attempt_no) };
 }
 
@@ -549,21 +641,43 @@ async function holding(
  * REQ-TECH-47, 24: a write refused as stale still logs the provider cost it reports, as ViralFarm's,
  * against the attempt its fence names. Only for a real late worker: the fence must name an attempt
  * of this job at the stage reported, which did not end by its own report (it is still open with its
- * lease run out, or ended by lease expiry or by the backstop). Logged once per attempt.
+ * lease run out, or ended by lease expiry or by the backstop), and the token, if given, must be that
+ * attempt's. Logged once per attempt (the job's row lock, taken first by every holder write,
+ * serialises concurrent duplicates). The amount logged is bounded by the stage's reserved worst case:
+ * a larger report is logged at that bound, with an alert carrying the reported figure. Screening has
+ * no reservation and so no bound; there the token is the only check.
  */
-async function logLateCost(tx: Tx, input: HolderRef & { stage: WorkerStage; cost?: StageCost }): Promise<void> {
+async function logLateCost(
+  tx: Tx,
+  input: HolderRef & { stage: WorkerStage; cost?: StageCost },
+  ledgerConfig: LedgerConfig = loadLedgerConfig(),
+): Promise<void> {
   if (!input.cost) return;
-  const a = await tx.query(`select attempt_no, stage, outcome from public.job_attempts where job_id = $1 and fence = $2`, [
+  const a = await tx.query(`select attempt_no, stage, outcome, claim_token from public.job_attempts where job_id = $1 and fence = $2`, [
     input.jobId,
     input.fence,
   ]);
   const at = a.rows[0];
   if (!at || at.stage !== input.stage || !(at.outcome === null || at.outcome === 'lease_expired' || at.outcome === 'abandoned')) return;
+  const tk = tokenParam(input.token);
+  if (tk.given && at.claim_token !== tk.value) return;
   const key = `${stageOperationKey(input.jobId, input.stage)}:attempt:${at.attempt_no}:late`;
   const dup = await tx.query(`select 1 from public.cost_log where operation_key = $1 limit 1`, [key]);
   if (dup.rows.length) return;
+  let costMicros = input.cost.costMicros;
+  if (isChargedStage(input.stage)) {
+    const res = await tx.query(`select credits from public.reservations where operation_key = $1`, [stageOperationKey(input.jobId, input.stage)]);
+    const bound = res.rows.length ? int(res.rows[0].credits) * ledgerConfig.creditUsdMicros : 0;
+    if (costMicros > bound) {
+      await raiseAlert(tx, {
+        kind: 'late_cost_over_worst_case', jobId: input.jobId, operationKey: key,
+        detail: { reportedCostMicros: input.cost.costMicros, loggedCostMicros: bound },
+      });
+      costMicros = bound;
+    }
+  }
   await logProviderCost(tx, {
-    ...input.cost, jobId: input.jobId, stage: input.stage, attempt: int(at.attempt_no), operationKey: key, borneBy: 'viralfarm',
+    ...input.cost, costMicros, jobId: input.jobId, stage: input.stage, attempt: int(at.attempt_no), operationKey: key, borneBy: 'viralfarm',
   });
 }
 
@@ -602,7 +716,7 @@ export async function finishStage(db: Db, input: FinishInput, ledgerConfig: Ledg
   return atomically(db, async (tx): Promise<FinishResult> => {
     const h = await holding(tx, input);
     if (!h.ok) {
-      await logLateCost(tx, input);
+      await logLateCost(tx, input, ledgerConfig);
       return h;
     }
     const costLog = { provider: input.cost.provider, unit: input.cost.unit, unitsUsed: input.cost.unitsUsed, attempt: h.attempt };
@@ -651,7 +765,7 @@ export async function finishStage(db: Db, input: FinishInput, ledgerConfig: Ledg
 async function failJob(tx: Tx, jobId: string, stage: string, code: FailureCode, detail: string, now: Date | null): Promise<void> {
   await tx.query(
     `update public.jobs set state = 'failed', end_code = $2, end_reason = $3, lease_holder = null, lease_expires_at = null,
-            blocked_at = null, blocked_shortfall_credits = null, blocked_cap_credits = null, blocked_period = null
+            blocked_at = null, blocked_shortfall_credits = null, blocked_cap_credits = null, blocked_requested_credits = null, blocked_period = null
       where id = $1`,
     [jobId, code, FAILURE_REASONS[code]],
   );
@@ -806,7 +920,7 @@ export async function discardWaitingJob(db: Db, input: { jobId: string; creatorI
     if (j.state !== 'queued' || j.blocked_at === null) return { ok: false, reason: 'not_waiting_for_budget' };
     await tx.query(
       `update public.jobs set state = 'done', stage = null, discarded_at = ${NOW('$2')},
-              blocked_at = null, blocked_shortfall_credits = null, blocked_cap_credits = null, blocked_period = null
+              blocked_at = null, blocked_shortfall_credits = null, blocked_cap_credits = null, blocked_requested_credits = null, blocked_period = null
         where id = $1`,
       [input.jobId, input.now ?? null],
     );
@@ -886,11 +1000,58 @@ export async function sweepStaleJobs(
     );
     await tx.query(
       `update public.jobs set state = 'failed', end_code = 'stuck', end_reason = $2, lease_holder = null, lease_expires_at = null,
-              blocked_at = null, blocked_shortfall_credits = null, blocked_cap_credits = null, blocked_period = null
+              blocked_at = null, blocked_shortfall_credits = null, blocked_cap_credits = null, blocked_requested_credits = null, blocked_period = null
         where id = $1`,
       [jobId, FAILURE_REASONS.stuck],
     );
     return true;
   };
-  return sweepStaleReservations(db, { ...(input.now ? { now: input.now } : {}), onJobFailed }, ledgerConfig);
+  const result = await sweepStaleReservations(db, { ...(input.now ? { now: input.now } : {}), onJobFailed }, ledgerConfig);
+  await releaseEndedJobsHolds(db, input, ledgerConfig);
+  return result;
+}
+
+/**
+ * REQ-TECH-26: an ended job holds nothing. Whatever route left an ended job (done, failed, refused)
+ * with a reservation still open (a direct UPDATE, a restore, a hook that committed by itself), it is
+ * released here, as the job's own end state says: a done job keeps every charge (open holds released,
+ * nothing offset); a failed or refused job contributes zero (REQ-TECH-25: its spend is offset too).
+ * A reservation naming a job that does not exist is released once it is older than
+ * RESERVATION_MAX_AGE. Each job in its own transaction, the job's row locked first; one fault is
+ * alerted and does not stop the rest. Run by sweepStaleJobs; callable on its own.
+ */
+export async function releaseEndedJobsHolds(
+  db: Db,
+  input: { now?: Date } = {},
+  ledgerConfig: LedgerConfig = loadLedgerConfig(),
+): Promise<{ released: string[]; errors: { jobId: string; message: string }[] }> {
+  const found = await db.query(
+    `select distinct r.job_id from public.reservations r left join public.jobs j on j.id = r.job_id
+      where r.state = 'open' and r.job_id is not null
+        and (j.state in ('done', 'failed', 'refused')
+             or (j.id is null and r.opened_at < ${NOW('$1')} - make_interval(secs => $2)))`,
+    [input.now ?? null, ledgerConfig.reservationMaxAgeSeconds],
+  );
+  const released: string[] = [];
+  const errors: { jobId: string; message: string }[] = [];
+  for (const { job_id: jobId } of found.rows as { job_id: string }[]) {
+    try {
+      const done = await atomically(db, async (tx) => {
+        const j = await tx.query(`select state from public.jobs where id = $1 for update`, [jobId]);
+        const state: JobState | undefined = j.rows[0]?.state;
+        if (state !== undefined && !ENDED.includes(state)) return false; // it is alive: not ours to touch
+        const endState = state === 'failed' || state === 'refused' ? state : 'done';
+        const r = await endJob(tx, { jobId, endState });
+        if (r.releasedReservations === 0 && r.offsetEntries === 0) return false;
+        await raiseAlert(tx, { kind: 'ended_job_held_budget', jobId, detail: { jobState: state ?? 'missing', ...r } });
+        return true;
+      });
+      if (done) released.push(jobId);
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      errors.push({ jobId, message });
+      await raiseAlert(db, { kind: 'sweep_error', jobId, detail: { message } }).catch(() => {});
+    }
+  }
+  return { released, errors };
 }

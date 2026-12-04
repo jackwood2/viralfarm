@@ -103,12 +103,27 @@ describe('REQ-TECH-55 a job waiting for budget', () => {
     expect(await readJob(t.pool, j1.id)).toMatchObject({ attemptsAtStage: 0, blocked: { shortfallCredits: 12 } });
     expect((await readJob(t.pool, j1.id))!.blocked!.at.getTime()).toBe(clock.now().getTime());
 
-    // Job 2 is refused: its 46 credits come back. At the next re-check job 1 fits and is claimed.
+    // Job 2 is refused: its 46 credits come back. The next claim's wake finds job 1 now fits (no need
+    // to wait for the re-check) and claims it.
     expect(await reportRefusal(t.pool, { jobId: j2.id, fence: c2!.fence, stage: 'scene_code', reason: 'no', now: clock.now() })).toMatchObject({ ok: true });
-    clock.advance(100);
-    expect(await claimNextStage(t.pool, { workerId: 'w', now: clock.now(), worstCaseMicros: flatWorstCase(40), onlyJobId: j1.id }, wide)).toBeNull(); // not due yet
-    clock.advance(201);
+    clock.advance(1);
     expect(await claimNextStage(t.pool, { workerId: 'w', now: clock.now(), worstCaseMicros: flatWorstCase(40), onlyJobId: j1.id }, wide)).toMatchObject({ stage: 'scene_code', attempt: 1 });
+  });
+
+  it('while short, the shortfall is always shown and the job can always be ended, also after a raise that is not enough while the creator\'s slots are full', async () => {
+    const clock = new FakeClock();
+    const { job, C } = await jobAtSceneCode(clock, 40);
+    expect(await claim(clock, job.id)).toBeNull(); // short 6
+    const busy = await newJob(t.pool, C.channelIds[0], clock);
+    expect(await claim(clock, busy.id)).toMatchObject({ stage: 'screen' }); // the only slot (limit 1)
+    await setCap(t.pool, { channelId: C.channelIds[0], kind: 'autopilot', credits: 42 }, ledgerTestConfig());
+    await claim(clock); // a claim's wake: 42 - 6 = 36 left, so 4 short
+    expect((await readJob(t.pool, job.id))!.blocked).toMatchObject({ shortfallCredits: 4 });
+    // Lowering the cap does not change the mark.
+    await setCap(t.pool, { channelId: C.channelIds[0], kind: 'autopilot', credits: 41 }, ledgerTestConfig());
+    await claim(clock);
+    expect((await readJob(t.pool, job.id))!.blocked).toMatchObject({ shortfallCredits: 4 });
+    expect(await discardWaitingJob(t.pool, { jobId: job.id, creatorId: C.creatorId })).toMatchObject({ ok: true, job: { state: 'done' } });
   });
 
   it('the creator can end it: a discard of what remains, nothing already charged refunded', async () => {

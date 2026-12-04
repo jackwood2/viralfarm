@@ -10,7 +10,7 @@ import { createLedgerTestDb, makeCreator, type LedgerTestDb, type CreatorFixture
 import { FakeClock, jobsTestConfig, newJob, workerStep, runToEnd, flatWorstCase } from './helpers/jobs-db';
 import {
   createJob, readJob, claimNextStage, finishStage, approveTimeline, discardTimeline, reportRefusal, failAttempt,
-  sweepStaleJobs, JobsError,
+  sweepStaleJobs, JobsError, FAILURE_REASONS,
 } from '../lib/jobs';
 import { ledgerTestConfig } from './helpers/ledger-db';
 
@@ -60,7 +60,7 @@ describe('REQ-TECH-45 the job record and its allowed moves', () => {
     // A revision (REQ-PROD-54): a new job on the same project, of the creator's own finished video,
     // starting from its saved results. Not of an unfinished job, another project, or someone else's.
     const rv = (over: Record<string, unknown>) =>
-      createJob(t.pool, { channelId: A.channelIds[0], projectId, flow: 'autopilot', kind: 'revision', revisionOf: job.id, creatorId: A.creatorId, ...over } as never);
+      createJob(t.pool, { channelId: A.channelIds[0], projectId, flow: 'manual', kind: 'revision', revisionOf: job.id, creatorId: A.creatorId, ...over } as never);
     await expect(rv({})).rejects.toMatchObject({ code: 'invalid' }); // job is not done yet
     await expect(rv({ kind: 'revision', revisionOf: undefined })).rejects.toBeInstanceOf(JobsError);
     await runToEnd(t.pool, job.id, clock, config);
@@ -72,9 +72,15 @@ describe('REQ-TECH-45 the job record and its allowed moves', () => {
     expect((await readJob(t.pool, job.id))!.state).toBe('done');
     await expect(rv({ projectId: randomUUID() })).rejects.toBeInstanceOf(JobsError);
     await expect(rv({ creatorId: B.creatorId })).rejects.toMatchObject({ code: 'not_found' });
+    // A revision keeps the flow of the video it revises (code and database).
+    await expect(rv({ flow: 'autopilot' })).rejects.toMatchObject({ code: 'invalid' });
+    await expect(
+      t.pool.query(`insert into jobs (creator_id, channel_id, project_id, kind, revision_of, flow) values ($1, $2, $3, 'revision', $4, 'autopilot')`,
+        [A.creatorId, A.channelIds[0], projectId, job.id]),
+    ).rejects.toMatchObject({ code: '23514' });
     const rev = await rv({});
-    expect(rev).toMatchObject({ kind: 'revision', revisionOf: job.id, flow: 'autopilot', capKind: 'autopilot', stage: 'screen' });
-    expect(rev.revisionBase).toMatchObject({ jobId: job.id, approvedTimelineRef: 'jobs/x/approved.json' });
+    expect(rev).toMatchObject({ kind: 'revision', revisionOf: job.id, flow: 'manual', capKind: 'manual', stage: 'screen' });
+    expect(rev.revisionBase).toMatchObject({ jobId: job.id, approvedTimelineRef: 'jobs/x/approved.json', timelineRef: 'jobs/x/approved.json' });
     expect(Object.keys(rev.revisionBase!.results).sort()).toEqual(['check', 'render', 'scene_code', 'screen', 'timeline', 'voice']);
     // A revision screens its text, then re-runs scene code, voice, render and check: no new timeline, no wait.
     const log = { ran: [] as { jobId: string; stage: string; attempt: number }[] };
@@ -202,8 +208,116 @@ describe('REQ-TECH-45 the job record and its allowed moves', () => {
     expect(await refused(`update jobs set state = 'done', stage = null, lease_holder = null, lease_expires_at = null where id = $1`, [j.id])).toBe('23514');
     expect(await refused(`insert into job_stages (job_id, stage, first_claimed_at, result_ref, finished_attempt, finished_at, actual_cost_micros) values ($1, 'render', now(), 'forged', 1, now(), 0)`, [j.id])).toBe('23514');
     expect(await refused(`insert into job_stages (job_id, stage, first_claimed_at) values ($1, 'render', now())`, [j.id])).toBe('23514');
+    // The trigger itself refuses a queued job ending refused (no claim, so no refusal can be reported).
+    const q2 = await newJob(t.pool, ch, clock);
+    expect(await refused(`update jobs set state = 'refused', end_code = 'refused', end_reason = 'x' where id = $1`, [q2.id])).toBe('23514');
+    // A stage record is finished only while the job is running that stage: after a failed attempt
+    // the job is queued and its unfinished stage record cannot be given a result.
+    const f = await newJob(t.pool, ch, clock);
+    const fc = await claimNextStage(t.pool, { workerId: 'w', now: clock.now(), worstCaseMicros: flatWorstCase(), onlyJobId: f.id }, config);
+    await failAttempt(t.pool, { jobId: f.id, fence: fc!.fence, stage: 'screen', error: 'e', now: clock.now() }, config);
+    expect(await refused(`update job_stages set result_ref = 'r', finished_attempt = 1, finished_at = now(), actual_cost_micros = 0 where job_id = $1 and stage = 'screen'`, [f.id])).toBe('23514');
     // A failure's text for the creator is one of the fixed sentences.
     expect(await refused(`update jobs set state = 'failed', end_code = 'attempts_exhausted', end_reason = 'ENOENT /srv/x', lease_holder = null, lease_expires_at = null where id = $1`, [j.id])).toBe('23514');
+  });
+
+  it('nothing of a job is ever deleted or truncated, the owner included', async () => {
+    const j = await newJob(t.pool, A.channelIds[0], clock);
+    await workerStep(t.pool, { workerId: 'w', clock, config, onlyJobId: j.id, behaviour: finishAll });
+    for (const sql of [
+      `delete from job_attempts where job_id = '${j.id}'`, `delete from job_stages where job_id = '${j.id}'`, `delete from jobs where id = '${j.id}'`,
+      `truncate job_attempts`, `truncate job_stages cascade`, `truncate jobs cascade`, `delete from channels where id = '${A.channelIds[0]}'`,
+    ]) {
+      await expect(t.pool.query(sql), sql).rejects.toMatchObject({ code: expect.stringMatching(/^(42501|23503)$/) });
+    }
+    expect((await readJob(t.pool, j.id))!.results.screen).toBeDefined();
+  });
+
+  it('a revision of a revision starts from the timeline the video was generated from (autopilot and manual)', async () => {
+    for (const flow of ['autopilot', 'manual'] as const) {
+      const projectId = randomUUID();
+      const first = await createJob(t.pool, { channelId: A.channelIds[0], projectId, flow, kind: 'first', now: clock.now() });
+      await runToEnd(t.pool, first.id, clock, config);
+      if (flow === 'manual') {
+        await approveTimeline(t.pool, { jobId: first.id, approvedTimelineRef: 'edited.json', creatorId: A.creatorId });
+        await runToEnd(t.pool, first.id, clock, config);
+      }
+      const f = (await readJob(t.pool, first.id))!;
+      const r1 = await createJob(t.pool, { channelId: A.channelIds[0], projectId, flow, kind: 'revision', revisionOf: first.id, creatorId: A.creatorId });
+      await runToEnd(t.pool, r1.id, clock, config);
+      const r2 = await createJob(t.pool, { channelId: A.channelIds[0], projectId, flow, kind: 'revision', revisionOf: r1.id, creatorId: A.creatorId });
+      const base = r2.revisionBase!;
+      expect(base.jobId).toBe(r1.id);
+      expect(base.results.timeline?.resultRef, flow).toBe(f.results.timeline!.resultRef);
+      expect(base.timelineRef, flow).toBe(flow === 'manual' ? 'edited.json' : f.results.timeline!.resultRef);
+    }
+  });
+
+  it('privileges under plain Postgres and both of Supabase\'s default-privilege set-ups: no API role holds anything beyond the minimum on the jobs objects', async () => {
+    for (const setup of ['plain', 'legacy', 'current'] as const) {
+      const db = setup === 'plain' ? t : await createLedgerTestDb(`tech45${setup}`, { supabaseDefaults: setup });
+      try {
+        const extra: string[] = [];
+        for (const table of ['jobs', 'job_stages', 'job_attempts']) {
+          for (const role of ['anon', 'authenticated', 'service_role']) {
+            for (const priv of ['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER']) {
+              const { rows } = await db.pool.query(`select has_table_privilege($1, $2, $3) as ok`, [role, 'public.' + table, priv]);
+              const allowed =
+                (role === 'service_role' && ['SELECT', 'INSERT', 'UPDATE'].includes(priv)) ||
+                (role === 'authenticated' && priv === 'SELECT' && table !== 'job_attempts');
+              if (rows[0].ok !== allowed) extra.push(`${setup} ${role} ${table} ${priv}=${rows[0].ok}`);
+            }
+          }
+        }
+        for (const seq of ['jobs_seq_seq', 'job_attempts_id_seq']) {
+          for (const role of ['anon', 'authenticated', 'service_role']) {
+            for (const priv of ['USAGE', 'SELECT', 'UPDATE']) {
+              const { rows } = await db.pool.query(`select has_sequence_privilege($1, $2, $3) as ok`, [role, 'public.' + seq, priv]);
+              if (rows[0].ok) extra.push(`${setup} ${role} ${seq} ${priv}`);
+            }
+          }
+        }
+        const fns = await db.pool.query(
+          `select p.proname from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'jobs_private'
+             and (p.prosecdef or has_function_privilege('anon', p.oid, 'EXECUTE') or has_function_privilege('authenticated', p.oid, 'EXECUTE')
+                  or has_function_privilege('service_role', p.oid, 'EXECUTE'))`,
+        );
+        for (const r of fns.rows) extra.push(`${setup} function ${r.proname}`);
+        expect(extra).toEqual([]);
+        // service_role still does its work through the library.
+        const C = await makeCreator(db.pool, { autopilotCap: 1000 });
+        const c = await db.connect();
+        try {
+          await c.query('begin');
+          await c.query('set local role service_role');
+          const job = await createJob(c, { channelId: C.channelIds[0], projectId: randomUUID(), flow: 'autopilot', kind: 'first' });
+          expect(await claimNextStage(c, { workerId: 'w', worstCaseMicros: flatWorstCase(), onlyJobId: job.id }, config)).toMatchObject({ stage: 'screen' });
+          await c.query('rollback');
+        } finally {
+          await c.end();
+        }
+      } finally {
+        if (setup !== 'plain') await db.drop();
+      }
+    }
+  });
+
+  it('an ended job holds nothing: a reservation left open by a route outside lib/jobs is released by the sweep, a done job keeping its charges', async () => {
+    const C = await makeCreator(t.pool, { autopilotCap: 10_000 });
+    const j = await newJob(t.pool, C.channelIds[0], clock);
+    await workerStep(t.pool, { workerId: 'w', clock, config, onlyJobId: j.id, behaviour: finishAll }); // screen
+    await workerStep(t.pool, { workerId: 'w', clock, config, onlyJobId: j.id, behaviour: () => ({ do: 'finish', costCredits: 7 }) }); // timeline: charged 7
+    const c = await claimNextStage(t.pool, { workerId: 'w', now: clock.now(), worstCaseMicros: flatWorstCase(), onlyJobId: j.id }, config);
+    expect(c).toMatchObject({ stage: 'scene_code' });
+    // Server code ends it directly, without the ledger.
+    await t.pool.query(`update jobs set state = 'failed', end_code = 'internal', end_reason = $2, lease_holder = null, lease_expires_at = null where id = $1`, [j.id, FAILURE_REASONS.internal]);
+    await sweepStaleJobs(t.pool, { now: clock.now() }, ledgerTestConfig());
+    const open = await t.pool.query(`select count(*)::int as n from reservations where job_id = $1 and state = 'open'`, [j.id]);
+    expect(open.rows[0].n).toBe(0);
+    const sum = await t.pool.query(`select coalesce(sum(credits), 0)::int as s from ledger_entries where job_id = $1`, [j.id]);
+    expect(sum.rows[0].s).toBe(0); // failed: contributes zero (REQ-TECH-25)
+    const alerts = await t.pool.query(`select kind from alerts where job_id = $1`, [j.id]);
+    expect(alerts.rows.map((r) => r.kind)).toContain('ended_job_held_budget');
   });
 
   it('a creator session reads only its own jobs and stage records, and writes none', async () => {

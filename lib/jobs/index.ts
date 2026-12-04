@@ -6,6 +6,7 @@ export {
   JobsError,
   FAILURE_REASONS,
   wakeWaitingJobs,
+  releaseEndedJobsHolds,
   discardWaitingJob,
   createJob,
   readJob,

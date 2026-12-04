@@ -30,6 +30,13 @@
 --
 -- The trigger functions are in their own schema, jobs_private, as the ledger's are in
 -- ledger_private: nothing a client can call.
+--
+-- What every connection is refused, the owner's included (triggers, so they hold for `postgres` on
+-- Supabase, which owns these tables and bypasses grants): deleting or truncating any of the three
+-- tables; changing an ended job, a finished stage record or an ended attempt. What these triggers do
+-- NOT defend against: the owner disabling a trigger, replacing a trigger function, or dropping a
+-- table (DDL is the owner's; the same holds for the ledger's guards), nor two server calls racing
+-- with the same claim (the row lock and the fence decide which one counts).
 
 create schema jobs_private;
 
@@ -59,14 +66,17 @@ create table public.jobs (
   lease_holder text,
   lease_expires_at timestamptz,
   -- REQ-TECH-55: waiting for budget. Set when the stage's worst-case reservation was refused: the job
-  -- stays 'queued' (no worker, no lease, no running slot, no attempt) and shows the shortfall. It is
-  -- tried again when its cap is raised above blocked_cap_credits, when a budget period after
-  -- blocked_period starts (both cleared by lib/jobs' wakeWaitingJobs, which every claim and lease
-  -- sweep runs), or, as a re-check for budget freed by other jobs, BUDGET_RECHECK_SECONDS after
-  -- blocked_at. The creator can end it (discardWaitingJob).
+  -- stays 'queued' (no worker, no lease, no running slot, no attempt) and shows the shortfall, which
+  -- stays shown until the job is claimed or ended. lib/jobs' wakeWaitingJobs (run by every claim and
+  -- lease sweep) re-evaluates it against the cap's remaining budget in the current period: it clears
+  -- the mark once blocked_requested_credits fits, lowers the shortfall when a raise or freed budget
+  -- brings it closer, and re-dates it to the new period when a period turns. A claim also re-checks it
+  -- with the caller's current worst case BUDGET_RECHECK_SECONDS after blocked_at. blocked_cap_credits
+  -- is the cap when last evaluated. The creator can end it (discardWaitingJob).
   blocked_at timestamptz,
   blocked_shortfall_credits bigint check (blocked_shortfall_credits > 0),
   blocked_cap_credits bigint check (blocked_cap_credits >= 0),
+  blocked_requested_credits bigint check (blocked_requested_credits > 0),
   blocked_period date,
   -- What the creator reads about a job that failed or was refused (REQ-PROD-50, 52; REQ-TECH-51).
   -- For a failure it is one of a fixed set of sentences (end_code says which), never a worker's raw
@@ -83,7 +93,8 @@ create table public.jobs (
   updated_at timestamptz not null default now(),
 
   unique (id, project_id),
-  foreign key (channel_id, creator_id) references public.channels (id, creator_id) on delete cascade,
+  -- No cascade: a job is never deleted (triggers below), so neither is a channel that has jobs.
+  foreign key (channel_id, creator_id) references public.channels (id, creator_id),
   foreign key (revision_of, project_id) references public.jobs (id, project_id),
   check ((kind = 'revision') = (revision_of is not null)),
   check ((state = 'done') = (stage is null)),
@@ -97,6 +108,7 @@ create table public.jobs (
   check ((blocked_at is null) = (blocked_shortfall_credits is null)),
   check ((blocked_at is null) = (blocked_cap_credits is null)),
   check ((blocked_at is null) = (blocked_period is null)),
+  check ((blocked_at is null) = (blocked_requested_credits is null)),
   check (blocked_period is null or extract(day from blocked_period) = 1),
   check (blocked_at is null or state = 'queued'),
   check ((state in ('failed', 'refused')) = (end_code is not null)),
@@ -128,6 +140,14 @@ begin
      or new.lease_holder is not null or new.blocked_at is not null or new.discarded_at is not null
      or new.approved_timeline_ref is not null or new.end_code is not null then
     raise exception 'a job is created queued, at the screen stage, unclaimed'
+      using errcode = 'check_violation';
+  end if;
+  -- A revision keeps the flow of the job it revises (REQ-PROD-19 / 36): a manual video's revision
+  -- starts from a timeline the creator approved; an autopilot video's stays on autopilot's cap and its
+  -- no-approval exception. A manual revision of an autopilot video would generate, on the manual cap,
+  -- from a timeline nobody approved.
+  if new.kind = 'revision' and not exists (select 1 from public.jobs p where p.id = new.revision_of and p.flow = new.flow) then
+    raise exception 'a revision keeps the flow of the job it revises'
       using errcode = 'check_violation';
   end if;
   return new;
@@ -258,7 +278,7 @@ create trigger jobs_guard_update
 -- so a finished stage can be neither redone nor overwritten.
 -- ---------------------------------------------------------------------------------------------
 create table public.job_stages (
-  job_id uuid not null references public.jobs (id) on delete cascade,
+  job_id uuid not null references public.jobs (id),
   stage text not null check (stage in ('screen', 'timeline', 'scene_code', 'voice', 'render', 'check')),
   first_claimed_at timestamptz not null,
   -- Where the stage's saved result is (a storage path), and which attempt made it.
@@ -322,11 +342,14 @@ create trigger job_stages_guard_update
 -- ---------------------------------------------------------------------------------------------
 create table public.job_attempts (
   id bigint generated always as identity primary key,
-  job_id uuid not null references public.jobs (id) on delete cascade,
+  job_id uuid not null references public.jobs (id),
   stage text not null,
   attempt_no smallint not null check (attempt_no between 1 and 3),
   fence bigint not null,
   worker text not null check (worker <> ''),
+  -- An unguessable token handed out with the claim (the fence is a small counter). A worker write
+  -- that carries a token is refused unless it matches; see lib/jobs.
+  claim_token uuid not null default gen_random_uuid() unique,
   claimed_at timestamptz not null,
   ended_at timestamptz,
   -- How the attempt ended. Null while it runs.
@@ -353,9 +376,9 @@ begin
     raise exception 'attempt % is over (%): it never changes', old.id, old.outcome
       using errcode = 'check_violation';
   end if;
-  if row (new.id, new.job_id, new.stage, new.attempt_no, new.fence, new.worker, new.claimed_at)
+  if row (new.id, new.job_id, new.stage, new.attempt_no, new.fence, new.worker, new.claim_token, new.claimed_at)
      is distinct from
-     row (old.id, old.job_id, old.stage, old.attempt_no, old.fence, old.worker, old.claimed_at) then
+     row (old.id, old.job_id, old.stage, old.attempt_no, old.fence, old.worker, old.claim_token, old.claimed_at) then
     raise exception 'attempt %: only how it ended may be written', old.id
       using errcode = 'check_violation';
   end if;
@@ -368,11 +391,42 @@ create trigger job_attempts_guard_update
   for each row execute function jobs_private.job_attempts_guard_update();
 
 -- ---------------------------------------------------------------------------------------------
--- Row-level security, in the ledger's form (20261204010200_budget_ledger_rls.sql): a creator's own
--- session reads its own jobs and their stage records and writes nothing; job_attempts (worker
--- names, raw error text) is internal, like cost_log. Server-side code writes.
+-- Nothing is ever deleted or truncated: a job's record, its stage results and its attempts are the
+-- history the attempt limit (REQ-PROD-50) and resume (REQ-PROD-49) rest on. Refused for every
+-- connection, the owner's included.
 -- ---------------------------------------------------------------------------------------------
-revoke all on public.jobs, public.job_stages, public.job_attempts from anon, authenticated;
+create function jobs_private.refuse_delete_or_truncate() returns trigger
+language plpgsql set search_path = '' as $$
+begin
+  raise exception '%: % refused; job records are never deleted', tg_table_name, tg_op
+    using errcode = 'insufficient_privilege';
+end;
+$$;
+
+create trigger jobs_no_delete before delete on public.jobs
+  for each row execute function jobs_private.refuse_delete_or_truncate();
+create trigger jobs_no_truncate before truncate on public.jobs
+  for each statement execute function jobs_private.refuse_delete_or_truncate();
+create trigger job_stages_no_delete before delete on public.job_stages
+  for each row execute function jobs_private.refuse_delete_or_truncate();
+create trigger job_stages_no_truncate before truncate on public.job_stages
+  for each statement execute function jobs_private.refuse_delete_or_truncate();
+create trigger job_attempts_no_delete before delete on public.job_attempts
+  for each row execute function jobs_private.refuse_delete_or_truncate();
+create trigger job_attempts_no_truncate before truncate on public.job_attempts
+  for each statement execute function jobs_private.refuse_delete_or_truncate();
+
+-- ---------------------------------------------------------------------------------------------
+-- Grants and row-level security, in the ledger's form (20261204010200_budget_ledger_rls.sql,
+-- docs/evidence/supabase.md 3.1 to 3.12): first take everything away from anon, authenticated and
+-- service_role on every object this migration creates (Supabase's default privileges grant some or
+-- all of it at creation), then grant back the minimum. A creator's own session reads its own jobs
+-- and their stage records and writes nothing; job_attempts (worker names, raw error text, claim
+-- tokens) is internal, like cost_log. service_role gets no DELETE, TRUNCATE, REFERENCES or TRIGGER,
+-- and no sequence privilege (an identity column's next value needs none).
+-- ---------------------------------------------------------------------------------------------
+revoke all on table public.jobs, public.job_stages, public.job_attempts from anon, authenticated, service_role;
+revoke all on sequence public.jobs_seq_seq, public.job_attempts_id_seq from anon, authenticated, service_role;
 revoke all on all functions in schema jobs_private from public, anon, authenticated, service_role;
 revoke all on schema jobs_private from public, anon, authenticated, service_role;
 
@@ -393,4 +447,3 @@ create policy job_stages_read_own on public.job_stages
                      where cr.user_id = (select auth.uid())));
 
 grant select, insert, update on public.jobs, public.job_stages, public.job_attempts to service_role;
-grant usage, select on sequence public.jobs_seq_seq, public.job_attempts_id_seq to service_role;
