@@ -52,6 +52,13 @@ From `docs/evidence/supabase.md` (Supabase's own documentation, read 2026-12-04;
 - A connection string connects as `postgres`, which bypasses row-level security and owns the tables. So the server's own code is limited by the database's triggers, not by grants; and the choice between the direct connection and the pooler matters for a Vercel function (see the evidence file, section 6).
 - Whether the project has Supabase's old or new default grants must be read from the real project (the documentation and an announcement disagree); the migrations are being changed to be safe under either.
 
+From `docs/evidence/platform-upload-limits.md` (the platforms' and Ayrshare's own pages, read 2026-12-04 through a summarising tool; open the page before hard-coding a number):
+
+- **A TikTok post from an unaudited app is private.** TikTok's API lets an unaudited client post only as visible to the poster, for 5 users a day. A public TikTok post on the day needs an audited app of our own, or whatever approval Ayrshare holds (not confirmed either way).
+- **File size, not length, is the limit that binds.** At the encoder's present bitrate a 15-second video is about 34 MB and a 90-second one about 202 MB (our arithmetic). Supabase's free plan stores at most 50 MB a file, and Ayrshare's simple upload route takes 30 MB; its URL route takes far more. So videos must be handed to the posting provider by URL, and either the storage plan or the bitrate has to change (`docs/DECISIONS-PENDING.md` 32, 36).
+- The posting provider pulls the video from a URL, so the private storage must be able to issue a link that is https, ends in `.mp4`, does not redirect, and stays valid for the pull (`REQ-TECH-11`).
+- Instagram needs a professional account; all three platforms have a setting for labelling AI-made content.
+
 ## What blocks the next step
 
 - `A4`: no worker host chosen. Candidates and their limits: `docs/evidence/` (worker hosts).
