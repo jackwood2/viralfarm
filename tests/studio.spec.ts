@@ -9,7 +9,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import pg from 'pg';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { balance } from '../lib/credits';
+import { randomUUID } from 'node:crypto';
+import { balance, chargeUpfront, CreditsCharger } from '../lib/credits';
+import { ensureCustomer, STUDIO_REAL_USER_ID, STUDIO_USER_ID, studioUserId } from '../tools/studio/db';
+import { creditHeadroom, SpendBook, SpendGuardCharger, SpendLimit } from '../tools/studio/money';
 import { solidPng } from './helpers/projects-fakes';
 import {
   dropDb, FAKE_ANTHROPIC_KEY, FAKE_ELEVENLABS_KEY, runToExit, settle, startStudio, studioDataDir, studioDbUrl, studioEnv, type Studio,
@@ -290,5 +293,75 @@ describe('tools/studio: a local page that drives a project by hand (--dry)', () 
       expect(all.includes(key)).toBe(false);
       expect(all.includes(key.slice(8, 30))).toBe(false);
     }
+  });
+});
+
+// The running total's record is the database (S3, S4, M4 of docs/verification/projects-runner-render-2026-12-04.md): the
+// spend file is a cache. Run against the studio's own database (left by the tests above), on a customer of its own;
+// every figure below is a difference, since the database also holds the tests above.
+describe('tools/studio: the spend limit counts what the database records', () => {
+  const UNMEASURED = 2_000;
+  let creator = '';
+  let dir = '';
+  beforeAll(async () => {
+    dir = studioDataDir('limit');
+    creator = (await ensureCustomer(pool, { userId: randomUUID(), initialMicroCredits: 50 * CREDIT, env: creditsEnv })).creatorId;
+  });
+  afterAll(() => { if (dir) fs.rmSync(dir, { recursive: true, force: true }); });
+
+  it('a dry and a real session have their own customer (a real worker never claims a dry session\'s queued work)', () => {
+    expect(studioUserId(true)).toBe(STUDIO_USER_ID);
+    expect(studioUserId(false)).toBe(STUDIO_REAL_USER_ID);
+    expect(STUDIO_USER_ID).not.toBe(STUDIO_REAL_USER_ID);
+  });
+
+  it('M4: a request abandoned with nothing measured counts STUDIO_UNMEASURED_CALL_USD, in the file and in the database', async () => {
+    const book = new SpendBook(path.join(dir, 'm4.json'), 1_000_000);
+    const limit = new SpendLimit(book, pool, UNMEASURED);
+    const guard = new SpendGuardCharger(new CreditsCharger(pool, { env: creditsEnv }), book, UNMEASURED, () => {}, limit);
+    const before = await limit.database();
+    const callId = randomUUID();
+    await guard.openCall({ callId, creatorId: creator, projectId: randomUUID(), runId: 'r-m4', model: 'claude-haiku-5-5' });
+    await guard.abandonCall({ callId, reason: 'the reply was lost' });
+    expect(book.total()).toBe(UNMEASURED);
+    const after = await limit.database();
+    expect(after.unmeasuredCalls - before.unmeasuredCalls).toBe(1);
+    expect(after.totalUsdMicros - before.totalUsdMicros).toBe(UNMEASURED);
+  });
+
+  it('S4: a voice charge counts the moment it is taken (before the tool returns), so add-credits offers nothing for it', async () => {
+    const book = new SpendBook(path.join(dir, 's4.json'), 1_000_000_000);
+    const limit = new SpendLimit(book, pool, UNMEASURED);
+    const spentBefore = await limit.total();
+    const r = await chargeUpfront(pool, { creatorId: creator, projectId: randomUUID(), kind: 'voice', providerCostUsdMicros: 7_200, idempotencyKey: `voice:${randomUUID()}` }, { env: creditsEnv });
+    expect(r.ok).toBe(true);
+    expect(book.total()).toBe(0); // the tool has not returned: the file knows nothing yet
+    expect((await limit.total()) - spentBefore).toBe(7_200);
+    const headroom = (spent: number) => creditHeadroom({ limitUsdMicros: spentBefore + 100_000, spentUsdMicros: spent, balanceMicroCredits: 0, coversUsdMicros: 500 });
+    expect(headroom(spentBefore) - headroom(await limit.total())).toBe(Math.floor((7_200 * CREDIT) / 500));
+  });
+
+  it('S3: with the spend file deleted (or edited down), the limit still counts what the database records, and refuses at it', async () => {
+    const file = path.join(dir, 's3.json');
+    fs.writeFileSync(file, JSON.stringify({ modelUsdMicros: 0, measuredCalls: 0, unmeasuredCalls: 0, unmeasuredUsdMicros: 0, toolsUsdMicros: 0 }));
+    const db = (await new SpendLimit(new SpendBook(file, 1), pool, UNMEASURED).database()).totalUsdMicros;
+    expect(db).toBeGreaterThan(0);
+    fs.rmSync(file);
+    const book = new SpendBook(file, db); // a fresh file: zero
+    expect(book.total()).toBe(0);
+    const limit = new SpendLimit(book, pool, UNMEASURED);
+    expect(await limit.total()).toBe(db);
+    expect(await limit.reached()).toBe(true);
+    const shown = await limit.totals();
+    expect(shown.source).toBe('database');
+    expect(shown.totalUsdMicros).toBe(db);
+    const logged: unknown[] = [];
+    const guard = new SpendGuardCharger(new CreditsCharger(pool, { env: creditsEnv }), book, UNMEASURED, (e) => logged.push(e), limit);
+    expect(await guard.canSpend(creator)).toBe(false);
+    expect(logged).toEqual([{ event: 'studio.spend_limit_refused', creatorId: creator }]);
+    // a file that says more than the database is believed (it only makes the limit stricter)
+    const more = new SpendBook(path.join(dir, 's3b.json'), db * 10);
+    more.addTools(db * 2);
+    expect(await new SpendLimit(more, pool, UNMEASURED).total()).toBe(db * 2);
   });
 });

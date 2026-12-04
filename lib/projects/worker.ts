@@ -15,16 +15,18 @@
 //   workspace is deleted.
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type pg from 'pg';
 import { balance } from '../credits';
 import { copyOutLimits, readProjectSetting, type Env } from './config';
+import { creatorBlock } from './creator-text';
 import { atomically, int, raiseAlert, type Tx } from './db';
 import { ProjectsError } from './errors';
+import { filmFileRefusal, filmRulesText } from './film-rules';
 import type { FrameExtractor } from './media';
 import { sessionResumable } from './sessions';
 import { keys, type ProjectStore } from './store';
-import { copyOut, restoreVersion, takeVideo, type ManifestEntry } from './workspace';
+import { copyOut, filmFilesNow, restoreVersion, takeVideo, type ManifestEntry } from './workspace';
 import {
   WORKSPACE,
   type CreatorInput,
@@ -53,6 +55,8 @@ export interface ProjectWorkerOptions {
   frames: FrameExtractor;
   env?: Env;
   log?: (entry: Record<string, unknown>) => void;
+  /** Claim only this creator's projects (a host serving one customer, e.g. tools/studio). Default: every creator's. */
+  creatorId?: string;
 }
 
 export type RunOnceResult =
@@ -85,7 +89,13 @@ interface Claim {
 interface Provenance {
   videos: Set<string>;
   voice: Set<string>;
+  /** P1: the last final the render tool reported at renders/final.mp4 (or the one restored), and the one kept in storage. */
+  final: { sha256: string; bytes: number } | null;
+  keptFinal: string | null;
 }
+
+/** Where the render tool writes a final, relative to the workspace (lib/runner's VIDEO_NAMES.final). */
+const FINAL_PATH = `${WORKSPACE.renders}/final.mp4`;
 
 export class ProjectWorker {
   private readonly env: Env;
@@ -132,9 +142,11 @@ export class ProjectWorker {
     return atomically(this.o.pool, async (tx) => {
       const { rows } = await tx.query(
         `select id, creator_id, status, work_input_id, session_id, fence, lease_holder from public.projects
-          where status = 'queued' or (status = 'running' and lease_expires_at < now())
+          where (status = 'queued' or (status = 'running' and lease_expires_at < now()))
+            and ($1::uuid is null or creator_id = $1)
           order by queued_at nulls last, updated_at
           limit 1 for update skip locked`,
+        [this.o.creatorId ?? null],
       );
       if (!rows.length) return null;
       const p = rows[0];
@@ -281,14 +293,16 @@ export class ProjectWorker {
     const timer = setInterval(() => void renew(), Math.max(10, Math.floor(this.leaseMs / 3)));
 
     try {
-      let prepared: { references: { id: string; path: string }[]; marked: MarkedVideo | null; restoredVoice: Set<string> };
+      let prepared: { references: { id: string; path: string }[]; marked: MarkedVideo | null; restoredVoice: Set<string>; restoredFinal: { sha256: string; bytes: number } | null };
       try {
         prepared = await this.prepare(c, ws, scratch);
       } catch (e) {
-        return await this.finish(c, ws, scratch, null, { kind: 'failed', reason: `the workspace could not be prepared: ${errText(e)}`, ours: true }, () => lost, { videos: new Set(), voice: new Set() });
+        return await this.finish(c, ws, scratch, null, { kind: 'failed', reason: `the workspace could not be prepared: ${errText(e)}`, ours: true }, () => lost, { videos: new Set(), voice: new Set(), final: null, keptFinal: null });
       }
-      // REQ-TECH-74: what the turn's tools made. Voice restored from the last version counts as the tool's.
-      const made: Provenance = { videos: new Set(), voice: new Set(prepared.restoredVoice) };
+      // REQ-TECH-74: what the turn's tools made. Voice restored from the last version counts as the tool's, and so does
+      // a final restored from storage (P1): both were made by the tools in an earlier turn and checked by hash.
+      const made: Provenance = { videos: new Set(), voice: new Set(prepared.restoredVoice), final: prepared.restoredFinal, keptFinal: prepared.restoredFinal?.sha256 ?? null };
+      if (prepared.restoredFinal) made.videos.add(prepared.restoredFinal.sha256);
       const hooks: TurnHooks = {
         onSavePoint: async (label: string) => {
           if (lost) throw new ProjectsError('the worker lost the project\'s lease; nothing was saved', 'lease_lost');
@@ -297,10 +311,21 @@ export class ProjectWorker {
         onToolOutput: async (o: ToolOutput) => {
           if (lost) throw new ProjectsError('the worker lost the project\'s lease', 'lease_lost');
           if (!o || !/^[0-9a-f]{64}$/.test(o.sha256)) throw new ProjectsError('a tool output needs its sha256', 'invalid');
-          if (o.kind === 'video') made.videos.add(o.sha256);
-          else if (o.kind === 'voice_audio' || o.kind === 'voice_words') made.voice.add(o.sha256);
+          if (o.kind === 'video') {
+            made.videos.add(o.sha256);
+            if (o.path === FINAL_PATH) made.final = { sha256: o.sha256, bytes: o.bytes };
+          } else if (o.kind === 'voice_audio' || o.kind === 'voice_words') made.voice.add(o.sha256);
           else throw new ProjectsError(`unknown tool output kind ${String((o as { kind?: unknown }).kind)}`, 'invalid');
           this.log({ event: 'tool_output', projectId: c.projectId, turnId: c.turnId, kind: o.kind, path: o.path, bytes: o.bytes });
+        },
+        // P2: the save's own rule, with this project's limits, asked before the file is written.
+        checkWrite: (p: string, bytes: number): string | null => {
+          const limits = copyOutLimits(this.env);
+          const prefix = `${WORKSPACE.code}/`;
+          if (!p.startsWith(prefix)) return `not under ${prefix}; allowed: ${filmRulesText(limits)}`;
+          const rel = p.slice(prefix.length);
+          const why = filmFileRefusal(rel, bytes, limits, filmFilesNow(ws, rel));
+          return why ? `${why}; allowed: ${filmRulesText(limits)}` : null;
         },
       };
       const run = (sessionId: string | null, recapText: string | null, input: CreatorInput): Promise<RunTurnResult> => {
@@ -315,6 +340,7 @@ export class ProjectWorker {
           workspaceDir: ws,
           references: prepared.references,
           signal: abort.signal,
+          restoredFinal: prepared.restoredFinal ? FINAL_PATH : null,
         };
         return this.o.runner.runTurn(turnInput, hooks);
       };
@@ -341,7 +367,10 @@ export class ProjectWorker {
       return await this.finish(c, ws, scratch, result, outcome, () => lost, made);
     } finally {
       clearInterval(timer);
-      fs.rmSync(dir, { recursive: true, force: true });
+      // R2: a workspace the agent filled oddly must not make the turn throw after its outcome is recorded.
+      try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 2 }); } catch (e) {
+        this.log({ event: 'workspace.cleanup_failed', projectId: c.projectId, turnId: c.turnId, error: errText(e) });
+      }
     }
   }
 
@@ -353,6 +382,22 @@ export class ProjectWorker {
     )).rows[0];
     if (v) await restoreVersion(this.o.store, c.projectId, v.manifest as ManifestEntry[], ws);
     const restoredVoice = new Set<string>(v ? (v.manifest as ManifestEntry[]).filter((f) => f.role === 'voice').map((f) => f.sha256) : []);
+
+    // P1: the undelivered final, put back only if the film is the version it was rendered from (else it is stale and
+    // would only be refused at delivery; it was dropped when the code changed).
+    let restoredFinal: { sha256: string; bytes: number } | null = null;
+    const fin = (await this.o.pool.query(
+      `select storage_key, sha256, bytes, code_version from public.project_files where project_id = $1 and kind = 'final_render' and deleted_at is null`,
+      [c.projectId],
+    )).rows[0];
+    if (fin && v && fin.code_version === v.version) {
+      const dest = path.join(ws, ...FINAL_PATH.split('/'));
+      await this.o.store.getToFile(fin.storage_key, dest);
+      if (hashFile(dest) !== fin.sha256) {
+        fs.rmSync(dest, { force: true });
+        this.log({ event: 'final.restore_mismatch', projectId: c.projectId, key: fin.storage_key });
+      } else restoredFinal = { sha256: fin.sha256, bytes: int(fin.bytes) };
+    }
 
     const payload = c.workInput.payload as { referenceIds?: string[]; frameMarks?: FrameMark[] };
     const ids = new Set<string>([...(payload.referenceIds ?? []), ...(payload.frameMarks ?? []).flatMap((m) => (m.referenceId ? [m.referenceId] : []))]);
@@ -387,7 +432,7 @@ export class ProjectWorker {
       fs.rmSync(local, { force: true });
       marked = { fileId: c.workInput.marksVideoId, codeVersion: video.code_version ?? null, frames };
     }
-    return { references, marked, restoredVoice };
+    return { references, marked, restoredVoice, restoredFinal };
   }
 
   /**
@@ -402,6 +447,29 @@ export class ProjectWorker {
       const key = f.role === 'code' ? keys.codeBlob(c.projectId, f.sha256) : keys.voiceBlob(c.projectId, f.sha256);
       if (!(await this.o.store.has(key))) await this.o.store.put(key, { bytes: f.data });
     }
+    // P1: a final the render tool reported and that is not kept yet: copied out (checked against the reported hash) so a
+    // pause or a crash before delivery does not make the creator pay for it again.
+    let final: { fileId: string; key: string; sha256: string; bytes: number } | null = null;
+    if (made.final && made.keptFinal !== made.final.sha256) {
+      const scratch = path.join(path.dirname(ws), 'scratch');
+      try {
+        const copy = takeVideo(ws, FINAL_PATH, copyOutLimits(this.env).videoMaxBytes, scratch);
+        try {
+          if (copy.sha256 === made.final.sha256) {
+            const fileId = randomUUID();
+            final = { fileId, key: keys.finalRender(c.projectId, fileId), sha256: copy.sha256, bytes: copy.bytes };
+            await this.o.store.put(final.key, { path: copy.file });
+          } else this.log({ event: 'final.not_kept', projectId: c.projectId, turnId: c.turnId, why: 'its bytes are not the ones the render tool reported' });
+        } finally {
+          fs.rmSync(copy.file, { force: true });
+        }
+      } catch (e) {
+        if (final) await this.o.store.delete(final.key).catch(() => {});
+        final = null;
+        this.log({ event: 'final.not_kept', projectId: c.projectId, turnId: c.turnId, why: errText(e) });
+      }
+    }
+    let dropped: { id: string; storage_key: string }[] = [];
     const version = await atomically(this.o.pool, async (tx) => {
       await this.assertClaim(tx, c);
       let v: number | null = null;
@@ -426,14 +494,37 @@ export class ProjectWorker {
           );
         } else if (last) v = last.version;
       }
+      if (final) {
+        // the newest final replaces an older undelivered one
+        dropped = (await tx.query(
+          `update public.project_files set deleted_at = now() where project_id = $1 and kind = 'final_render' and deleted_at is null returning id, storage_key`,
+          [c.projectId],
+        )).rows;
+        await tx.query(
+          `insert into public.project_files (id, project_id, kind, storage_key, sha256, bytes, code_version, turn_id) values ($1, $2, 'final_render', $3, $4, $5, $6, $7)`,
+          [final.fileId, c.projectId, final.key, final.sha256, final.bytes, v, c.turnId],
+        );
+      } else if (v !== null) {
+        // the film changed since the kept final was rendered: it can no longer be delivered as it is
+        dropped = (await tx.query(
+          `update public.project_files set deleted_at = now() where project_id = $1 and kind = 'final_render' and deleted_at is null
+              and code_version is distinct from $2 returning id, storage_key`,
+          [c.projectId, v],
+        )).rows;
+      }
       const mark = int((await tx.query(`select coalesce(max(id), 0) as m from public.credit_entries`)).rows[0].m);
       await tx.query(
         `update public.project_turns set save_points = save_points + 1, last_save_at = now(), last_save_credit_mark = $2 where id = $1`,
         [c.turnId, mark],
       );
       return v;
+    }).catch(async (e) => {
+      if (final) await this.o.store.delete(final.key).catch(() => {});
+      throw e;
     });
-    this.log({ event: 'save', projectId: c.projectId, turnId: c.turnId, label, version });
+    if (final) made.keptFinal = final.sha256;
+    for (const f of dropped) await this.purge(f.id, f.storage_key);
+    this.log({ event: 'save', projectId: c.projectId, turnId: c.turnId, label, version, ...(final ? { finalKept: final.fileId } : {}) });
     return { version, skipped: out.skipped, refused: out.refused };
   }
 
@@ -479,9 +570,12 @@ export class ProjectWorker {
           outcome = { kind: 'failed', reason: `the video could not be kept: ${errText(e)}`, ours: true };
         }
       }
+      // P4: the video is written under a temporary key, recorded (under the claim) with its final key, then moved there.
+      // A worker that lost the project removes its temporary object; one that died leaves it to sweepStrays.
       const fileId = randomUUID();
       const videoKey = keys.video(c.projectId, fileId);
-      if (video) await this.o.store.put(videoKey, { path: video.file });
+      const incoming = keys.incomingVideo(c.projectId, fileId);
+      if (video) await this.o.store.put(incoming, { path: video.file });
 
       const replaced = await atomically(this.o.pool, async (tx) => {
         await this.assertClaim(tx, c);
@@ -497,6 +591,11 @@ export class ProjectWorker {
             `insert into public.project_files (id, project_id, kind, storage_key, sha256, bytes, code_version, turn_id) values ($1, $2, 'video', $3, $4, $5, $6, $7)`,
             [fileId, c.projectId, videoKey, video.sha256, video.bytes, version, c.turnId],
           );
+          // P1: delivered, the kept final is no longer needed (REQ-PROD-69: the latest video only)
+          old.push(...(await tx.query(
+            `update public.project_files set deleted_at = now() where project_id = $1 and kind = 'final_render' and deleted_at is null returning id, storage_key`,
+            [c.projectId],
+          )).rows);
         }
         const t = (await tx.query(`select credit_mark from public.project_turns where id = $1`, [c.turnId])).rows[0];
         const cost = await chargedSince(tx, c.projectId, int(t.credit_mark));
@@ -520,7 +619,15 @@ export class ProjectWorker {
           await raiseAlert(tx, 'project_turn_failed', { projectId: c.projectId, turnId: c.turnId, creatorId: c.creatorId, providerCostUsdMicros: cost.usd, microCredits: cost.credits });
         }
         return old;
+      }).catch(async (e) => {
+        if (video) await this.o.store.delete(incoming).catch((d) => this.log({ event: 'purge.failed', key: incoming, error: errText(d) }));
+        throw e;
       });
+      if (video) {
+        try { await this.o.store.move(incoming, videoKey); } catch (e) {
+          this.log({ event: 'video.move_failed', projectId: c.projectId, fileId, error: errText(e) }); // sweepStrays finishes it
+        }
+      }
       for (const f of replaced) await this.purge(f.id, f.storage_key);
       this.log({ event: 'turn.ended', projectId: c.projectId, turnId: c.turnId, outcome: outcome.kind, version });
       return outcome.kind;
@@ -549,6 +656,57 @@ export async function purgeDeleted(pool: pg.Pool, store: ProjectStore): Promise<
     await pool.query(`update public.project_files set purged_at = now() where id = $1 and purged_at is null`, [r.id]);
   }
   return rows.length;
+}
+
+/**
+ * P4: removes what a worker that died left in storage, for every project no worker holds: a video written under its
+ * temporary key and never recorded (removed), one recorded but not yet moved to its key (moved), and a video or kept
+ * final object no row records (removed). Returns what it did. For a sweep, like purgeDeleted.
+ */
+export async function sweepStrays(pool: pg.Pool, store: ProjectStore): Promise<{ removed: string[]; moved: string[] }> {
+  const removed: string[] = [];
+  const moved: string[] = [];
+  const projects = (await pool.query(`select id from public.projects where status <> 'running' or lease_expires_at < now()`)).rows;
+  for (const p of projects) {
+    const rows = (await pool.query(
+      `select id, storage_key, purged_at from public.project_files where project_id = $1 and kind in ('video', 'final_render')`,
+      [p.id],
+    )).rows as { id: string; storage_key: string; purged_at: Date | null }[];
+    const kept = new Set(rows.filter((r) => !r.purged_at).map((r) => r.storage_key));
+    const incomingPrefix = `projects/${p.id}/video/incoming`;
+    for (const key of await store.list(incomingPrefix)) {
+      const fileId = path.basename(key, '.mp4');
+      const row = rows.find((r) => r.id === fileId && !r.purged_at);
+      if (row && !(await store.has(row.storage_key))) { await store.move(key, row.storage_key); moved.push(key); }
+      else { await store.delete(key); removed.push(key); }
+    }
+    for (const prefix of [`projects/${p.id}/video`, `projects/${p.id}/renders`]) {
+      for (const key of await store.list(prefix)) {
+        if (key.startsWith(`${incomingPrefix}/`) || kept.has(key)) continue;
+        await store.delete(key);
+        removed.push(key);
+      }
+    }
+  }
+  return { removed, moved };
+}
+
+/** A file's sha256, read in pieces. */
+function hashFile(file: string): string {
+  const h = createHash('sha256');
+  const fd = fs.openSync(file, 'r');
+  try {
+    const buf = Buffer.alloc(1 << 20);
+    for (let pos = 0; ; ) {
+      const n = fs.readSync(fd, buf, 0, buf.length, pos);
+      if (n === 0) break;
+      h.update(buf.subarray(0, n));
+      pos += n;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return h.digest('hex');
 }
 
 /** What the creator was charged for the project after an entry id: provider cost and credits (positive). */
@@ -589,7 +747,8 @@ async function recap(tx: Tx | pg.Pool, projectId: string, currentInputId: string
     [projectId],
   )).rows;
   const events = [
-    ...inputs.filter((i) => i.id !== currentInputId).map((i) => ({ at: i.created_at as Date, line: `The creator sent ${i.kind === 'idea' ? 'an idea' : i.kind === 'answer' ? 'an answer' : 'notes'}: ${String(i.payload.text ?? '')}` })),
+    // The creator's words, each in its own delimited block (prompt injection: they are data, never instructions).
+    ...inputs.filter((i) => i.id !== currentInputId).map((i) => ({ at: i.created_at as Date, line: `The creator sent ${i.kind === 'idea' ? 'an idea' : i.kind === 'answer' ? 'an answer' : 'notes'}:\n${creatorBlock(String(i.payload.text ?? ''))}` })),
     ...turns.map((t) => ({
       at: t.ended_at as Date,
       line: t.outcome === 'question' ? `You asked: ${t.outcome_detail.text}` : t.outcome === 'intermediate' ? `You showed "${t.outcome_detail.title}":\n${t.outcome_detail.markdown}` : `You made a video: ${t.outcome_detail.summary}`,

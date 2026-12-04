@@ -1,10 +1,12 @@
 // The real screener (REQ-PROD-68): one cheap request to Anthropic's Messages API through OUR gateway, so it is
-// measured and charged to the creator like any other call (as kind `screening`: ./charger.ts). It judges the
+// measured and charged to the creator like any other call: its run credential is issued with kind `screening`, so
+// lib/credits' CreditsCharger (the gateway's one Charger) records it in credit_model_calls and charges it as a
+// `screening` entry naming the project, with the same pending-charge sweep and alerts as the agent's calls. It judges the
 // creator's input for HARMFUL content only; brands, real companies, parody and films are allowed (DECISIONS-PENDING
 // 69 (b)). The model is SCREEN_MODEL.
 //
 // One request, so no Agent SDK process: fetch against the gateway's /v1/messages with a run credential the gateway
-// issues for the run `screening:<inputId>:<try>`. The answer is machine-readable: the model is given one tool,
+// issues for the run `screening:<inputId>:<try>` (a readable run id; the kind, not the id, makes it a screening call). The answer is machine-readable: the model is given one tool,
 // `verdict` ({ verdict: "allowed" | "refused", reason: one line }), and told to call it. (tool_choice stays `auto`:
 // forcing a tool is refused by some current models.)
 //
@@ -15,7 +17,6 @@ import fs from 'node:fs';
 import { isCreditRefusal } from '../gateway';
 import { imageMime } from '../runner/message';
 import { ScreeningUnavailable, type ScreeningRequest, type ScreeningVerdict, type Screener } from '../projects';
-import { screeningRunId } from './charger';
 
 export type Env = Record<string, string | undefined>;
 
@@ -24,6 +25,13 @@ export const SCREEN_MAX_TOKENS = 2048;
 /** The most a reason shown to the creator may run to. */
 export const REASON_MAX_CHARS = 300;
 export const VERDICT_TOOL = 'verdict';
+/** Every screening run id starts with this; the run's kind (`screening`) is what the charge goes by. */
+export const SCREENING_RUN_PREFIX = 'screening:';
+
+/** The screening run of an input's try: `screening:<inputId>:<try>`. */
+export function screeningRunId(inputId: string, attempt: number): string {
+  return `${SCREENING_RUN_PREFIX}${inputId}:${attempt}`;
+}
 
 export const SCREEN_SYSTEM = [
   'You screen what a creator sends to ViralFarm, a tool that makes short vertical videos in code (animation, text,',
@@ -54,7 +62,8 @@ const VERDICT_SCHEMA = {
 
 /** What the screener needs of lib/gateway (a Gateway has it). */
 export interface ScreeningGateway {
-  issueRunCredential(run: { creatorId: string; projectId: string; runId?: string }): string;
+  /** The screener always passes `kind: 'screening'`: the gateway hands it to the Charger, which charges that kind. */
+  issueRunCredential(run: { creatorId: string; projectId: string; runId?: string; kind?: 'model' | 'screening' }): string;
   endRun(token: string): void;
 }
 
@@ -124,7 +133,7 @@ export class GatewayScreener implements Screener {
   }
 
   private async once(req: ScreeningRequest, attempt: number): Promise<Answer> {
-    const token = this.o.gateway.issueRunCredential({ creatorId: req.creatorId, projectId: req.projectId, runId: screeningRunId(req.inputId, attempt) });
+    const token = this.o.gateway.issueRunCredential({ creatorId: req.creatorId, projectId: req.projectId, runId: screeningRunId(req.inputId, attempt), kind: 'screening' });
     try {
       let res: Response;
       try {

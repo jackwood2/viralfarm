@@ -123,6 +123,27 @@ describe('REQ-PROD-64 every crash of a worker is reported to the team, with what
     expect((await crashReports(w.t.pool, { projectId }))[0].refund).toEqual({ entryId: given.entry.id, microCredits: r.lostMicroCredits, givenBy: 'team:support', reason: 'worker crashed; lost work refunded' });
   });
 
+  it('M11: a voice charge returned during the lost work is not counted in it (the crash report nets voice_return)', async () => {
+    const { creatorId } = await creatorWithCredits(w.t.pool, 100);
+    const { projectId } = await createProject(w.t.pool, { creatorId });
+    await w.send(projectId, creatorId, { kind: 'idea', text: 'x', wants: 'video' });
+    await runAndKillWorker(w, { workerId: 'dies-v', env: projectEnv({ PROJECT_LEASE_MS: '1500' }), costBeforeSave: 3_000, costAfterSave: 2_000, voiceReturnedAfterSave: 7_000 });
+    await waitForLeaseToLapse(w.t.pool, projectId);
+    const kinds = (await w.t.pool.query(`select kind from credit_entries where project_id = $1 order by id`, [projectId])).rows.map((r) => r.kind);
+    expect(kinds).toEqual(expect.arrayContaining(['voice', 'voice_return']));
+    const runner = new ScriptedRunner(w.t.pool, w.sessions);
+    runner.then(() => ({ kind: 'question', text: 'q' }));
+    await w.worker({ runner }).runOnce();
+    const [r] = await crashReports(w.t.pool, { projectId });
+    expect(r).toMatchObject({
+      worker: 'dies-v',
+      turnCostUsdMicros: 5_000,
+      turnMicroCredits: expectedMicroCredits(3_000, COVERS) + expectedMicroCredits(2_000, COVERS),
+      lostCostUsdMicros: 2_000,
+      lostMicroCredits: expectedMicroCredits(2_000, COVERS),
+    });
+  });
+
   it('a refund is given only for a crashed turn', async () => {
     await expect(refundCrash(w.t.pool, { turnId: '00000000-0000-4000-8000-000000000000', givenBy: 'team', reason: 'x' })).rejects.toMatchObject({ code: 'not_found' });
   });

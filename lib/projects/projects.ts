@@ -10,7 +10,7 @@ import { balance, refund, type Written } from '../credits';
 import { readProjectSetting, type Env } from './config';
 import { atomically, int, isUuid, raiseAlert, type Db, type Tx } from './db';
 import { ProjectsError } from './errors';
-import { fitWithin, imageInfo, type ImageShrinker } from './media';
+import { fitWithin, imageInfo, MAX_DECODE_PIXELS, pictureStructureFault, type ImageInfo, type ImageShrinker } from './media';
 import { keys, type ProjectStore } from './store';
 import { sha256, type ManifestEntry } from './workspace';
 import type { FrameMark, ProjectStatus, SendInput, Wants } from './types';
@@ -107,26 +107,37 @@ export async function addReference(
     throw new ProjectsError(`the project already keeps ${maxCount} reference pictures (REFERENCE_MAX_COUNT)`, 'limit');
   }
 
-  let bytes = input.bytes;
-  let stored = info;
+  // Checked before anything decodes it (P3 and the decompression bound of docs/verification/projects-runner-render-2026-12-04.md).
+  if (info.width * info.height > MAX_DECODE_PIXELS) {
+    throw new ProjectsError(`the picture declares ${info.width} x ${info.height} pixels, more than the ${MAX_DECODE_PIXELS} decoded at all; nothing was stored`, 'refused_file');
+  }
+  const fault = pictureStructureFault(input.bytes, info.format);
+  if (fault) throw new ProjectsError(`not a well-formed picture (${fault}); nothing was stored`, 'refused_file');
+
+  // P3: the upload's bytes are never stored: the picture is always decoded and encoded again (reduced if it is over
+  // REFERENCE_MAX_PIXELS), so only what a decoder could read of it is kept.
+  let bytes: Buffer;
+  let stored: ImageInfo;
   const target = fitWithin(info.width, info.height, maxPixels);
   const reduced = target.width !== info.width || target.height !== info.height;
-  if (reduced) {
+  {
     const dir = fs.mkdtempSync(path.join(deps.scratchDir ?? os.tmpdir(), 'vf-ref-'));
     try {
       const format = info.format === 'jpeg' ? 'jpeg' : 'png';
       const src = path.join(dir, `in.${info.format}`);
       const out = path.join(dir, `out.${format === 'jpeg' ? 'jpg' : 'png'}`);
       fs.writeFileSync(src, input.bytes);
-      await deps.shrinker.shrink(src, out, target, format);
+      try { await deps.shrinker.shrink(src, out, target, format); } catch (e) {
+        throw new ProjectsError(`the picture could not be decoded; nothing was stored (${String((e as Error)?.message ?? e).slice(0, 200)})`, 'refused_file');
+      }
       bytes = fs.readFileSync(out);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
     // Never trust the reducer: read the size again from the result's own header.
     const got = imageInfo(bytes);
-    if (!got || got.width * got.height > maxPixels) {
-      throw new ProjectsError('the reduced picture is not within REFERENCE_MAX_PIXELS; nothing was stored', 'refused_file');
+    if (!got || got.width * got.height > maxPixels || got.width !== target.width || got.height !== target.height) {
+      throw new ProjectsError('the picture as encoded again is not the size asked for, within REFERENCE_MAX_PIXELS; nothing was stored', 'refused_file');
     }
     stored = got;
   }
@@ -160,7 +171,7 @@ async function liveReferenceCount(db: Db, projectId: string): Promise<number> {
   return rows[0].n;
 }
 
-async function assertOwner(db: Db, projectId: string, creatorId: string): Promise<void> {
+export async function assertOwner(db: Db, projectId: string, creatorId: string): Promise<void> {
   if (!isUuid(projectId) || !isUuid(creatorId)) throw new ProjectsError('projectId and creatorId must be UUIDs', 'invalid');
   const { rows } = await db.query(`select creator_id from public.projects where id = $1`, [projectId]);
   if (!rows.length || rows[0].creator_id !== creatorId) throw new ProjectsError('no such project for this creator', 'not_found');

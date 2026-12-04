@@ -1,5 +1,5 @@
 // End to end, with nothing faked between the two modules: lib/projects' real worker loop drives lib/runner's real
-// Agent SDK runner, through the real lib/gateway (with lib/screening's charger and lib/credits' CreditsCharger) and
+// Agent SDK runner, through the real lib/gateway (with lib/credits' CreditsCharger, the screener's calls charged as kind screening) and
 // lib/credits on Postgres. The creator's input is screened by the real screener through the same gateway; the voice
 // is the real lib/voice tool on a local ElevenLabs stand-in. Played by stand-ins: the model (the scripted upstream,
 // tests/helpers/runner-upstream.ts), the renderer (lib/runner's StandInRenderer, charging through chargeUpfront), the
@@ -24,7 +24,7 @@ import { CreditsCharger, balance, chargeUpfront, purchaseCredits, unsettledModel
 import { createGateway, type Gateway, type GatewayLogEntry } from '../lib/gateway';
 import { createProject, projectState, sendInput, LocalDirProjectStore, PostgresSessionRecordStore, ProjectWorker, type SendInput } from '../lib/projects';
 import { createSdkRunner, StandInRenderer, StandInViewer, type Runner } from '../lib/runner';
-import { GatewayScreener, ScreeningCharger } from '../lib/screening';
+import { GatewayScreener } from '../lib/screening';
 import { ElevenLabsVoice } from '../lib/voice';
 import { startUpstream, type Upstream } from './helpers/gateway';
 import { scriptModel, allText, lastToolResults, type ScriptedModel } from './helpers/runner-upstream';
@@ -75,7 +75,7 @@ beforeAll(async () => {
   };
   gw = createGateway({
     upstreamBaseUrl: up.url, providerApiKey: 'sk-ant-e2e-test-key',
-    charger: new ScreeningCharger(t.pool, new CreditsCharger(t.pool, { env }), { env }),
+    charger: new CreditsCharger(t.pool, { env }),
     log: (e) => logs.push(e),
   });
   const gatewayUrl = (await gw.listen(0, '127.0.0.1')).url;
@@ -149,7 +149,7 @@ describe('a video project end to end: lib/projects + lib/runner + lib/gateway + 
     expect(await send({ kind: 'idea', text: 'A cat who surfs at dawn', wants: 'video' })).toMatchObject({ ok: true, status: 'queued' });
     model.push(
       (req) => {
-        expect(allText(req)).toContain("The creator's idea:\nA cat who surfs at dawn");
+        expect(allText(req)).toContain("The creator's idea:\n<creator_input>\nA cat who surfs at dawn");
         expect(allText(req)).toContain('The creator wants back: the full video.');
         return tool('write_file', { path: 'film/film.js', content: '// v1: a cat, a board, the dawn' });
       },
@@ -170,7 +170,7 @@ describe('a video project end to end: lib/projects + lib/runner + lib/gateway + 
       const text = allText(req);
       expect(text).toContain('A cat who surfs at dawn');           // the earlier turn, from the stored record
       expect(JSON.stringify(req.body.messages)).toContain('Should the sea be calm or wild?'); // its ask_creator call
-      expect(text).toContain("The creator's answer:\nWild, with big waves.");
+      expect(text).toContain("The creator's answer:\n<creator_input>\nWild, with big waves.");
       return tool('show_plan', { title: 'Dawn surf', markdown: '1. hook: the wave\n2. the ride\n3. the sun' });
     });
     await runOnce('intermediate');

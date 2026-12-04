@@ -30,8 +30,13 @@ At a balance of zero or below, nothing is screened or queued and only `add_credi
 
 - `createProject(db, {creatorId, title?})`.
 - `addReference({db, store, shrinker, env}, {projectId, creatorId, bytes})` — a PNG, JPEG, GIF or WebP,
-  reduced on arrival to at most `REFERENCE_MAX_PIXELS` (width × height, proportions kept; the result's size
-  is read again from its own header, the reducer is not trusted); refused past `REFERENCE_MAX_COUNT`
+  checked whole before anything decodes it (`pictureStructureFault`: PNG chunks with correct CRCs, IHDR
+  first, an IDAT, IEND last and nothing after; a JPEG ending at its end-of-image marker; a GIF at its trailer;
+  a WebP whose RIFF length is the file's) and refused if it declares more than `MAX_DECODE_PIXELS` (50 million:
+  a decompression bomb never reaches ffmpeg, which is also run with `-max_pixels`). It is then ALWAYS decoded
+  and encoded again (PNG, or JPEG for a JPEG), reduced to at most `REFERENCE_MAX_PIXELS` (width × height,
+  proportions kept) if over it: the upload's bytes are never stored. The result's size is read again from its
+  own header and must be the size asked for (the reducer is not trusted). Refused past `REFERENCE_MAX_COUNT`
   (counted again under the project's row lock).
 - `sendInput({db, store, screener, env}, {projectId, creatorId, input})` → `{ok: true, inputId}` or
   `{ok: false, reason: 'refused' (with the creator-facing reason) | 'no_credits' | 'screening_failed'}`.
@@ -40,8 +45,25 @@ At a balance of zero or below, nothing is screened or queued and only `add_credi
   balance, and `mayDo`.
 - `codeVersion(db, projectId, n)` and `restoreVersion(store, projectId, manifest, dir)` — an earlier
   version's files, exactly (to render it again).
-- `new ProjectWorker({pool, store, runner, sessions, workRoot, workerId, frames, env})`, `.runOnce()`,
-  `.loop({signal, idleMs})`; `purgeDeleted(pool, store)` (a sweep for replaced files whose removal failed).
+- `new ProjectWorker({pool, store, runner, sessions, workRoot, workerId, frames, env, creatorId?})`,
+  `.runOnce()`, `.loop({signal, idleMs})` (`creatorId`: claim only that creator's projects, for a host serving
+  one customer); `purgeDeleted(pool, store)` (a sweep for replaced files whose removal failed);
+  `sweepStrays(pool, store)` (for projects no worker holds: a video left under its temporary key is removed,
+  or moved to its key if it was recorded; a video or kept final no row records is removed).
+- Reading back, each checking the project is the creator's (`not_found` otherwise), never showing cost or an
+  internal reason (`read.ts`): `listProjects(db, {creatorId})`; `conversation(db, {projectId, creatorId})`
+  (what was sent, how screening answered, what came back, which turn's video is still kept);
+  `codeVersions(db, {projectId, creatorId})` (newest first, with their time and files);
+  `readVideo({db, store}, {projectId, creatorId, fileId?, range?: {start, end?}})` (the kept video or a range
+  of it, `end` included and clipped; only those bytes are read from storage); `readReference({db, store},
+  {projectId, creatorId, referenceId})`.
+- `filmFileRefusal(path, bytes, limits?, others?)`, `filmRulesText(limits?)` (`film-rules.ts`): which film files
+  are kept. ONE rule: the copy-out applies it at every save, and the agent's `write_file` asks it (through
+  `TurnHooks.checkWrite`, with the project's limits and the film's other files) before writing, so a file the
+  agent is told was written is a file that is kept.
+- `creatorBlock(text)`, `escapeCreatorText(text)`, `CREATOR_TAG` (`creator-text.ts`): the creator's words as the
+  agent receives them, in one `<creator_input>` block, tag-shaped runs inside escaped (‹ ›). The recap puts each
+  earlier creator text in its own block; lib/runner's message does the same for the input.
 - `PostgresSessionRecordStore` — the contract's `SessionRecordStore` on Postgres.
 - The team: `crashReports(db, {since?, projectId?})`, `refundCrash(db, {turnId, givenBy, reason,
   microCredits?})`.
@@ -82,7 +104,8 @@ Per turn, `<workRoot>/<projectId>/<turnId>/workspace`, deleted when the turn end
 - `voice/` — the voice tool's audio (`VOICE_EXTENSIONS`) and word timings (`<name>.words.json`), within
   `VOICE_MAX_FILES` and `VOICE_MAX_FILE_BYTES`, kept with the version, and only those whose sha256 the voice
   tool reported through `onToolOutput` this turn or that came with the restored version.
-- `renders/` — the render tool's drafts and finals; never copied out.
+- `renders/` — the render tool's drafts and finals. Drafts are never copied out. A FINAL is (see "An
+  undelivered final" below).
 - `references/<id>.<ext>`, `frames/mark-<i>.png` — put there before the turn; never copied out.
 - A video is kept only if it is the file the `video` outcome names: inside the workspace, not under `film/`
   or `voice/`, not a link, an mp4 (`ftyp` box), within `VIDEO_MAX_BYTES`, and hashing to a `video` output the
@@ -91,6 +114,26 @@ Per turn, `<workRoot>/<projectId>/<turnId>/workspace`, deleted when the turn end
 
 Code and voice objects are content-addressed per project (`projects/<id>/code/<sha256>`), so an unchanged
 file costs nothing in a new version.
+
+### An undelivered final (P1 of docs/verification/projects-runner-render-2026-12-04.md)
+
+A final the render tool reported (at `renders/final.mp4`, hashing to what it reported) is copied out at the next
+save point as a `project_files` row of kind `final_render` (`projects/<id>/renders/<fileId>.mp4`), with the code
+version saved at that point. One is kept per project (a unique index). It is:
+- **restored** at the next turn's start into `renders/final.mp4`, and named to the runner in
+  `RunTurnInput.restoredFinal`, only if the film is still that code version; the agent may deliver it without
+  rendering (and paying) again, after a pause for credits or a crash;
+- **dropped** (marked deleted and removed from storage) when it is delivered (the delivered video is a `video`
+  row: REQ-PROD-69 "only the latest video is kept" holds for the delivered video), when a newer final replaces
+  it, or at the first save whose code version differs from its own (the film changed: it could no longer be
+  delivered as it is).
+
+### Storing a video (P4)
+
+At the stop, the video is put under a temporary key (`projects/<id>/video/incoming/<fileId>.mp4`), recorded
+under the claim with its final key, then moved there (`ProjectStore.move`). A worker that lost the project
+removes its temporary object; a worker that died leaves one behind, which `sweepStrays` removes (or moves, if it
+was recorded). Between the record and the move (milliseconds), a reader of the video finds no object.
 
 ## Settings (no defaults; tests state their own)
 
@@ -103,8 +146,9 @@ file costs nothing in a new version.
 - **The agent**: `ScriptedRunner` (`tests/helpers/projects-fakes.ts`); the real one is `lib/runner`'s.
 - **Screening**: `StandInScreener` refuses text containing `HARMFUL` and charges its call itself, as the real
   one does. The real one is lib/screening's `GatewayScreener` (its call goes through the gateway and is charged
-  as `screening` by lib/screening's `ScreeningCharger`).
-- **Storage**: `LocalDirProjectStore` (a folder). Supabase Storage is another `ProjectStore`.
+  by lib/credits' `CreditsCharger` as kind `screening`: the screener's run credential carries the kind).
+- **Storage**: `LocalDirProjectStore` (a folder). Supabase Storage is another `ProjectStore` (it needs `put`,
+  `get`, `getRange`, `size`, `getToFile`, `has`, `delete`, `move`, `list`).
 - **Picture reducing and frame taking**: `FfmpegMedia` runs `ffmpeg` on the control plane's machine.
 - **Model charges** in tests are written by the fake through `lib/credits`' `charge`, as the gateway's
   Charger would.
@@ -122,17 +166,26 @@ file costs nothing in a new version.
 - `TurnHooks.onToolOutput({kind: 'video' | 'voice_audio' | 'voice_words', path, sha256, bytes})`: a tool made
   a file. The worker keeps a video or voice file only if its hash was reported (`REQ-TECH-74`).
 - `WORKSPACE` adds `renders/`.
+- `RunTurnInput.restoredFinal`: an undelivered final restored at `renders/final.mp4` (above).
+- `TurnHooks.checkWrite(path, bytes)`: the film-file rule with the project's limits; `null` or why not.
 
 ## Not built / not checked
 
 - The real render tool (a stand-in renders in tests); the agent's gateway credential being ended when a
-  worker dies (a dead worker's still-running container could make calls; that is `lib/runner`/`lib/host`'s).
+  worker DIES (a dead worker's still-running container could make calls; that is `lib/runner`/`lib/host`'s).
+  A worker that LOSES its lease aborts the turn's signal at once, and lib/runner ends the run credential in its
+  abort handler.
+- A final rendered while the film was being written in parallel (two tool calls at once) is recorded with the
+  code version saved after the render; lib/runner's `finalWriteSeq` refuses it within the turn, but a restored
+  one is judged by the code version only.
 - Supabase Storage; signed URLs for the creator to fetch the video (`latestVideo.storageKey` only).
 - Deleting a reference or a project; retention of the conversation record (it grows for ever).
 - A sweep that reports a crashed turn when no worker claims anything: a crash is found when the next
   claim runs (any worker's `runOnce` claims a project whose lease ran out), so a project is reported as
   soon as any worker is running.
-- Content-addressed objects written before a refused (fenced) save are left in storage unrecorded.
+- Content-addressed objects written before a refused (fenced) save are left in storage unrecorded (a kept
+  final put before a refused save is removed).
+- `sweepStrays` and `purgeDeleted` are functions; nothing schedules them yet.
 - `claim` reads the record through a second pool connection while it holds the project's row: the pool needs
   at least two connections per concurrent claim.
 - Frames for marks beyond the video's end fail the turn's preparation (the turn fails, ours).

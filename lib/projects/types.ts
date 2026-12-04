@@ -95,6 +95,12 @@ export interface RunTurnInput {
   /** The reference pictures the input cites (its own and its marks'), in the workspace's `references/` folder. */
   references: { id: string; path: string }[];
   signal: AbortSignal; // aborted when the worker loses its lease
+  /**
+   * P1: a final rendered (and paid for) in an earlier turn and not delivered, put back at `renders/final.mp4` by the
+   * control plane because the film's code has not changed since it was rendered: the agent may deliver it without
+   * rendering again. Relative to the workspace; null or absent when there is none.
+   */
+  restoredFinal?: string | null;
 }
 
 export interface TurnHooks {
@@ -102,6 +108,12 @@ export interface TurnHooks {
   onSavePoint(label: string): Promise<void>;
   /** A tool made a file (REQ-TECH-74). Called as soon as it is made, before the save point that follows it. */
   onToolOutput(output: ToolOutput): Promise<void>;
+  /**
+   * P2: before write_file writes, why the control plane would NOT keep this film file (the same rule the save's copy-out
+   * applies, lib/projects/film-rules.ts, with the project's limits), or null. `path` is relative to the workspace
+   * ("film/a.js"), `bytes` the content's length in bytes. The tool refuses the write, telling the agent the rule.
+   */
+  checkWrite?(path: string, bytes: number): string | null;
 }
 
 export interface RunTurnResult { sessionId: string; outcome: TurnOutcome; savePoints: number }
@@ -115,7 +127,10 @@ export const WORKSPACE = {
   code: 'film',
   /** Voice audio and its word timings, written only by ViralFarm's voice tool: copied out with the code. */
   voice: 'voice',
-  /** Renders, written only by ViralFarm's render tool. Never copied out; the delivered video is taken from here. */
+  /**
+   * Renders, written only by ViralFarm's render tool. The delivered video is taken from here; a final the render tool
+   * reported is also kept, undelivered, across a pause or a crash (P1: README.md "An undelivered final"); drafts are not.
+   */
   renders: 'renders',
   /** The creator's reference pictures, put here before the turn; never copied out. */
   references: 'references',

@@ -1,9 +1,12 @@
 // The studio's money guard. Two walls, both from the spend limit (STUDIO_SPEND_LIMIT_USD):
 //
-// 1. The running total (`SpendBook`, a small file under the data folder, kept across restarts): every model request the
-//    gateway measured (agent and screening; a call it could not measure counts STUDIO_UNMEASURED_CALL_USD), plus what the
-//    voice and render tools reported taking, converted back to dollars at CREDIT_COVERS_USD_MICROS. Once it reaches the
-//    limit, the gateway's Charger answers canSpend = false for every creator: every further model request is refused.
+// 1. The running total: what the DATABASE records as provider cost (`spentFromDatabase`: every model and screening
+//    request charged, every voice and render charge less voice returns, every request abandoned with a measured cost not
+//    yet charged, and STUDIO_UNMEASURED_CALL_USD for each request abandoned with nothing measured), or the file kept
+//    beside it (`SpendBook`, spend.json, a cache) if that says more. Deleting or editing the file cannot make the limit
+//    forget what the database records (S3), and a voice or render charge counts the moment it is taken, not when the
+//    tool returns (S4). Once it reaches the limit, the gateway's Charger answers canSpend = false for every creator:
+//    every further model request is refused.
 // 2. The test customer's credits: they are never given more than the limit, less what was spent, buys
 //    (`creditHeadroom`), so the balance reaches zero (and the gateway, the voice and the renderer refuse) at the limit.
 //
@@ -11,6 +14,74 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Charger, CloseCall, MeasuredCall } from '../../lib/gateway';
+
+/** Anything that runs a query (a pg Pool). */
+export interface Queryable { query(sql: string, params?: unknown[]): Promise<{ rows: Record<string, unknown>[] }> }
+
+/** What the database records as spent with the providers, millionths of a dollar. */
+export interface DatabaseSpend {
+  /** Model and screening requests charged (entries of kind model and screening). */
+  modelUsdMicros: number;
+  /** Requests abandoned with a measured cost that is not yet on the balance (a charge pending). */
+  pendingUsdMicros: number;
+  /** Requests abandoned with nothing measured, each counted at STUDIO_UNMEASURED_CALL_USD. */
+  unmeasuredCalls: number;
+  unmeasuredUsdMicros: number;
+  /** Voice and render charges, less voice charges returned. */
+  toolsUsdMicros: number;
+  totalUsdMicros: number;
+}
+
+/**
+ * The provider cost the database records, for every customer of the studio's database (a dry session's stand-in costs
+ * included: counting them only makes the limit stricter).
+ */
+export async function spentFromDatabase(db: Queryable, unmeasuredCallUsdMicros: number): Promise<DatabaseSpend> {
+  const e = (await db.query(
+    `select coalesce(sum(provider_cost_usd_micros) filter (where kind in ('model', 'screening')), 0)::bigint::text as model,
+            coalesce(sum(provider_cost_usd_micros) filter (where kind in ('voice', 'renderer', 'voice_return')), 0)::bigint::text as tools
+       from public.credit_entries`,
+  )).rows[0];
+  const c = (await db.query(
+    `select coalesce(sum(cost_usd_micros), 0)::bigint::text as pending, (count(*) filter (where cost_usd_micros is null))::int as unmeasured
+       from public.credit_model_calls where outcome = 'abandoned' and entry_id is null`,
+  )).rows[0];
+  const modelUsdMicros = Number(e.model);
+  const toolsUsdMicros = Math.max(0, Number(e.tools));
+  const pendingUsdMicros = Number(c.pending);
+  const unmeasuredCalls = Number(c.unmeasured);
+  const unmeasuredUsdMicros = unmeasuredCalls * unmeasuredCallUsdMicros;
+  return { modelUsdMicros, pendingUsdMicros, unmeasuredCalls, unmeasuredUsdMicros, toolsUsdMicros, totalUsdMicros: modelUsdMicros + pendingUsdMicros + unmeasuredUsdMicros + toolsUsdMicros };
+}
+
+/** The limit's view: the larger of the database's record and the file's (the file is at most a cache). */
+export class SpendLimit {
+  constructor(readonly book: SpendBook, private readonly db: Queryable, private readonly unmeasuredCallUsdMicros: number) {}
+
+  database(): Promise<DatabaseSpend> {
+    return spentFromDatabase(this.db, this.unmeasuredCallUsdMicros);
+  }
+
+  async total(): Promise<number> {
+    return Math.max(this.book.total(), (await this.database()).totalUsdMicros);
+  }
+
+  async reached(): Promise<boolean> {
+    return (await this.total()) >= this.book.limitUsdMicros;
+  }
+
+  /** What the page shows: the database's figures when they are the larger, else the file's; both kept. */
+  async totals(): Promise<SpendTotals & { totalUsdMicros: number; limitUsdMicros: number; reached: boolean; source: 'database' | 'file'; database: DatabaseSpend; file: SpendTotals }> {
+    const file = this.book.totals();
+    const db = await this.database();
+    const fromDb = db.totalUsdMicros >= file.totalUsdMicros;
+    const total = Math.max(file.totalUsdMicros, db.totalUsdMicros);
+    const shown = fromDb
+      ? { ...file, modelUsdMicros: db.modelUsdMicros + db.pendingUsdMicros, unmeasuredCalls: db.unmeasuredCalls, unmeasuredUsdMicros: db.unmeasuredUsdMicros, toolsUsdMicros: db.toolsUsdMicros }
+      : file;
+    return { ...shown, totalUsdMicros: total, limitUsdMicros: this.book.limitUsdMicros, reached: total >= this.book.limitUsdMicros, source: fromDb ? 'database' : 'file', database: db, file };
+  }
+}
 
 export interface SpendTotals {
   /** What the gateway measured for every model request it closed, millionths of a dollar. */
@@ -90,14 +161,22 @@ export class SpendBook {
 }
 
 /**
- * The gateway's Charger: the real one (lib/screening's ScreeningCharger around lib/credits' CreditsCharger), with the
- * running total kept beside it and every request refused once the total reaches the limit.
+ * The gateway's Charger: the real one (lib/credits' CreditsCharger, which charges screening runs as kind screening), with
+ * the running total kept beside it and every request refused once the total (the database's or the file's, the larger)
+ * reaches the limit.
  */
 export class SpendGuardCharger implements Charger {
-  constructor(private readonly inner: Charger, private readonly book: SpendBook, private readonly unmeasuredUsdMicros: number, private readonly log: (e: Record<string, unknown>) => void) {}
+  constructor(
+    private readonly inner: Charger,
+    private readonly book: SpendBook,
+    private readonly unmeasuredUsdMicros: number,
+    private readonly log: (e: Record<string, unknown>) => void,
+    /** The limit's full view (the database's record); without it only the file is consulted. */
+    private readonly limit?: SpendLimit,
+  ) {}
 
   async canSpend(creatorId: string): Promise<boolean> {
-    if (this.book.reached()) {
+    if (this.book.reached() || (this.limit && (await this.limit.reached()))) {
       this.log({ event: 'studio.spend_limit_refused', creatorId });
       return false;
     }

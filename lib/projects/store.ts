@@ -12,11 +12,17 @@ export interface ProjectStore {
   put(key: string, source: { path: string } | { bytes: Buffer }): Promise<void>;
   /** The object's bytes; throws if there is none. */
   get(key: string): Promise<Buffer>;
+  /** Bytes `start` to `end` (both included) of the object; throws if there is none. */
+  getRange(key: string, start: number, end: number): Promise<Buffer>;
+  /** The object's length in bytes; throws if there is none. */
+  size(key: string): Promise<number>;
   /** Copies the object to a local file. */
   getToFile(key: string, dest: string): Promise<void>;
   has(key: string): Promise<boolean>;
   /** Removes the object; removing one that is not there is not an error. */
   delete(key: string): Promise<void>;
+  /** Moves an object to another key (whole: a reader sees it at one key or the other). Overwrites. */
+  move(from: string, to: string): Promise<void>;
   /** Every key under the prefix (a folder of keys), sorted. */
   list(prefix: string): Promise<string[]>;
 }
@@ -35,6 +41,10 @@ export const keys = {
   codeBlob: (projectId: string, sha256: string) => assertKey(`projects/${projectId}/code/${sha256}`),
   voiceBlob: (projectId: string, sha256: string) => assertKey(`projects/${projectId}/voice/${sha256}`),
   video: (projectId: string, fileId: string) => assertKey(`projects/${projectId}/video/${fileId}.mp4`),
+  /** P4: where a video is written before it is recorded; moved to `video` in the recording transaction. */
+  incomingVideo: (projectId: string, fileId: string) => assertKey(`projects/${projectId}/video/incoming/${fileId}.mp4`),
+  /** P1: an undelivered final, kept across a pause. */
+  finalRender: (projectId: string, fileId: string) => assertKey(`projects/${projectId}/renders/${fileId}.mp4`),
   reference: (projectId: string, fileId: string, ext: string) => assertKey(`projects/${projectId}/references/${fileId}.${ext}`),
   project: (projectId: string) => assertKey(`projects/${projectId}`),
 };
@@ -69,6 +79,27 @@ export class LocalDirProjectStore implements ProjectStore {
     return fs.readFileSync(this.file(key));
   }
 
+  async getRange(key: string, start: number, end: number): Promise<Buffer> {
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start) throw new Error(`not a byte range: ${start}-${end}`);
+    const fd = fs.openSync(this.file(key), 'r');
+    try {
+      const buf = Buffer.alloc(end - start + 1);
+      let n = 0;
+      while (n < buf.length) {
+        const r = fs.readSync(fd, buf, n, buf.length - n, start + n);
+        if (r === 0) break;
+        n += r;
+      }
+      return buf.subarray(0, n);
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
+  async size(key: string): Promise<number> {
+    return fs.statSync(this.file(key)).size;
+  }
+
   async getToFile(key: string, dest: string): Promise<void> {
     fs.mkdirSync(path.dirname(dest), { recursive: true });
     fs.copyFileSync(this.file(key), dest);
@@ -80,6 +111,12 @@ export class LocalDirProjectStore implements ProjectStore {
 
   async delete(key: string): Promise<void> {
     fs.rmSync(this.file(key), { force: true });
+  }
+
+  async move(from: string, to: string): Promise<void> {
+    const dest = this.file(to);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.renameSync(this.file(from), dest);
   }
 
   async list(prefix: string): Promise<string[]> {

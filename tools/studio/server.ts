@@ -17,15 +17,16 @@ import { createGateway } from '../../lib/gateway';
 import {
   addReference, createProject, crashReports, FfmpegMedia, LocalDirProjectStore, PostgresSessionRecordStore, ProjectsError,
   ProjectWorker, projectState, refundCrash, sendInput, type SendInput,
+  codeVersions, conversation, listProjects, readReference, readVideo,
 } from '../../lib/projects';
 import { createSdkRunner } from '../../lib/runner';
-import { GatewayScreener, ScreeningCharger } from '../../lib/screening';
+import { GatewayScreener } from '../../lib/screening';
 import { ROOT, readConfig, secretValues, StudioConfigError, type StudioConfig } from './config';
-import { addCredits, ensureCustomer, ensureDatabase } from './db';
+import { addCredits, ensureCustomer, ensureDatabase, studioUserId } from './db';
 import { startDryModel } from './dry';
-import { creditHeadroom, creditsFor, SpendBook, SpendGuardCharger } from './money';
+import { creditHeadroom, creditsFor, SpendBook, SpendGuardCharger, SpendLimit } from './money';
 import { buildTools, checkFfmpeg, RendererUnavailable } from './tools';
-import { codeVersions, conversation, failedTurns, liveFile, listProjects } from './views';
+import { failedTurns } from './views';
 
 const PUBLIC = path.join(ROOT, 'tools', 'studio', 'public');
 const STATIC: Record<string, { file: string; type: string }> = {
@@ -81,11 +82,14 @@ async function main(): Promise<void> {
     throw e;
   }
   await ensureDatabase(cfg.databaseUrl, log);
+  // The running total: the database's record of provider cost, or the file's if larger (money.ts).
+  const limit = new SpendLimit(book, pool, cfg.unmeasuredCallUsdMicros);
 
-  // Money: the running total (above), and the customer's credits bounded by what the rest of the limit buys.
-  const limitCredits = creditsFor(cfg.spendLimitUsdMicros - book.total(), cfg.coversUsdMicros);
+  // Money: the running total (above), and the customer's credits bounded by what the rest of the limit buys. A dry
+  // and a real session each have their own customer (db.ts): a real worker never runs a dry session's queued work.
+  const limitCredits = creditsFor(cfg.spendLimitUsdMicros - (await limit.total()), cfg.coversUsdMicros);
   const initial = cfg.startCredits === null ? limitCredits : Math.min(limitCredits, cfg.startCredits * 1_000_000);
-  const { creatorId, created } = await ensureCustomer(pool, { initialMicroCredits: initial, env });
+  const { creatorId, created } = await ensureCustomer(pool, { userId: studioUserId(cfg.dry), initialMicroCredits: initial, env });
   if (created) log({ event: 'studio.customer_created', creatorId, microCredits: initial });
 
   // The model: the real provider, or the scripted stand-in.
@@ -98,7 +102,7 @@ async function main(): Promise<void> {
     providerKey = 'dry-run-placeholder-not-a-key';
     closeUpstream = () => dry.upstream.close();
   }
-  const charger = new SpendGuardCharger(new ScreeningCharger(pool, new CreditsCharger(pool, { env }), { env }), book, cfg.unmeasuredCallUsdMicros, log);
+  const charger = new SpendGuardCharger(new CreditsCharger(pool, { env }), book, cfg.unmeasuredCallUsdMicros, log, limit);
   const gw = createGateway({
     upstreamBaseUrl: upstreamUrl, providerApiKey: providerKey, charger,
     log: (e) => log({ src: 'gateway', ...e }),
@@ -119,7 +123,7 @@ async function main(): Promise<void> {
     log: (e) => log({ src: 'runner', ...(e as unknown as Record<string, unknown>) }),
   });
   const worker = new ProjectWorker({
-    pool, store, runner, sessions, workRoot: path.join(cfg.dataDir, 'work'), workerId: `studio-${process.pid}`, frames: media, env,
+    pool, store, runner, sessions, workRoot: path.join(cfg.dataDir, 'work'), workerId: `studio-${process.pid}`, frames: media, env, creatorId,
     log: (e) => log({ src: 'worker', ...e }),
   });
   const screener = new GatewayScreener({ gateway: gw, gatewayUrl, env });
@@ -195,7 +199,7 @@ async function main(): Promise<void> {
 
   const money = async () => {
     const bal = await balance(pool, creatorId, { env });
-    const headroom = creditHeadroom({ limitUsdMicros: cfg.spendLimitUsdMicros, spentUsdMicros: book.total(), balanceMicroCredits: bal, coversUsdMicros: cfg.coversUsdMicros });
+    const headroom = creditHeadroom({ limitUsdMicros: cfg.spendLimitUsdMicros, spentUsdMicros: await limit.total(), balanceMicroCredits: bal, coversUsdMicros: cfg.coversUsdMicros });
     return { bal, headroom };
   };
   let moneyLock: Promise<unknown> = Promise.resolve();
@@ -211,8 +215,8 @@ async function main(): Promise<void> {
       balanceMicroCredits: bal,
       balanceText: formatCredits(bal, 2),
       addCredits: { maxMicroCredits: headroom, maxText: formatCredits(headroom, 0) },
-      owner: { spend: book.totals() },
-      projects: await listProjects(pool, creatorId),
+      owner: { spend: await limit.totals() },
+      projects: await listProjects(pool, { creatorId }),
     };
   }
 
@@ -228,32 +232,32 @@ async function main(): Promise<void> {
         references: s.references.map((r) => ({ ...r, url: `/api/projects/${projectId}/references/${r.id}` })),
         balanceMicroCredits: s.balanceMicroCredits, balanceText: formatCredits(s.balanceMicroCredits, 2), mayDo: s.mayDo,
       },
-      conversation: await conversation(pool, projectId, creatorId),
-      versions: await codeVersions(pool, projectId),
+      // lib/projects' read API; the page names the creator's lines "you"
+      conversation: (await conversation(pool, { projectId, creatorId })).map((i) => (i.from === 'creator' ? { ...i, from: 'you' as const } : i)),
+      versions: await codeVersions(pool, { projectId, creatorId }),
     };
   }
 
   async function team() {
-    const projects = await listProjects(pool, creatorId);
+    const projects = await listProjects(pool, { creatorId });
     return {
       label: 'TEAM VIEW: what each project cost us and what the customer was charged (never shown to a customer)',
       customer: await creatorReport(pool, creatorId),
       projects: await Promise.all(projects.map(async (p) => ({ ...p, report: await projectReport(pool, p.id, { creatorId }), failedTurns: await failedTurns(pool, p.id) }))),
       crashes: (await crashReports(pool, {})).filter((c) => c.creatorId === creatorId),
-      spend: book.totals(),
+      spend: await limit.totals(),
     };
   }
 
-  async function serveStored(req: http.IncomingMessage, res: http.ServerResponse, key: string, type: string): Promise<void> {
-    // lib/projects' store has no ranged or streamed read: the whole object (bounded by VIDEO_MAX_BYTES, or the
-    // reference limits) is read, then the asked range sent.
-    const bytes = await store.get(key);
-    const size = bytes.length;
-    const head = { ...headersFor(type), 'accept-ranges': 'bytes' };
+  /** The kept video through lib/projects' ranged read: only the asked bytes are read from storage. */
+  async function serveVideo(req: http.IncomingMessage, res: http.ServerResponse, projectId: string, fileId: string): Promise<void> {
+    const deps = { db: pool, store };
+    const size = (await readVideo(deps, { projectId, creatorId, fileId, range: { start: 0, end: 0 } })).total;
+    const head = { ...headersFor('video/mp4'), 'accept-ranges': 'bytes' };
     const range = req.headers.range;
     if (range === undefined) {
       res.writeHead(200, { ...head, 'content-length': String(size) });
-      res.end(req.method === 'HEAD' ? undefined : bytes);
+      res.end(req.method === 'HEAD' ? undefined : (await readVideo(deps, { projectId, creatorId, fileId })).bytes);
       return;
     }
     const m = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
@@ -269,7 +273,7 @@ async function main(): Promise<void> {
       return;
     }
     res.writeHead(206, { ...head, 'content-range': `bytes ${start}-${end}/${size}`, 'content-length': String(end - start + 1) });
-    res.end(req.method === 'HEAD' ? undefined : bytes.subarray(start, end + 1));
+    res.end(req.method === 'HEAD' ? undefined : (await readVideo(deps, { projectId, creatorId, fileId, range: { start, end } })).bytes);
   }
 
   async function route(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
@@ -347,13 +351,13 @@ async function main(): Promise<void> {
       }
       const fm = /^\/(video|references)\/([0-9a-f-]{36})$/.exec(rest);
       if (isGet && fm && UUID.test(fm[2])) {
-        await projectState(pool, { projectId, creatorId }); // the customer's own project, or not_found
-        const kind = fm[1] === 'video' ? 'video' : 'reference';
-        const f = await liveFile(pool, projectId, fm[2], kind);
-        if (!f) throw new HttpError(404, 'no such file (an earlier video is not kept)');
-        const ext = path.extname(f.storageKey).slice(1);
-        const type = kind === 'video' ? 'video/mp4' : ({ png: 'image/png', jpg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp' } as Record<string, string>)[ext] ?? 'application/octet-stream';
-        return serveStored(req, res, f.storageKey, type);
+        // lib/projects' read API: the customer's own project, its kept video or reference, or not_found (404)
+        if (fm[1] === 'video') return serveVideo(req, res, projectId, fm[2]);
+        const ref = await readReference({ db: pool, store }, { projectId, creatorId, referenceId: fm[2] });
+        const type = ({ png: 'image/png', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp' } as Record<string, string>)[ref.format] ?? 'application/octet-stream';
+        res.writeHead(200, { ...headersFor(type), 'content-length': String(ref.bytes.length) });
+        res.end(req.method === 'HEAD' ? undefined : ref.bytes);
+        return;
       }
     }
     throw new HttpError(404, 'not found');
@@ -380,7 +384,7 @@ async function main(): Promise<void> {
   await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(cfg.port, '127.0.0.1', () => resolve()); });
   port = (server.address() as AddressInfo).port;
   const url = `http://127.0.0.1:${port}`;
-  const t = book.totals();
+  const t = await limit.totals();
   log({
     event: 'studio.ready', url, mode: cfg.dry ? 'dry' : 'REAL (spends money)', renderer: tools.rendererLabel,
     spendLimitUsd: cfg.spendLimitUsdMicros / 1e6, spentUsd: t.totalUsdMicros / 1e6,

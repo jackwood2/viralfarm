@@ -1,6 +1,7 @@
 # tools/studio: a local page to drive a video project by hand
 
-**A local test tool, not the product's web app.** No sign-in, one fixed test customer, bound to `127.0.0.1`
+**A local test tool, not the product's web app.** No sign-in, one fixed test customer per mode (a dry and a real
+session each have their own, so a real session's worker never runs work a dry session left queued), bound to `127.0.0.1`
 only, and it says so at the top of the page. It wires the real parts as `tests/project-agent-e2e.spec.ts`
 does: lib/credits on Postgres, lib/gateway, lib/screening, lib/projects (local-folder store, its worker
 loop in the same process), lib/runner's Agent SDK runner, lib/voice, and a renderer chosen by a setting.
@@ -47,7 +48,8 @@ Every one marked required is checked at start; the start fails naming every one 
 | `AGENT_MODEL` | always | lib/runner's model (must be in the gateway's price table) |
 | `SCREEN_MODEL` | always | lib/screening's model |
 | `LOW_CREDITS_THRESHOLD` | always | lib/runner: whole credits below which the agent is told to stop quickly |
-| `AGENT_MAX_TURNS`, `AGENT_MAX_OUTPUT_TOKENS`, `AGENT_EFFORT`, `AGENT_PROMPT_CACHE_1H`, `SCREEN_EFFORT` | no | Passed to lib/runner and lib/screening. **Set `AGENT_MAX_OUTPUT_TOKENS` for a real run**: it bounds how far one request can pass the limit |
+| `AGENT_MAX_OUTPUT_TOKENS` | real run | Passed to lib/runner. A real run refuses to start without it: it bounds how far one request can pass the limit (unset, the CLI asks for 128,000 output tokens) |
+| `AGENT_MAX_TURNS`, `AGENT_EFFORT`, `AGENT_PROMPT_CACHE_1H`, `SCREEN_EFFORT` | no | Passed to lib/runner and lib/screening |
 | `CREDIT_COVERS_USD_MICROS`, `CREDITS_PER_USD` | always | lib/credits' rates; the first also converts the limit into credits |
 | `BOUGHT_CREDITS_MONTHS` | no | lib/credits (default 12) |
 | `REFERENCE_MAX_PIXELS`, `REFERENCE_MAX_COUNT`, `CODE_MAX_FILES`, `CODE_MAX_FILE_BYTES`, `CODE_MAX_TOTAL_BYTES`, `VOICE_MAX_FILES`, `VOICE_MAX_FILE_BYTES`, `VIDEO_MAX_BYTES`, `PROJECT_LEASE_MS` | always | lib/projects' limits (its README) |
@@ -63,18 +65,23 @@ them. Every line printed and every reply sent has any key's value replaced; a re
 
 Two walls, both from `STUDIO_SPEND_LIMIT_USD`:
 
-1. **The running total** (`spend.json`, kept across restarts): every model request the gateway measured,
-   agent and screening (a request it could not measure counts `STUDIO_UNMEASURED_CALL_USD`), plus what the
-   voice and render tools reported taking, converted back to dollars. It is kept by the gateway's Charger
-   (lib/screening's around lib/credits', wrapped): **once the total reaches the limit, `canSpend` is false and
-   the gateway refuses every further request**, whatever the customer's balance.
+1. **The running total**: what the DATABASE records as provider cost (`spentFromDatabase`: every model and
+   screening entry, every voice and render charge less voice returns, the measured cost of a request abandoned
+   and not yet charged, and `STUDIO_UNMEASURED_CALL_USD` for each request abandoned with nothing measured), or
+   `spend.json` if it says more (the file is a cache: deleting or editing it down cannot make the limit forget).
+   A voice or render charge counts the moment it is taken, so credits added while a voice request is in flight
+   cannot pass the limit. The gateway's Charger (lib/credits', wrapped) checks it: **once the total reaches the
+   limit, `canSpend` is false and the gateway refuses every further request**, whatever the customer's balance.
+   The total covers every customer in the studio's database (a dry session's stand-in costs too: that only makes
+   the limit stricter).
 2. **The customer's credits.** At the first start the test customer gets what the limit (less what was spent
    before) buys at `CREDIT_COVERS_USD_MICROS` (or `STUDIO_START_CREDITS`, if fewer). "Add credits" and the
    team's refund are refused beyond what the rest of the limit buys, less what the customer holds. So the
    balance reaches zero (and the gateway, the voice and the renderer refuse) at the limit.
 
 Neither can stop a request already sent: the last one may pass the limit by its own cost (bounded by
-`AGENT_MAX_OUTPUT_TOKENS`). A new database starts a new customer; the file's total still counts.
+`AGENT_MAX_OUTPUT_TOKENS`). A new database starts a new customer; the file's total still counts. The page shows
+which of the two the total came from (`source`).
 
 ## The page
 
@@ -101,14 +108,10 @@ same-origin`, a strict `Content-Security-Policy` and `no-store`. The page puts e
 
 ## What lib/projects (and others) lack, worked around here
 
-- **Reading the conversation for display**: no function; `views.ts` reads `project_inputs` and
-  `project_turns` (outcome detail only, never the internal reason) directly.
-- **Listing projects** and **listing code versions** with their time: no function (`codeVersion` reads
-  one); read from `projects` and `project_code_versions`.
-- **A ranged or streamed read of a stored file**: `ProjectStore` has `get` (whole) and `getToFile` only; the
-  video is read whole into memory (bounded by `VIDEO_MAX_BYTES`) and the range sliced. No signed URL.
-- **Reading a reference picture back** for display: by storage key from `project_files`.
-- **The latest video's file id per turn**: joined from `project_files.turn_id`.
+The page reads everything through lib/projects' read API (`listProjects`, `conversation`, `codeVersions`,
+`readVideo` with a byte range, `readReference`). What is still read here:
+- **The team view's failed turns** with their internal reason (`views.ts`, read-only): no lib/projects function.
+- No signed URL: the video is served by this process, a range at a time.
 - lib/credits: no "total ever given" or per-customer grant cap; the bound is kept here.
 
 ## Tested
@@ -121,7 +124,9 @@ through lib/projects; marks with a region stored as fractions; out of credits mi
 credits (refused past the limit) → resume → video in the same conversation; the balance shown equals
 lib/credits'; the running total equals what the gateway charged; no dollars in a project's view; a restart
 keeps the total, and below it the gateway refuses though credits remain; no reply or line printed holds
-either (fake) key. Five SDK runs.
+either (fake) key. Five SDK runs. Then, on the same database without the server: an unmeasured abandoned
+request counts in the file and in the database (M4); a voice charge counts the moment it is taken (S4); with
+the file deleted the limit counts the database's record and refuses at it (S3); dry and real customers differ.
 
 ## Not done, not checked
 

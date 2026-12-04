@@ -18,34 +18,72 @@ const r = await voice.speak({ projectId, creatorId, turnId, workspaceDir, text, 
    it: refused `credits`, nothing charged, no request.
 3. **Asks ElevenLabs** `POST /v1/text-to-speech/{VOICE_ID}/with-timestamps?output_format=...`, body
    `{ text, model_id: VOICE_MODEL }`, key in `xi-api-key`.
-4. **Retries** up to `VOICE_RETRIES` more times, with exponential backoff, on what the evidence says to
-   retry: 429 (`rate_limit_exceeded`, `concurrent_limit_exceeded`, `system_busy`,
-   `too_many_concurrent_requests`), 500 `internal_error`, 503 `service_unavailable`. Also retried (our
-   decision): no answer at all (connection failed), an answer with no audio, a malformed or null
-   `alignment`.
-5. **Every try failed**: the charge is RETURNED (lib/credits `returnCharge`), the team alerted
-   (`voice_failed`), the agent told (`failed`).
-6. **402 from ElevenLabs, or the code `insufficient_credits` / `quota_exceeded`**: ViralFarm's own
-   account is out of credit, not the creator's fault. No retry; the charge returned; alert
-   `voice_provider_out_of_credits`; the agent told voice is unavailable (`unavailable`).
-7. **Any other refusal** (400, 401, 403 `insufficient_permissions`, 422, ...): no retry; charge returned;
-   alert `voice_request_refused`; `unavailable`.
-8. **On success** writes `voice/<name>.wav` (or `.mp3`) and `voice/<name>.words.json` in the
+4. **Settles each try by what is known about its bill** (next section), retrying up to `VOICE_RETRIES`
+   more times with exponential backoff.
+5. **On success** writes `voice/<name>.wav` (or `.mp3`) and `voice/<name>.words.json` in the
    workspace and returns each file's path, sha256 and length; the runner reports them to the control
    plane, which keeps voice files only with a reported hash (REQ-TECH-74). Another take of the same
-   name in another format is removed. `seconds` is from the WAV header (else the last word's end).
+   name in another format is removed. `seconds` is from the WAV header (an MP3: bytes × 8 / (kbps ×
+   1000)), else the last word's end.
 
-A charge that cannot be returned (the database is down) is alerted as `voice_charge_not_returned` and
-the step's cost reported as still taken.
+`costMicroCredits` in every answer is what STAYS charged for the whole `speak`: every charge kept, net
+of every return, plus any remainder taken in reconciliation.
+
+## Charges and retries (REQ-PROD-58: ViralFarm absorbs no provider cost; the creator never pays twice)
+
+**The evidence has no idempotency key** (`docs/evidence/elevenlabs-api.md`): nothing lets a retry tell
+ElevenLabs "this is the same request", and the evidence does not say whether a failed or undelivered
+generation is billed. So every attempt that MAY have been billed is charged, and a charge is returned
+only when it is KNOWN the attempt was not billed.
+
+| What happened on one attempt | Billed? | Its charge | Retry? |
+|---|---|---|---|
+| HTTP 429, 500, 503 (no audio) | no | carried to the next try (returned if there is none) | yes |
+| The connection failed before the request was sent (`ECONNREFUSED`, `ENOTFOUND`, `EAI_AGAIN`, `ENETUNREACH`, `EHOSTUNREACH`), or the turn was stopped before it was sent | no | carried / returned | yes (not after a stop) |
+| HTTP 402, or `insufficient_credits` / `quota_exceeded` / `payment_required` (ViralFarm's own account) | no | returned; alert `voice_provider_out_of_credits`; `unavailable` | no |
+| Any other refusal (400, 401, 403, 422, ...) | no | returned; alert `voice_request_refused`; `unavailable` | no |
+| UNKNOWN: the connection cut after the request may have been sent, the body could not be read, a 200 with no audio, the turn stopped while the request was in flight | maybe | **stands**; alert `voice_unconfirmed` (entryId, projectId, creatorId, turnId, characters, why, requestId) for the team to check ElevenLabs' history and return it by hand (lib/credits `returnCharge(entryId)`) | yes, at a NEW charge (not after a stop) |
+| A 200 with audio | yes | kept, reconciled (below) | **never** |
+
+- A retry after an unknown outcome takes its own upfront charge. If the balance does not cover it, the
+  tool stops and tells the agent (`credits`); the earlier charges stand.
+- Every try failed: alert `voice_failed`; the agent told (`failed`), with what stays charged.
+- **A 200 with audio is never retried and never returned.** Its words come from `alignment`; if that
+  cannot be read, from `normalized_alignment`; if neither, they are ESTIMATED (below). With no audio
+  length to estimate from: `failed`, the charge kept, alert `voice_timings_unusable`, and the agent told
+  the voice was billed but cannot be used.
+- **Reconciled to the bill.** When the answer carries `character-cost`, the creator is charged exactly
+  `character-cost` × `VOICE_USD_MICROS_PER_CHARACTER`:
+  - less than charged: the billed price is charged (`chargeUpfront`), then the first charge returned. If
+    that charge is refused (the balance), the first charge is kept and alert `voice_overcharged` says the
+    difference for the team to refund;
+  - more than charged: the remainder is taken (`chargeUpfront`, key `voice_remainder:<entry>`). If that is
+    refused, alert `voice_cost_not_covered`;
+  - no header: the code-point price stands.
+- **A charge that cannot be returned** (the database is down) is logged `voice.return_failed`, alerted as
+  `voice_charge_not_returned`, and reported as still taken.
+- **An alert that cannot be written** (the database is down) is retried in the background — at once, then
+  1 ms, doubling to at most a minute apart — until it is written; every failure is logged
+  (`voice.alert_failed`). The tool does not wait for it. `alertsPending` counts the ones waiting;
+  `alertsWritten(maxMs)` waits for them (shutdown, tests). A process that exits first loses them: the log
+  line is then the only record.
 
 ## Words
 
-`groupWords` turns the character timings of `alignment` (our text as sent, not `normalized_alignment`)
-into the engine's words.json: `[{ "w": "Hello,", "s": 0, "e": 0.418 }]`, seconds rounded to the
-millisecond. A word is a run of characters between whitespace (several spaces and newlines are one
-break); punctuation stays in the word it touches; a run with no letter or digit (a lone dash, "...")
-joins the word before it (at the start, the word after). The real call showed spaces and punctuation
-in the character list, one entry per character, joined equal to the text.
+`groupWords` turns the character timings of `alignment` (our text as sent) into the engine's
+words.json: `[{ "w": "Hello,", "s": 0, "e": 0.418 }]`, seconds rounded to the millisecond. A word is a
+run of characters between whitespace (several spaces and newlines are one break); punctuation stays in
+the word it touches; a run with no letter or digit (a lone dash, "...") joins the word before it (at
+the start, the word after). The real call showed spaces and punctuation in the character list, one
+entry per character, joined equal to the text. If `alignment` cannot be read, `normalized_alignment`
+is grouped the same way (the probe saw it add a leading and a trailing space and collapse double
+spaces: the words come out the same).
+
+**Estimated words.** If neither alignment can be read, `estimateWords` spreads the text's characters
+evenly over the audio's length and groups them by the same rules. Every word of such a file carries
+`"est": true` (`{ "w": "Hello,", "s": 0, "e": 0.31, "est": true }`); the engine (`engine/src/words.js`)
+and the renderer read only `w`, `s` and `e`, so the extra key changes nothing for them. The answer says
+`wordsEstimated: true` and the agent is told the cues may be off.
 
 ## Settings
 
@@ -65,8 +103,10 @@ PCM formats are refused: the evidence does not state their sample layout (the re
 
 ## Open for the team
 
-- **What a character is.** We charge per code point. The real call returned `character-cost: 42` for
-  53 code points sent. Set `VOICE_USD_MICROS_PER_CHARACTER` knowing that.
+- **What a character is.** We charge per code point up front, then reconcile to `character-cost` (the
+  real call returned 42 for 53 code points sent).
+- **Unconfirmed charges.** `voice_unconfirmed` alerts need a person: check ElevenLabs' history (by
+  `requestId` or time) and `returnCharge(entryId)` what was not billed.
 - **Voice id.** No default is documented; `VOICE_ID` must be set. The free key could list voices
   (`GET /v2/voices`, 10 premade voices).
 - **Licence.** The free plan is non-commercial with attribution (`docs/evidence/elevenlabs-credits.md`):

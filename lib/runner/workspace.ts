@@ -15,6 +15,32 @@ export class WorkspaceError extends Error {
   constructor(message: string) { super(message); this.name = 'WorkspaceError'; }
 }
 
+/** What a file system error code means, in words (never the host's path, which Node puts in the message). */
+const FS_CODES: Record<string, string> = {
+  EISDIR: 'it is a folder, not a file',
+  ENOTDIR: 'a part of the path is a file, not a folder',
+  ENAMETOOLONG: 'the name is too long',
+  ENOENT: 'it does not exist',
+  EEXIST: 'it already exists',
+  EACCES: 'permission denied',
+  EPERM: 'not permitted',
+  ELOOP: 'it is a link: links are not followed',
+  ENOSPC: 'no space left',
+  EMLINK: 'too many links',
+  EROFS: 'the folder is read-only',
+};
+
+/**
+ * R3: a file system error as a WorkspaceError naming only the path the agent gave (relative to the workspace) and the
+ * error's code: Node's own message holds the absolute path on the host, which the model must never be told.
+ */
+export function fsError(e: unknown, name: unknown, what: 'written' | 'read' | 'listed'): WorkspaceError {
+  if (e instanceof WorkspaceError) return e;
+  const code = (e as NodeJS.ErrnoException)?.code;
+  const shown = typeof name === 'string' ? name : String(name);
+  return new WorkspaceError(`"${shown}" cannot be ${what}${code ? ` (${code}${FS_CODES[code] ? `: ${FS_CODES[code]}` : ''})` : ''}`);
+}
+
 /** Checks a relative name and returns its parts. */
 function parts(name: unknown): string[] {
   if (typeof name !== 'string' || name.trim() === '') throw new WorkspaceError('the path is empty');
@@ -56,19 +82,23 @@ export function writeText(root: string, name: unknown, content: unknown): { path
   if (bytes > MAX_WRITE_BYTES) throw new WorkspaceError(`the file is ${bytes} bytes; the most one write takes is ${MAX_WRITE_BYTES}`);
   const full = resolveInside(root, name);
   if (TOOL_OUTPUT.test(full)) throw new WorkspaceError(`"${String(name)}" is a media file: videos and audio come only from render_draft, render_final and make_voice`);
-  // Make the folders one by one, re-checking each for a link.
-  const realRoot = fs.realpathSync(root);
-  let cur = realRoot;
-  for (const part of path.relative(realRoot, path.dirname(full)).split(path.sep).filter(Boolean)) {
-    cur = path.join(cur, part);
-    if (fs.existsSync(cur)) {
-      const st = fs.lstatSync(cur);
-      if (st.isSymbolicLink()) throw new WorkspaceError(`"${String(name)}" passes through a link: links are not followed`);
-      if (!st.isDirectory()) throw new WorkspaceError(`"${relativeName(root, cur)}" is a file, not a folder`);
-    } else fs.mkdirSync(cur);
+  try {
+    // Make the folders one by one, re-checking each for a link.
+    const realRoot = fs.realpathSync(root);
+    let cur = realRoot;
+    for (const part of path.relative(realRoot, path.dirname(full)).split(path.sep).filter(Boolean)) {
+      cur = path.join(cur, part);
+      if (fs.existsSync(cur)) {
+        const st = fs.lstatSync(cur);
+        if (st.isSymbolicLink()) throw new WorkspaceError(`"${String(name)}" passes through a link: links are not followed`);
+        if (!st.isDirectory()) throw new WorkspaceError(`"${relativeName(root, cur)}" is a file, not a folder`);
+      } else fs.mkdirSync(cur);
+    }
+    const fd = fs.openSync(full, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | fs.constants.O_NOFOLLOW, 0o644);
+    try { fs.writeSync(fd, content); } finally { fs.closeSync(fd); }
+  } catch (e) {
+    throw fsError(e, name, 'written');
   }
-  const fd = fs.openSync(full, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | fs.constants.O_NOFOLLOW, 0o644);
-  try { fs.writeSync(fd, content); } finally { fs.closeSync(fd); }
   return { path: relativeName(root, full), bytes };
 }
 
@@ -79,7 +109,7 @@ export function readText(root: string, name: unknown): { path: string; text: str
     const code = (e as NodeJS.ErrnoException).code;
     if (code === 'ENOENT') throw new WorkspaceError(`"${String(name)}" does not exist`);
     if (code === 'ELOOP') throw new WorkspaceError(`"${String(name)}" is a link: links are not followed`);
-    throw new WorkspaceError(`"${String(name)}" cannot be read (${code ?? 'error'})`);
+    throw fsError(e, name, 'read');
   }
   try {
     const st = fs.fstatSync(fd);
@@ -91,11 +121,17 @@ export function readText(root: string, name: unknown): { path: string; text: str
     const text = buf.subarray(0, off).toString('utf8');
     if (text.includes('�') || text.includes('\0')) throw new WorkspaceError(`"${String(name)}" is not text`);
     return { path: relativeName(root, full), text };
+  } catch (e) {
+    throw fsError(e, name, 'read');
   } finally { fs.closeSync(fd); }
 }
 
 /** Every file under the workspace (links listed as links, never followed), at most MAX_LIST_ENTRIES. */
 export function listFiles(root: string): { entries: { path: string; bytes: number | null; link: boolean }[]; truncated: boolean } {
+  try { return listInside(root); } catch (e) { throw fsError(e, '.', 'listed'); }
+}
+
+function listInside(root: string): { entries: { path: string; bytes: number | null; link: boolean }[]; truncated: boolean } {
   const realRoot = fs.realpathSync(root);
   const entries: { path: string; bytes: number | null; link: boolean }[] = [];
   const stack = [realRoot];

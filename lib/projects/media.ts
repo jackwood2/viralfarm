@@ -6,6 +6,7 @@
 // control plane's machine (a stand-in: the deployed control plane may do it elsewhere). The size check never
 // trusts them: a reduced picture's size is read again from its own header.
 import fs from 'node:fs';
+import zlib from 'node:zlib';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { ProjectsError } from './errors';
@@ -55,6 +56,48 @@ export function imageInfo(b: Buffer): ImageInfo | null {
   return null;
 }
 
+/**
+ * The most pixels a picture may DECLARE to be decoded at all on the control plane (a decompression bomb, a small file
+ * declaring a huge picture, is refused before ffmpeg sees it; ffmpeg is also told this bound). 50 million pixels is
+ * about 200 MB decoded: above any phone camera's ordinary output (12 to 50 MP). An engineering bound, not a product
+ * setting: REFERENCE_MAX_PIXELS is what is kept.
+ */
+export const MAX_DECODE_PIXELS = 50_000_000;
+
+/**
+ * Why the bytes are not one well-formed picture of the format their header names, or null. Checked before decoding and
+ * whatever the size: PNG chunks each with a correct CRC, IHDR first, an IDAT, IEND last and nothing after; a JPEG ending
+ * at its end-of-image marker; a GIF ending at its trailer; a WebP whose RIFF length is the file's. (P3: a header followed
+ * by anything at all is not a picture.)
+ */
+export function pictureStructureFault(b: Buffer, format: ImageFormat): string | null {
+  if (format === 'png') {
+    let pos = 8;
+    let first = true;
+    let idat = false;
+    for (;;) {
+      if (pos + 12 > b.length) return 'a PNG cut short (no IEND)';
+      const len = b.readUInt32BE(pos);
+      const type = b.toString('latin1', pos + 4, pos + 8);
+      if (len > 0x7fffffff || pos + 12 + len > b.length) return `a PNG chunk (${JSON.stringify(type)}) longer than the file`;
+      const crc = zlib.crc32(b.subarray(pos + 4, pos + 8 + len)) >>> 0;
+      if (crc !== b.readUInt32BE(pos + 8 + len)) return `a PNG chunk (${JSON.stringify(type)}) whose check sum is wrong`;
+      if (first && (type !== 'IHDR' || len !== 13)) return 'a PNG that does not start with its header chunk';
+      first = false;
+      if (type === 'IDAT') idat = true;
+      pos += 12 + len;
+      if (type === 'IEND') {
+        if (!idat) return 'a PNG with no picture data';
+        return pos === b.length ? null : 'bytes after the end of the PNG';
+      }
+    }
+  }
+  if (format === 'jpeg') return b.length >= 4 && b[b.length - 2] === 0xff && b[b.length - 1] === 0xd9 ? null : 'a JPEG that does not end at its end-of-image marker';
+  if (format === 'gif') return b[b.length - 1] === 0x3b ? null : 'a GIF that does not end at its trailer';
+  const riff = b.readUInt32LE(4) + 8;
+  return riff === b.length || riff + 1 === b.length ? null : 'a WebP whose length is not its RIFF length';
+}
+
 function ok(format: ImageFormat, width: number, height: number): ImageInfo | null {
   return width >= 1 && height >= 1 ? { format, width, height } : null;
 }
@@ -88,7 +131,8 @@ export class FfmpegMedia implements ImageShrinker, FrameExtractor {
   constructor(private readonly ffmpeg = 'ffmpeg') {}
 
   async shrink(input: string, output: string, size: { width: number; height: number }, format: 'png' | 'jpeg'): Promise<void> {
-    const args = ['-v', 'error', '-nostdin', '-y', '-i', input, '-vf', `scale=${size.width}:${size.height}:flags=area`, '-frames:v', '1'];
+    // -max_pixels: the decoder refuses a picture larger than MAX_DECODE_PIXELS (whatever its header said).
+    const args = ['-v', 'error', '-nostdin', '-y', '-max_pixels', String(MAX_DECODE_PIXELS), '-i', input, '-vf', `scale=${size.width}:${size.height}:flags=area`, '-frames:v', '1'];
     if (format === 'jpeg') args.push('-q:v', '3', '-f', 'image2', '-c:v', 'mjpeg');
     else args.push('-f', 'image2', '-c:v', 'png');
     await run(this.ffmpeg, [...args, output], { timeout: 60_000 });

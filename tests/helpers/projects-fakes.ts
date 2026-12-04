@@ -98,6 +98,8 @@ export interface TurnContext {
   record(entry: Record<string, unknown>): Promise<void>;
   /** A model call through the gateway: deducted as the gateway's Charger would. */
   modelCall(costUsdMicros: number): Promise<void>;
+  /** As write_file asks before writing (P2): the control plane's refusal for this film file, or null. */
+  checkWrite(rel: string, bytes: number): string | null;
 }
 
 export interface SeenTurn {
@@ -161,6 +163,7 @@ export class ScriptedRunner implements Runner {
           this.recordFailures++; // the SDK logs, emits mirror_error and carries on
         }
       },
+      checkWrite: (rel, bytes) => (hooks.checkWrite ? hooks.checkWrite(rel, bytes) : null),
       modelCall: async (cost) => {
         await charge(this.pool, { creatorId: input.creatorId, projectId: input.projectId, kind: 'model', providerCostUsdMicros: cost, idempotencyKey: `model_call:${randomUUID()}` }, { env: this.env });
       },
@@ -334,11 +337,11 @@ const ROOT = fileURLToPath(new URL('../..', import.meta.url));
 
 export async function runAndKillWorker(
   w: ProjectWorld,
-  o: { workerId: string; env: Record<string, string>; costBeforeSave: number; costAfterSave: number },
+  o: { workerId: string; env: Record<string, string>; costBeforeSave: number; costAfterSave: number; voiceReturnedAfterSave?: number },
 ): Promise<void> {
   const cfg = {
     dbUrl: w.t.url, storeRoot: w.store.root, workRoot: path.join(w.root, `work-${o.workerId}`), workerId: o.workerId,
-    env: o.env, costBeforeSave: o.costBeforeSave, costAfterSave: o.costAfterSave,
+    env: o.env, costBeforeSave: o.costBeforeSave, costAfterSave: o.costAfterSave, voiceReturnedAfterSave: o.voiceReturnedAfterSave,
   };
   // node itself with tsx as a loader, so the process killed is the one running the worker (the tsx command
   // would run it in a child of its own, which a kill of tsx leaves running).

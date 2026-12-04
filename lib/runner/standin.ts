@@ -30,7 +30,8 @@ export function placeholderMp4(tag: string): Buffer {
 
 /** What the stand-in renderer does on its next render (the default: a video with no reports). */
 export type RenderPlan =
-  | { outcome: 'video'; seconds?: number; reports?: CheckReport[]; costMicroCredits?: number }
+  /** `sha256` / `bytes`: what to report instead of the file's own (a renderer that misreports; tests only). */
+  | { outcome: 'video'; seconds?: number; reports?: CheckReport[]; costMicroCredits?: number; sha256?: string; bytes?: number | null }
   | { outcome: 'technical'; faults: TechnicalFault[]; costMicroCredits?: number }
   | { outcome: 'credits'; message?: string }
   | { outcome: 'error'; message: string; costMicroCredits?: number };
@@ -56,7 +57,9 @@ export class StandInRenderer implements Renderer {
     if (p.outcome === 'technical') return { ok: false, refused: 'technical', faults: p.faults, costMicroCredits: cost };
     if (p.outcome === 'error') return { ok: false, refused: 'error', message: p.message, costMicroCredits: cost };
     const out = writeOut(r.workspaceDir, `${WORKSPACE.renders}/${r.kind}.mp4`, placeholderMp4(`stand-in ${r.kind} of ${r.film} (${r.beats.length} beats) ${r.turnId} ${this.calls.length}\n`));
-    return { ok: true, mp4Path: out.path, sha256: out.sha256, bytes: out.bytes, seconds: p.seconds ?? 20, reports: p.reports ?? [], costMicroCredits: cost };
+    const sha256 = p.sha256 ?? out.sha256;
+    const bytes = p.bytes === undefined ? out.bytes : (p.bytes as number);
+    return { ok: true, mp4Path: out.path, sha256, bytes, seconds: p.seconds ?? 20, reports: p.reports ?? [], costMicroCredits: cost };
   }
 }
 

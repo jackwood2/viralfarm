@@ -7,17 +7,27 @@
 //   older quota_exceeded) when the ACCOUNT is out of credit; 429 rate_limit_exceeded, concurrent_limit_exceeded,
 //   system_busy, too_many_concurrent_requests; 500 internal_error; 503 service_unavailable; 403
 //   insufficient_permissions; max_character_limit_exceeded for text too long.
-// Retryable (the evidence says to back off and retry, or that a retry generally succeeds): 429, 500, 503. A request
-// that never got an answer (the connection failed) is retried too: our decision, not a fact about ElevenLabs.
-import { groupWords, AlignmentError, type Word } from './words';
-
+// What the answer means for billing (our rules, lib/voice/README.md; the evidence does not say whether a failed or an
+// undelivered generation is billed, and offers no idempotency key a retry could carry):
+// - an HTTP error status (no audio): known NOT billed. 429, 500 and 503 are worth another try (the evidence says to back
+//   off and retry, or that a retry generally succeeds); 402 / insufficient_credits / quota_exceeded is ViralFarm's own
+//   account out of credit; anything else is refused and would be refused again;
+// - a connection that failed before the request was sent (refused, no such host, no route): known NOT billed, retried;
+// - a 200 carrying audio: billed (whatever its timings);
+// - anything else (the connection cut after the request may have been sent, a body that could not be read, a 200 with
+//   no audio): UNKNOWN: it may have been billed. Worth another try, at a new charge.
 export type Attempt =
-  | { kind: 'ok'; audio: Buffer; words: Word[]; requestId: string | null; characterCost: string | null; alignmentsDiffer: boolean | null }
-  /** Worth another try. */
-  | { kind: 'retry'; why: string; status: number | null; code: string | null; requestId: string | null }
-  /** ElevenLabs refused ViralFarm's own account for lack of credit: no retry; the team must act. */
+  /** A 200 with audio: billed. The alignments are as sent (unchecked); the tool groups them into words. */
+  | { kind: 'ok'; audio: Buffer; alignment: unknown; normalizedAlignment: unknown; requestId: string | null; characterCost: string | null }
+  /** Refused with a status worth another try (429, 500, 503): known not billed. */
+  | { kind: 'retry'; why: string; status: number; code: string | null; requestId: string | null }
+  /** The connection failed before the request was sent: known not billed. Worth another try. */
+  | { kind: 'unsent'; why: string; status: null; code: string | null; requestId: null }
+  /** The request may have reached ElevenLabs and been billed, but no usable answer came back. */
+  | { kind: 'unknown'; why: string; status: number | null; code: string | null; requestId: string | null }
+  /** ElevenLabs refused ViralFarm's own account for lack of credit: known not billed; no retry; the team must act. */
   | { kind: 'account_out_of_credit'; why: string; status: number; code: string | null; requestId: string | null }
-  /** Refused, and another try would be refused the same way (a key, a permission, the request itself). */
+  /** Refused, and another try would be refused the same way (a key, a permission, the request itself): not billed. */
   | { kind: 'refused'; why: string; status: number; code: string | null; requestId: string | null };
 
 export interface SpeakRequest {
@@ -27,6 +37,8 @@ export interface SpeakRequest {
 
 const OUT_OF_CREDIT_CODES = new Set(['insufficient_credits', 'quota_exceeded', 'payment_required']);
 const RETRY_STATUS = new Set([429, 500, 503]);
+/** Error codes that mean no connection was made, so the request was never sent. */
+export const NOT_SENT_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH']);
 
 function errorDetail(body: unknown): { code: string | null; type: string | null; message: string | null; requestId: string | null } {
   const d = (body as { detail?: unknown } | null)?.detail;
@@ -38,7 +50,27 @@ function errorDetail(body: unknown): { code: string | null; type: string | null;
   return { code: null, type: null, message: typeof d === 'string' ? d : null, requestId: null };
 }
 
-/** One request. Never throws for an HTTP or network failure: it says what happened. Throws only on abort. */
+/** The connection-error code of a failed fetch, looked for in its causes (and an AggregateError's errors). */
+export function notSentCode(e: unknown): string | null {
+  const seen = new Set<unknown>();
+  const stack: unknown[] = [e];
+  while (stack.length) {
+    const x = stack.pop();
+    if (!x || typeof x !== 'object' || seen.has(x)) continue;
+    seen.add(x);
+    const code = (x as { code?: unknown }).code;
+    if (typeof code === 'string' && NOT_SENT_CODES.has(code)) return code;
+    stack.push((x as { cause?: unknown }).cause);
+    const errs = (x as { errors?: unknown }).errors;
+    if (Array.isArray(errs)) stack.push(...errs);
+  }
+  return null;
+}
+
+/**
+ * One request. Never throws for an HTTP or network failure: it says what happened. Throws only when the signal was
+ * aborted while the request was in flight (the caller treats that as an unknown outcome: it may have been billed).
+ */
 export async function speakOnce(r: SpeakRequest, fetchImpl: typeof fetch = fetch): Promise<Attempt> {
   const url = `${r.baseUrl}/v1/text-to-speech/${encodeURIComponent(r.voiceId)}/with-timestamps?output_format=${encodeURIComponent(r.outputFormat)}`;
   let res: Response;
@@ -51,10 +83,17 @@ export async function speakOnce(r: SpeakRequest, fetchImpl: typeof fetch = fetch
     });
   } catch (e) {
     if (r.signal.aborted) throw e;
-    return { kind: 'retry', why: `no answer: ${(e as Error)?.message ?? String(e)}`.slice(0, 300), status: null, code: null, requestId: null };
+    const code = notSentCode(e);
+    const why = `no answer: ${(e as Error)?.message ?? String(e)}${code ? ` (${code})` : ''}`.slice(0, 300);
+    if (code) return { kind: 'unsent', why, status: null, code, requestId: null };
+    return { kind: 'unknown', why, status: null, code: null, requestId: null };
   }
   const requestId = res.headers.get('request-id');
-  const raw = await res.text().catch(() => '');
+  let raw: string | null;
+  try { raw = await res.text(); } catch (e) {
+    if (r.signal.aborted && res.ok) throw e;
+    raw = null;
+  }
   let body: unknown = null;
   try { body = raw ? JSON.parse(raw) : null; } catch { body = null; }
   if (!res.ok) {
@@ -65,17 +104,18 @@ export async function speakOnce(r: SpeakRequest, fetchImpl: typeof fetch = fetch
     if (RETRY_STATUS.has(res.status)) return { kind: 'retry', why, status: res.status, code: d.code, requestId: rid };
     return { kind: 'refused', why, status: res.status, code: d.code, requestId: rid };
   }
+  if (raw === null) return { kind: 'unknown', why: 'the answer (HTTP 200) could not be read', status: res.status, code: null, requestId };
   const b = body as { audio_base64?: unknown; alignment?: unknown; normalized_alignment?: unknown } | null;
-  if (!b || typeof b.audio_base64 !== 'string' || b.audio_base64 === '') return { kind: 'retry', why: 'the answer had no audio', status: res.status, code: null, requestId };
-  const audio = Buffer.from(b.audio_base64, 'base64');
-  if (!audio.length) return { kind: 'retry', why: 'the answer had no audio', status: res.status, code: null, requestId };
-  let words: Word[];
-  try { words = groupWords(b.alignment); } catch (e) {
-    if (e instanceof AlignmentError) return { kind: 'retry', why: `malformed alignment: ${e.message}`, status: res.status, code: null, requestId };
-    throw e;
-  }
-  const alignmentsDiffer = b.normalized_alignment == null ? null : JSON.stringify(b.normalized_alignment) !== JSON.stringify(b.alignment);
-  return { kind: 'ok', audio, words, requestId, characterCost: res.headers.get('character-cost'), alignmentsDiffer };
+  const audio = b && typeof b.audio_base64 === 'string' ? Buffer.from(b.audio_base64, 'base64') : null;
+  if (!audio || !audio.length) return { kind: 'unknown', why: 'the answer (HTTP 200) had no audio', status: res.status, code: null, requestId };
+  return { kind: 'ok', audio, alignment: b!.alignment, normalizedAlignment: b!.normalized_alignment, requestId, characterCost: res.headers.get('character-cost') };
+}
+
+/** Seconds of an MP3 of a constant-bitrate format (`mp3_<rate>_<kbps>`) from its length; null for any other format. */
+export function mp3Seconds(bytes: number, outputFormat: string): number | null {
+  const m = /^mp3_\d+_(\d+)$/.exec(outputFormat);
+  if (!m || bytes <= 0) return null;
+  return (bytes * 8) / (Number(m[1]) * 1000);
 }
 
 /** Seconds of a WAV file from its header (fmt byte rate, data size); null if it is not a WAV we can read. */

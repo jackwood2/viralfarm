@@ -8,6 +8,15 @@ import { ledgerSql } from '../../tests/helpers/ledger-db';
 
 /** The test customer's sign-in id: fixed, so every start finds the same customer. */
 export const STUDIO_USER_ID = '5717d10e-0000-4000-8000-000000000001';
+/**
+ * The REAL run's test customer: another customer than the dry run's, so work a dry session left queued (or running) is
+ * never claimed by a real session's worker (it claims only its own customer's projects): S2 of
+ * docs/verification/projects-runner-render-2026-12-04.md, kept apart by construction.
+ */
+export const STUDIO_REAL_USER_ID = '5717d10e-0000-4000-8000-000000000002';
+
+/** The sign-in id of the mode's test customer. */
+export const studioUserId = (dry: boolean): string => (dry ? STUDIO_USER_ID : STUDIO_REAL_USER_ID);
 
 export async function ensureDatabase(url: string, log: (e: Record<string, unknown>) => void): Promise<void> {
   const target = new URL(url);
@@ -44,10 +53,10 @@ export async function ensureDatabase(url: string, log: (e: Record<string, unknow
 }
 
 /** The test customer, made on first start with `initialMicroCredits` bought (a purchase: the balance is a plain sum). */
-export async function ensureCustomer(pool: pg.Pool, o: { initialMicroCredits: number; env: Record<string, string> }): Promise<{ creatorId: string; created: boolean }> {
-  const found = (await pool.query(`select id from public.creators where user_id = $1`, [STUDIO_USER_ID])).rows[0];
+export async function ensureCustomer(pool: pg.Pool, o: { userId: string; initialMicroCredits: number; env: Record<string, string> }): Promise<{ creatorId: string; created: boolean }> {
+  const found = (await pool.query(`select id from public.creators where user_id = $1`, [o.userId])).rows[0];
   if (found) return { creatorId: found.id, created: false };
-  const { rows } = await pool.query(`insert into public.creators (user_id, has_active_plan) values ($1, true) returning id`, [STUDIO_USER_ID]);
+  const { rows } = await pool.query(`insert into public.creators (user_id, has_active_plan) values ($1, true) returning id`, [o.userId]);
   const creatorId: string = rows[0].id;
   if (o.initialMicroCredits > 0) {
     const r = await purchaseCredits(pool, { creatorId, microCredits: o.initialMicroCredits, hasPaidPlan: true, verified: true, idempotencyKey: `studio-start:${creatorId}` }, { env: o.env });

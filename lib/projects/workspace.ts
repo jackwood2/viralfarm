@@ -15,20 +15,21 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import type { CopyOutLimits } from './config';
 import { ProjectsError } from './errors';
+import { CODE_EXTENSIONS, filmFileRefusal, MAX_FOLDER_DEPTH, PLAIN_NAME } from './film-rules';
 import { looksLikeMp4 } from './media';
 import type { ProjectStore } from './store';
 import { keys } from './store';
 import { WORKSPACE } from './types';
 
-/** File kinds kept as the video's code. Text only; anything else under film/ is not kept. */
-export const CODE_EXTENSIONS = ['.js', '.mjs', '.json', '.glsl', '.vert', '.frag', '.css', '.html', '.md', '.txt', '.svg'];
+/** File kinds kept as the video's code (./film-rules.ts: the one rule write_file also applies). */
+export { CODE_EXTENSIONS };
 /** File kinds kept as voice audio. */
 export const VOICE_EXTENSIONS = ['.mp3', '.wav', '.m4a', '.aac', '.ogg', '.opus', '.flac'];
 /** The voice tool's word timings, kept beside the audio. */
 export const VOICE_WORDS_SUFFIX = '.words.json';
 
 const NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0;
-const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const NAME = PLAIN_NAME;
 
 export interface ManifestEntry {
   path: string;
@@ -96,11 +97,15 @@ function collect(
       const s = fs.lstatSync(path.join(root, name));
       if (s.isSymbolicLink()) { skipped.push({ path: shown, why: 'a link' }); continue; }
       if (s.isDirectory()) {
-        if (depth >= 8) skipped.push({ path: shown, why: 'folders nested too deep' });
+        if (depth >= MAX_FOLDER_DEPTH) skipped.push({ path: shown, why: 'folders nested too deep' });
         else walk(name, depth + 1);
         continue;
       }
       if (!s.isFile()) { skipped.push({ path: shown, why: 'not a regular file' }); continue; }
+      if (role === 'code') {
+        const why = filmFileRefusal(name, s.size, { codeMaxFileBytes: maxFileBytes });
+        if (why) { skipped.push({ path: shown, why }); continue; }
+      }
       const lower = ent.name.toLowerCase();
       if (!extensions.some((x) => (x.startsWith('.') && x.split('.').length > 2 ? lower.endsWith(x) : path.extname(lower) === x))) { skipped.push({ path: shown, why: `not a ${role} file` }); continue; }
       if (s.size > maxFileBytes) { skipped.push({ path: shown, why: `${s.size} bytes, over the limit of ${maxFileBytes}` }); continue; }
@@ -112,6 +117,29 @@ function collect(
   };
   walk('', 0);
   return out;
+}
+
+/**
+ * The film's files now (count and bytes), the file at `exclude` (relative to film/) left out: what write_file's check
+ * adds a new file to. Links and files the rule would not keep are not counted (they are not kept either).
+ */
+export function filmFilesNow(workspaceDir: string, exclude: string): { files: number; totalBytes: number } {
+  const root = path.join(path.resolve(workspaceDir), WORKSPACE.code);
+  let files = 0;
+  let totalBytes = 0;
+  const walk = (rel: string, depth: number) => {
+    let ents: fs.Dirent[];
+    try { ents = fs.readdirSync(path.join(root, rel), { withFileTypes: true }); } catch { return; }
+    for (const ent of ents) {
+      const name = rel ? `${rel}/${ent.name}` : ent.name;
+      if (ent.isDirectory()) { if (depth < MAX_FOLDER_DEPTH) walk(name, depth + 1); continue; }
+      if (!ent.isFile() || name === exclude) continue;
+      const size = fs.lstatSync(path.join(root, name)).size;
+      if (filmFileRefusal(name, size) === null) { files += 1; totalBytes += size; }
+    }
+  };
+  walk('', 0);
+  return { files, totalBytes };
 }
 
 /** Reads at most max bytes through a descriptor opened without following a link; null if the file is longer. */

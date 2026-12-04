@@ -12,7 +12,9 @@ export interface CharacterAlignment {
   character_end_times_seconds: number[];
 }
 
-export interface Word { w: string; s: number; e: number }
+/** A word of the engine's words.json. `est: true` marks a timing we estimated (not the provider's); the engine and the
+ * renderer read only w, s and e, so the extra key is harmless to them. */
+export interface Word { w: string; s: number; e: number; est?: true }
 
 export class AlignmentError extends Error {
   constructor(message: string) { super(message); this.name = 'AlignmentError'; }
@@ -66,4 +68,23 @@ export function groupWords(alignment: unknown): Word[] {
   }
   if (!words.length) throw new AlignmentError('alignment holds no spoken word');
   return words.map((x) => ({ w: x.w, s: round3(x.s), e: round3(x.e) }));
+}
+
+/**
+ * Word timings WITHOUT the provider's: the text's characters spread evenly over `seconds` (so a long word takes longer),
+ * grouped by the same rules as groupWords, each word marked `est: true`. Used when ElevenLabs answered 200 with audio
+ * (billed) but neither alignment could be read: no second paid request is made. Throws AlignmentError if the text holds
+ * no spoken word or the length is not a positive number.
+ */
+export function estimateWords(text: string, seconds: number): Word[] {
+  if (!Number.isFinite(seconds) || seconds <= 0) throw new AlignmentError('no audio length to spread the words over');
+  const characters = [...text];
+  if (!characters.length) throw new AlignmentError('no text');
+  const per = seconds / characters.length;
+  const words = groupWords({
+    characters,
+    character_start_times_seconds: characters.map((_, i) => i * per),
+    character_end_times_seconds: characters.map((_, i) => (i + 1) * per),
+  });
+  return words.map((x) => ({ ...x, e: Math.min(x.e, round3(seconds)), est: true as const }));
 }

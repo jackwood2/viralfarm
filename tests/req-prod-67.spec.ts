@@ -65,7 +65,8 @@ describe.skipIf(!hasFfmpeg)('REQ-PROD-67 marks on frames reach the agent with th
     expect(red[0]).toBeGreaterThan(200); expect(red[1]).toBeLessThan(60); expect(red[2]).toBeLessThan(60);
     expect(green[1]).toBeGreaterThan(200); expect(green[0]).toBeLessThan(60); expect(green[2]).toBeLessThan(60);
     expect(blue[2]).toBeGreaterThan(200); expect(blue[0]).toBeLessThan(60); expect(blue[1]).toBeLessThan(60);
-    expect(refSeen!.equals(solidPng(20, 10, [1, 2, 3]))).toBe(true);
+    // the picture the control plane kept: decoded and encoded again on arrival (P3; here by the stand-in decoder)
+    expect(refSeen!.equals(solidPng(20, 10))).toBe(true);
     // the marks are stored as made, for the team and the creator's own history
     const stored = (await w.t.pool.query(`select payload from project_inputs where project_id = $1 and kind = 'notes'`, [projectId])).rows[0].payload;
     expect(stored.frameMarks).toEqual(marks);

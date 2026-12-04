@@ -42,9 +42,13 @@ const ALWAYS = [
   'VOICE_MAX_FILES', 'VOICE_MAX_FILE_BYTES', 'VIDEO_MAX_BYTES', 'PROJECT_LEASE_MS',
 ] as const;
 
-/** Required for a real run only (a dry run uses the scripted model and the stand-in voice). */
+/**
+ * Required for a real run only (a dry run uses the scripted model and the stand-in voice). AGENT_MAX_OUTPUT_TOKENS is
+ * the one setting that bounds how far the last request can pass the spend limit (unset, the CLI asks for 128,000
+ * output tokens a request): a real run refuses to start without it.
+ */
 const REAL_ONLY = [
-  'ANTHROPIC_API_KEY', 'ELEVENLABS_API_KEY',
+  'ANTHROPIC_API_KEY', 'ELEVENLABS_API_KEY', 'AGENT_MAX_OUTPUT_TOKENS',
   'VOICE_MODEL', 'VOICE_ID', 'VOICE_USD_MICROS_PER_CHARACTER', 'VOICE_RETRIES', 'VOICE_MAX_CHARACTERS',
 ] as const;
 
@@ -87,10 +91,11 @@ export function readConfig(argv: string[], source: Record<string, string | undef
     anthropicKey: source.ANTHROPIC_API_KEY?.trim() || null,
     elevenLabsKey: source.ELEVENLABS_API_KEY?.trim() || null,
   };
-  for (const n of SECRET_NAMES) delete process.env[n];
-
+  // Checked BEFORE the keys are deleted from process.env: `source` is process.env by default (S1 of
+  // docs/verification/projects-runner-render-2026-12-04.md: deleting first made every real start refuse).
   const required = dry ? [...ALWAYS] : [...ALWAYS, ...REAL_ONLY];
   const missing = required.filter((n) => !source[n]?.trim());
+  for (const n of SECRET_NAMES) delete process.env[n];
   if (missing.length) {
     throw new StudioConfigError(`refusing to start: these settings are not set (see tools/studio/README.md): ${missing.join(', ')}`);
   }

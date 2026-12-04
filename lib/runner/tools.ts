@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
 import { formatCredits } from '../credits/money';
+import { filmFileRefusal, filmRulesText } from '../projects/film-rules';
 import { WORKSPACE, type ToolOutput, type TurnOutcome } from './contract';
 import { WorkspaceError, existingFile, listFiles, readText, relativeName, resolveInside, writeText } from './workspace';
 
@@ -77,13 +78,15 @@ export interface WrittenFile { path: string; sha256: string; bytes: number }
  * The voice tool charges before the call and retries the provider itself (REQ-PROD-61):
  * - `refused: 'credits'`: the balance did not cover the price; nothing was charged and no request was sent;
  * - `refused: 'invalid'`: the text cannot be spoken as given (empty, or over the most one request takes); nothing charged;
- * - `refused: 'failed'`: every try failed; the charge was returned;
+ * - `refused: 'failed'`: no usable voice; `costMicroCredits` is what stays charged (a request the provider may have
+ *   billed stays charged; one it is known not to have billed is returned);
  * - `refused: 'unavailable'`: the voice provider refused ViralFarm's own account (our fault); the charge was returned and
  *   the team alerted. Voice cannot be made until the team acts.
- * The word timings (`words`) are `[{ w, s, e }]` in seconds, the engine's words.json format.
+ * The word timings (`words`) are `[{ w, s, e }]` in seconds, the engine's words.json format. `wordsEstimated`: the
+ * provider's timings were unusable, so the words were spread evenly over the audio's length (no second paid request).
  */
 export type VoiceResult =
-  | { ok: true; audio: WrittenFile; words: WrittenFile; seconds: number; costMicroCredits: number }
+  | { ok: true; audio: WrittenFile; words: WrittenFile; seconds: number; costMicroCredits: number; wordsEstimated?: boolean }
   | { ok: false; refused: 'credits' | 'invalid' | 'failed' | 'unavailable'; message: string; costMicroCredits: number };
 
 export interface VoiceTool { speak(r: VoiceRequest): Promise<VoiceResult> }
@@ -149,6 +152,10 @@ export interface TurnContext {
   lowCreditsThresholdMicroCredits: number;
   onSavePoint(label: string): Promise<void>;
   onToolOutput(output: ToolOutput): Promise<void>;
+  /** P1: a final from an earlier turn, restored by the host (relative to the workspace): deliverable as made this turn. */
+  restoredFinal?: string | null;
+  /** P2: the host's rule for a film file (TurnHooks.checkWrite): why it would not be kept, or null. */
+  checkWrite?(path: string, bytes: number): string | null;
   log?: (e: { level: 'info' | 'warn' | 'error'; event: string; detail?: string }) => void;
 }
 
@@ -170,6 +177,10 @@ export async function balanceFooter(ctx: TurnContext, stepCostMicroCredits: numb
   return bal < ctx.lowCreditsThresholdMicroCredits ? `${line}\n${LOW_CREDITS_NOTICE}` : line;
 }
 
+function safeRealpath(p: string): string {
+  try { return fs.realpathSync(p); } catch { return p; }
+}
+
 const fmtS = (s: number) => `${(Math.round(s * 100) / 100).toFixed(2)} s`;
 const where = (r: CheckReport) => (r.from !== undefined ? ` (${fmtS(r.from)}${r.to !== undefined && r.to !== r.from ? ` to ${fmtS(r.to)}` : ''})` : '');
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -184,6 +195,22 @@ function existingVoice(ws: string, name: string): { audio: string; words: string
 
 /** Builds the in-process MCP server for one turn, closed over the turn's state. */
 export function turnServer(ctx: TurnContext, state: TurnState) {
+  // P1: a final the host restored (rendered and paid for before a pause or a crash, the film unchanged since) is this
+  // turn's final until the film changes.
+  if (ctx.restoredFinal && !state.lastVideo.final) {
+    try {
+      const abs = resolveInside(ctx.workspaceDir, ctx.restoredFinal);
+      if (fs.existsSync(abs)) { state.lastVideo.final = abs; state.finalWriteSeq = state.writeSeq; }
+    } catch { /* not inside the workspace: ignored */ }
+  }
+  /** R3: an error's text with the workspace's host path taken out (the model sees paths relative to the workspace). */
+  const scrub = (m: string): string => {
+    let out = m;
+    for (const root of new Set([ctx.workspaceDir, safeRealpath(ctx.workspaceDir)])) {
+      if (root) out = out.split(`${root}/`).join('').split(root).join('.');
+    }
+    return out;
+  };
   const reply = async (text: string, cost: number, isError = false, images: Block[] = []): Promise<Reply> => {
     const footer = await balanceFooter(ctx, cost);
     return { content: [...images, { type: 'text', text: `${text}\n${footer}` }], ...(isError ? { isError: true } : {}) };
@@ -198,7 +225,7 @@ export function turnServer(ctx: TurnContext, state: TurnState) {
       return r;
     } catch (e) {
       state.toolCalls.push({ name, ok: false });
-      const msg = e instanceof WorkspaceError ? e.message : `${name} failed: ${(e as Error)?.message?.slice(0, 300) ?? 'unknown error'}`;
+      const msg = scrub(e instanceof WorkspaceError ? e.message : `${name} failed: ${(e as Error)?.message?.slice(0, 300) ?? 'unknown error'}`);
       if (!(e instanceof WorkspaceError)) ctx.log?.({ level: 'error', event: 'tool.fault', detail: `${name}: ${(e as Error)?.message?.slice(0, 300)}` });
       return reply(msg, 0, true);
     }
@@ -251,11 +278,20 @@ export function turnServer(ctx: TurnContext, state: TurnState) {
   });
 
   const tools = [
-    tool('write_file', `Write a text file of the film, under ${WORKSPACE.code}/ (path relative to the project folder, e.g. ${FILM_ENTRY}). Replaces the whole file.`, { path: z.string(), content: z.string() },
+    tool('write_file', `Write a text file of the film, under ${WORKSPACE.code}/ (path relative to the project folder, e.g. ${FILM_ENTRY}). Replaces the whole file. Only files that are kept are written: ${filmRulesText()}.`, { path: z.string(), content: z.string() },
       guarded<{ path: string; content: string }>('write_file', async (a) => {
         resolveInside(ctx.workspaceDir, a.path);
         const top = String(a.path).split('/').filter((x) => x !== '' && x !== '.')[0];
         if (top !== WORKSPACE.code) throw new WorkspaceError(`"${a.path}" is not under ${WORKSPACE.code}/: the film's files are written there (e.g. ${FILM_ENTRY}); nothing else is kept`);
+        // P2: refused NOW if the host would not keep it (one rule: lib/projects/film-rules.ts), never "Wrote" then lost.
+        const rel = relativeName(ctx.workspaceDir, resolveInside(ctx.workspaceDir, a.path));
+        const bytes = Buffer.byteLength(a.content, 'utf8');
+        const why = a.content.includes('\u0000')
+          ? `it holds a NUL character (film files are text); allowed: ${filmRulesText()}`
+          : ctx.checkWrite
+            ? ctx.checkWrite(rel, bytes)
+            : ((r) => (r ? `${r}; allowed: ${filmRulesText()}` : null))(filmFileRefusal(rel.slice(WORKSPACE.code.length + 1), bytes));
+        if (why) return reply(`Not written: ${rel} would not be kept: ${why}.`, 0, true);
         const w = writeText(ctx.workspaceDir, a.path, a.content);
         state.writeSeq += 1;
         const saved = await save(`write_file:${w.path}`);
@@ -286,7 +322,8 @@ export function turnServer(ctx: TurnContext, state: TurnState) {
         state.voice = { audio: relativeName(ctx.workspaceDir, resolveInside(ctx.workspaceDir, r.audio.path)), words: relativeName(ctx.workspaceDir, resolveInside(ctx.workspaceDir, r.words.path)) };
         const saved = await save(`make_voice:${name}`);
         const lost = toldA && toldW ? '' : ' (The host could not record this voice, so it will not be kept after this turn.)';
-        return reply(`Voice made: ${state.voice.audio}, ${fmtS(r.seconds)}; word timings in ${state.voice.words}.${saved}${lost}`, r.costMicroCredits);
+        const est = r.wordsEstimated ? ' The word timings are ESTIMATED (the voice service gave none usable; words spread evenly over the audio): cues may be off, so check them in the draft.' : '';
+        return reply(`Voice made: ${state.voice.audio}, ${fmtS(r.seconds)}; word timings in ${state.voice.words}.${est}${saved}${lost}`, r.costMicroCredits);
       })),
     tool('render_draft', `Render a small, cheap draft of the film with the voice, and get check reports. beats: [{shot, word}] = each shot name and the index in the voice's words.json of its first word. film defaults to ${FILM_ENTRY}; voice (a name) to the one made last.`, { beats: beatsSchema, film: z.string().optional(), voice: z.string().optional() }, render('draft')),
     tool('render_final', 'Render the full-size final video. Costs more than a draft: only when the draft is right.', { beats: beatsSchema, film: z.string().optional(), voice: z.string().optional() }, render('final')),

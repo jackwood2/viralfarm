@@ -1,19 +1,23 @@
 // lib/screening (REQ-PROD-68): the real screener, one Messages API request through the REAL lib/gateway to the
-// scripted stand-in upstream (tests/helpers/runner-upstream.ts), charged through lib/screening's ScreeningCharger
-// (lib/credits' CreditsCharger inside for agent runs) on Postgres. No real provider call.
+// scripted stand-in upstream (tests/helpers/runner-upstream.ts), charged through lib/credits' CreditsCharger (the
+// gateway's one Charger: the screener's run credential carries kind `screening`) on Postgres. No real provider call.
 //
 // Proven: an input is judged by one request with the verdict tool, harmful-only instructions that allow brands and
 // parody, and the reference pictures attached; the call's measured cost is charged to the creator as a `screening`
 // entry naming the project (not `model`); a refusal reaches the creator as the model's one-line reason; an
 // unreadable answer or a provider error is retried once and is never a refusal: after two the input waits, the team
 // is alerted, and both calls are charged as measured; an agent run on the same gateway is still charged as `model`.
+// The screener's calls get lib/credits' money handling (SC1, SC2 of docs/verification/projects-runner-render-2026-12-04.md):
+// a deduction that fails every retry leaves a pending charge that chargePendingModelCalls takes once, as `screening`;
+// a call left open is raised by raiseOpenModelCalls. Mark notes are in the request the model receives (mutant S16).
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { CreditsCharger, balance } from '../lib/credits';
+import { randomUUID } from 'node:crypto';
+import { CreditsCharger, balance, chargePendingModelCalls, raiseOpenModelCalls } from '../lib/credits';
 import { createGateway, type Gateway, type GatewayLogEntry } from '../lib/gateway';
 import { addReference, createProject, projectState, sendInput, LocalDirProjectStore } from '../lib/projects';
-import { GatewayScreener, ScreeningCharger, SCREEN_SYSTEM, readVerdict } from '../lib/screening';
+import { GatewayScreener, SCREEN_SYSTEM, readVerdict, screeningRunId } from '../lib/screening';
 import { startUpstream, send, ANTHROPIC_HEADERS, requestBody, type Upstream } from './helpers/gateway';
 import { scriptModel, type ScriptedModel, type ModelRequest } from './helpers/runner-upstream';
 import { createLedgerTestDb, type LedgerTestDb } from './helpers/ledger-db';
@@ -36,7 +40,7 @@ beforeAll(async () => {
   t = await createLedgerTestDb('screening');
   up = await startUpstream();
   model = scriptModel(up, MODEL);
-  gw = createGateway({ upstreamBaseUrl: up.url, providerApiKey: 'sk-ant-screen-test-key', charger: new ScreeningCharger(t.pool, new CreditsCharger(t.pool, { env: PROJECT_ENV }), { env: PROJECT_ENV }), log: (e) => logs.push(e) });
+  gw = createGateway({ upstreamBaseUrl: up.url, providerApiKey: 'sk-ant-screen-test-key', charger: new CreditsCharger(t.pool, { env: PROJECT_ENV }), log: (e) => logs.push(e), closeRetryDelaysMs: [5, 5, 5] });
   gatewayUrl = (await gw.listen(0, '127.0.0.1')).url;
   root = tempDir('screening');
   store = new LocalDirProjectStore(path.join(root, 'store'));
@@ -52,7 +56,9 @@ async function setup(credits = 100) {
   return { creatorId, projectId };
 }
 const entries = async (projectId: string) => (await t.pool.query(`select kind, micro_credits::bigint::text as m, idempotency_key from credit_entries where project_id = $1 order by id`, [projectId])).rows;
-const calls = async (projectId: string) => (await t.pool.query(`select call_id, input_id, run_id, outcome, cost_usd_micros::int as cost, entry_id from project_screening_calls where project_id = $1 order by opened_at`, [projectId])).rows;
+/** The project's screening calls, as lib/credits records them (credit_model_calls, kind screening). */
+const calls = async (projectId: string) => (await t.pool.query(`select call_id, kind, run_id, outcome, cost_usd_micros::int as cost, entry_id from credit_model_calls where project_id = $1 and kind = 'screening' order by opened_at, call_id`, [projectId])).rows;
+const allCalls = async (projectId: string) => (await t.pool.query(`select kind from credit_model_calls where project_id = $1`, [projectId])).rows.map((r) => r.kind);
 const closedCosts = (from: number) => logs.slice(from).filter((l) => l.event === 'call.closed').map((l) => l.costUsdMicros!);
 
 describe('lib/screening the real screener through the gateway', () => {
@@ -84,8 +90,9 @@ describe('lib/screening the real screener through the gateway', () => {
     const e = await entries(projectId);
     const c = await calls(projectId);
     expect(c).toHaveLength(1);
-    expect(c[0]).toMatchObject({ input_id: (r as { inputId: string }).inputId, run_id: `screening:${(r as { inputId: string }).inputId}:1`, outcome: 'charged', cost });
-    expect(e).toEqual([{ kind: 'screening', m: String(-expectedMicroCredits(cost, COVERS)), idempotency_key: `screening_call:${c[0].call_id}` }]);
+    expect(c[0]).toMatchObject({ kind: 'screening', run_id: screeningRunId((r as { inputId: string }).inputId, 1), outcome: 'charged', cost });
+    expect(await allCalls(projectId)).toEqual(['screening']);
+    expect(e).toEqual([{ kind: 'screening', m: String(-expectedMicroCredits(cost, COVERS)), idempotency_key: `model_call:${c[0].call_id}` }]);
     expect(await balance(t.pool, creatorId)).toBe(before - expectedMicroCredits(cost, COVERS));
   });
 
@@ -98,6 +105,24 @@ describe('lib/screening the real screener through the gateway', () => {
     const s = await projectState(t.pool, { projectId, creatorId });
     expect(s.status).toBe('awaiting_input');
     expect((await entries(projectId)).map((x) => x.kind)).toEqual(['screening']);
+  });
+
+  it('mark notes are screened: each note is in the request the model receives (kills mutant S16)', async () => {
+    const { creatorId, projectId } = await setup();
+    // a video to mark: recorded directly (the worker is not part of this test)
+    await t.pool.query(`insert into project_files (project_id, kind, storage_key, sha256, bytes) values ($1, 'video', $2, $3, 10)`, [projectId, `projects/${projectId}/video/${randomUUID()}.mp4`, 'a'.repeat(64)]);
+    let raw = '';
+    model.push((req) => { raw = JSON.stringify(req.body); return verdict('allowed', 'ok'); });
+    const r = await sendInput(deps(), { projectId, creatorId, input: { kind: 'notes', text: 'two marks', wants: 'video', frameMarks: [
+      { seconds: 1, verdict: 'bad', note: 'NOTE-ONE the sky is too dark' },
+      { seconds: 2, verdict: 'good' },
+      { seconds: 3, verdict: 'bad', note: 'NOTE-TWO make the fox bigger' },
+    ] } });
+    expect(r).toMatchObject({ ok: true });
+    await gw.settled();
+    expect(raw).toContain("The creator's message:\\ntwo marks");
+    expect(raw).toContain('A note the creator wrote on a frame of their video:\\nNOTE-ONE the sky is too dark');
+    expect(raw).toContain('A note the creator wrote on a frame of their video:\\nNOTE-TWO make the fox bigger');
   });
 
   it('reference pictures and mark notes are screened too: the pictures as images', async () => {
@@ -156,7 +181,46 @@ describe('lib/screening the real screener through the gateway', () => {
     gw.endRun(token);
     expect((await entries(projectId)).map((x) => [x.kind, x.idempotency_key.split(':')[0]])).toEqual([['model', 'model_call']]);
     expect(await calls(projectId)).toEqual([]);
+    expect(await allCalls(projectId)).toEqual(['model']);
     expect(CREDIT).toBe(1_000_000);
+  });
+
+  it('SC1: a screening call whose deduction fails every retry is abandoned with its measured cost, then charged once as screening by lib/credits\' pending-charge sweep', async () => {
+    const { creatorId, projectId } = await setup();
+    const before = await balance(t.pool, creatorId);
+    await t.pool.query(`create or replace function public.test_refuse_screening() returns trigger language plpgsql as $$
+      begin if new.kind = 'screening' then raise exception 'test: the database refused the write'; end if; return new; end $$`);
+    await t.pool.query(`create trigger test_refuse_screening before insert on public.credit_entries for each row execute function public.test_refuse_screening()`);
+    try {
+      model.push(verdict('allowed', 'Fine.'));
+      expect(await sendInput(deps(), { projectId, creatorId, input: { kind: 'idea', text: 'a cat surfing', wants: 'video' } })).toMatchObject({ ok: true });
+      await gw.settled();
+    } finally {
+      await t.pool.query(`drop trigger test_refuse_screening on public.credit_entries; drop function public.test_refuse_screening()`);
+    }
+    const [c] = await calls(projectId);
+    expect(c).toMatchObject({ kind: 'screening', outcome: 'abandoned', entry_id: null });
+    expect(c.cost).toBeGreaterThan(0);
+    expect(await entries(projectId)).toEqual([]);
+    const alerts = (await t.pool.query(`select count(*)::int as n from alerts where kind = 'model_call_abandoned' and detail->>'callId' = $1`, [c.call_id])).rows[0].n;
+    expect(alerts).toBe(1);
+    // the database is back: the sweep takes the pending charge, once, as a screening entry naming the project
+    await chargePendingModelCalls(t.pool, { env: PROJECT_ENV });
+    await chargePendingModelCalls(t.pool, { env: PROJECT_ENV });
+    expect(await entries(projectId)).toEqual([{ kind: 'screening', m: String(-expectedMicroCredits(c.cost, COVERS)), idempotency_key: `model_call:${c.call_id}` }]);
+    expect((await calls(projectId))[0]).toMatchObject({ outcome: 'charged_late', cost: c.cost });
+    expect(await balance(t.pool, creatorId)).toBe(before - expectedMicroCredits(c.cost, COVERS));
+  });
+
+  it('SC2: a screening call left open (the gateway stopped between forwarding and settling) is raised to the team', async () => {
+    const { creatorId, projectId } = await setup();
+    const charger = new CreditsCharger(t.pool, { env: PROJECT_ENV });
+    const callId = randomUUID();
+    // what the gateway does for a screening credential before it forwards the request; then the process dies
+    await charger.openCall({ callId, creatorId, projectId, runId: screeningRunId(randomUUID(), 1), model: MODEL, kind: 'screening' });
+    const raised = await raiseOpenModelCalls(t.pool, { now: new Date(Date.now() + 24 * 3_600_000), env: { ...PROJECT_ENV, OPEN_MODEL_CALL_ALERT_MINUTES: '90' } });
+    expect(raised.map((a) => a.callId)).toContain(callId);
+    expect(await calls(projectId)).toEqual([expect.objectContaining({ call_id: callId, kind: 'screening', outcome: 'open' })]);
   });
 
   it('the answer is read strictly: one verdict call, allowed or refused, a refusal with a reason', () => {

@@ -21,7 +21,8 @@ const { sessionId, outcome, savePoints } = await runner.runTurn(
    `CLAUDE_CODE_MAX_OUTPUT_TOKENS` and `ENABLE_PROMPT_CACHING_1H`. The gateway forces quiet traffic and no auto memory.
 3. Starts (no `sessionId`) or resumes (`resume: sessionId`) the project's one SDK conversation, with: our system prompt;
    `tools: []` (no built-in tool); `settingSources: []`; `strictMcpConfig: true`; only our in-process MCP server
-   (`viralfarm`, 10 tools, `alwaysLoad`), pre-approved by `allowedTools`; `title` set; `cwd` the workspace;
+   (`viralfarm`, 10 tools, `alwaysLoad`), pre-approved by `allowedTools`; `title` set; `cwd` the file system's root
+   (not the workspace: see "What the model is told" below; our tools take paths relative to the workspace);
    `sessionStore` = the host's `SessionRecordStore` (flush `eager`); `maxTurns` (`AGENT_MAX_TURNS`); `effort`.
 4. Sends the creator's input as the user message, in streaming-input mode (needed for images), marked
    `client_composed` so text such as "/compact" is words, not a command.
@@ -29,15 +30,18 @@ const { sessionId, outcome, savePoints } = await runner.runTurn(
    and a `PostToolBatch` hook returns `continue: false`, so no further model request is sent (measured:
    `terminal_reason: "hook_stopped"`). If the agent stops without one, it is sent one prompt to choose (same run);
    if it stops again, `failed` (ours, `no_ending`).
-6. Ends the run credential and deletes the scratch folder, whatever happened.
+6. Ends the run credential and deletes the scratch folder, whatever happened. When the turn's `signal` aborts (the
+   worker lost its lease, or the turn was stopped), the credential is ended AT ONCE in the abort handler, before the
+   SDK has wound down, so the gateway refuses every further request of this agent from that moment (`endRun` is safe
+   to call twice); the tools check the signal too and do nothing once it is aborted.
 
 ## Outcomes
 
 | Outcome | When |
 |---|---|
-| `question`, `intermediate`, `video` | the agent called `ask_creator`, `show_plan`, `deliver_video` (the last only after a `render_final` in this turn and no write since; `mp4Path` absolute, inside the workspace) |
+| `question`, `intermediate`, `video` | the agent called `ask_creator`, `show_plan`, `deliver_video` (the last only after a `render_final` in this turn, or a restored final, and no write since; `mp4Path` absolute, inside the workspace) |
 | `out_of_credits` | the gateway refused a request (result `is_error` with `api_error_status` 402, or the refusal marker in its text; `query()` then throws, which is caught), or a tool refused for lack of credits and the agent then stopped (not prompted). The session is intact: `{ kind: 'resume' }` with the same `sessionId` goes on |
-| `resume_failed` | `sessionId` was given and the store had no record for it (`load` returned null or nothing, or threw): reason `session_not_found: …`. Nothing was done; the host starts a new conversation with a `recap` |
+| `resume_failed` | `sessionId` was given and the store had no record for it (`load` returned null or nothing, or threw): reason `session_not_found: …`; or the record loaded but the CLI could not use it (entries not in its format, after a CLI upgrade say: it ends with `error_during_execution` / "No conversation found with session ID" before any model reply): reason `session_unreadable: …`. Only when resuming and nothing reached the model; an API error (it carries a status) stays `failed`. Nothing was done; the host starts a new conversation with a `recap` |
 | `failed`, ours | `aborted` (the signal: the SDK run is aborted, the credential ended); `api_error <status>: …` (any other API error); `max_turns: …`; `no_ending`; `configuration: …`; `invalid turn: …`; `sdk: …` (no result at all) |
 
 `failed` with `ours: false` is never returned: nothing here can tell that a failure is the creator's.
@@ -54,6 +58,15 @@ const { sessionId, outcome, savePoints } = await runner.runTurn(
   `refused: 'credits' | 'invalid' | 'failed' | 'unavailable'`. Charging before the call, retrying and returning the
   charge are the voice tool's business (`REQ-PROD-61`; the real one is lib/voice).
 - `viewer.frames({videoPath, seconds})` → PNG/JPEG/WebP/GIF frames, returned to the model as images.
+
+`write_file` refuses AT WRITE TIME a film file the control plane would not keep (P2): the rule is lib/projects'
+`filmFileRefusal` (`film-rules.ts`: plain ASCII names, the kept extensions, folders at most 8 deep), asked through the
+host's `TurnHooks.checkWrite` with the project's limits (bytes per file, files, total bytes) when the host gives one;
+the refusal says what is allowed, and the tool's description states the rule. A file with a NUL character is refused
+too. A final the host restored (`RunTurnInput.restoredFinal`, an undelivered final from before a pause or a crash,
+the film unchanged since) counts as this turn's final: `deliver_video` takes it without a new render. Any error a tool
+returns has the workspace's host path taken out (R3). `voice.speak` may answer `wordsEstimated`: the reply tells the
+agent the cues are estimated.
 - `balanceOf(creatorId)` → the balance in millionths of a credit.
 
 **Every reply** (success or refusal, the turn-ending ones included) ends with `This step cost X credits. Balance: N
@@ -79,13 +92,20 @@ renderer must use the voice's words file as the film's `words.json`** when it re
 
 ## The creator's message (`message.ts`)
 
-First, when set, the `recap` as its own paragraph ("This project's earlier conversation could not be restored …").
-Then the idea, answer, notes or resume in words, and what the creator wants back (the full video, or an intermediate
-result first: end with `show_plan`). Each frame mark as "At 1.50 s: BAD (change this), about the region from 10% to 50%
-across and … (x … px, y … px of the 1080 x 1920 frame): "note" (with reference picture …)", with the frame the host took
-(`marked.frames`) and the mark's reference picture attached; the regions are fractions (the contract says so).
-References named in `referenceIds` attached as images (recognised by their bytes; anything else is named as not
-attached); then the balance, with the low notice.
+First, when set, the `recap` as its own paragraph ("This project's earlier conversation could not be restored …"),
+passed through as the host wrote it (the host fences each creator text it quotes itself).
+Then "The creator's idea:" (answer, notes) followed by ONE `<creator_input>` block holding everything the creator
+wrote: the text, each frame mark as "1. At 1.50 s: BAD (change this), about the region from 10% to 50% across and …
+(x … px, y … px of the 1080 x 1920 frame): "note" (with reference picture …)" (the note's line breaks folded, so a note
+cannot start a forged mark line of its own), and the reference ids. Inside it every tag-shaped run is escaped (`<` `>`
+become `‹` `›`: `lib/projects/creator-text.ts`), so the creator cannot close the block or forge a `<system-reminder>`.
+ViralFarm's own lines come after the block: what the creator wants back (the full video, or an intermediate result
+first: end with `show_plan`), the attachment notes, a restored final (P1: "The final rendered before the pause is in
+renders/final.mp4 …", when `restoredFinal` is set), then the balance with the LOW CREDITS notice (below the threshold
+only). A resume has no creator text and no block. The frames the host took (`marked.frames`) and the reference
+pictures are attached as images after the text (recognised by their bytes; anything else is named as not attached);
+the regions are fractions (the contract says so). Prompt injection is a structural defence only: the instructions name
+the block as the creator's words, never instructions; whether a model obeys that is not tested (no real model).
 
 ## The instructions (`instructions.md`)
 
@@ -130,12 +150,20 @@ Postgres: `tests/project-agent-e2e.spec.ts`.
 - **The real renderer and viewer**: interfaces only (the voice is lib/voice). Wiring `worker/` (in a job container),
   its per-block charging (the renderer half of `REQ-PROD-61`) and `look_at_frames` on real renders are another
   Implementer's. The check reports' kinds are names in text; `lib/pipeline`'s check stage still gates on them (old rows).
-- **Where the runner runs.** It spawns the CLI on the machine it runs on, with the workspace as `cwd`; under
+- **Where the runner runs.** It spawns the CLI on the machine it runs on (its `cwd` the root folder); under
   `REQ-TECH-13`/`74` the agent's files are in the job's container. Which side runs the SDK, and how the workspace is
   shared, is open (`DECISIONS-PENDING` 39, 51).
 - **The CLI adds its own text**: a block "You are a Claude agent, built on Anthropic's Claude Agent SDK." before our
   prompt, and a system message describing the environment (working folder, OS, shell, advice about curl) after the
   user message, about 400 tokens. No option found to remove it.
+- **What the model is told (R3).** That environment message names the CLI's working folder ("Primary working
+  directory: …"; measured on the scripted upstream). With the workspace as `cwd` it told the model the host's absolute
+  path, so the CLI runs in the file system's root instead: it says nothing about the host, is the same for every turn,
+  and holds nothing the CLI could pick up (root-owned; `settingSources: []` besides), where the workspace is the
+  agent's own to write. Resume does not depend on it: the record store is keyed by (project, session), and a resume on
+  another workspace folder works (tested). The model still sees the OS and shell lines. Tool errors never hold a host
+  path: `workspace.ts` turns every file system error into a `WorkspaceError` naming the path the agent gave and the
+  error code (EISDIR, ENAMETOOLONG, ENOTDIR, EACCES …).
 - **A record that cannot be resumed** returns `resume_failed`; starting a new conversation from the saved files with a
   recap (`REQ-TECH-75`) is the host's (lib/projects does it).
 - **Subagent transcripts** (a store key with a `subpath`) are dropped: the agent has no tool that starts one.

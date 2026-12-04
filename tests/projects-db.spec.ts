@@ -18,7 +18,7 @@ afterAll(async () => {
   for (const s of SETUPS) await dbs[s]?.drop();
 });
 
-const TABLES = ['projects', 'project_inputs', 'project_turns', 'project_code_versions', 'project_files', 'project_sessions', 'project_session_entries', 'project_screening_calls'];
+const TABLES = ['projects', 'project_inputs', 'project_turns', 'project_code_versions', 'project_files', 'project_sessions', 'project_session_entries'];
 const APPEND_ONLY = ['project_code_versions', 'project_session_entries'];
 
 async function as<T>(db: LedgerTestDb, role: string, userId: string | null, fn: (c: pg.Client) => Promise<T>): Promise<T> {
@@ -75,7 +75,7 @@ describe('lib/projects tables: grants and row-level security', () => {
            from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'projects_private' order by 1`,
       );
       expect(rows.map((r) => r.proname)).toEqual([
-        'project_code_versions_guard_insert', 'project_files_guard_update', 'project_inputs_guard_update', 'project_screening_calls_guard',
+        'project_code_versions_guard_insert', 'project_files_guard_update', 'project_inputs_guard_update',
         'project_sessions_guard_update', 'project_turns_guard', 'projects_guard_update', 'refuse_change',
       ]);
       expect(rows.filter((r) => r.prosecdef || r.exec)).toEqual([]);
@@ -154,7 +154,6 @@ describe('lib/projects tables: guards for every writer, the owner included', () 
       await expect(db.pool.query(`delete from ${t}`), t).rejects.toMatchObject({ code: '42501' });
       await expect(db.pool.query(`truncate ${t} cascade`), t).rejects.toMatchObject({ code: '42501' });
     }
-    await expect(db.pool.query(`truncate project_screening_calls`)).rejects.toMatchObject({ code: '42501' });
   });
 
   it('an input does not change once written, except to become delivered', async () => {

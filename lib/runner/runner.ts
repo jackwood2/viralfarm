@@ -90,6 +90,12 @@ class Inbox implements AsyncIterable<SDKUserMessage> {
 
 type Result = Extract<SDKMessage, { type: 'result' }> & { api_error_status?: number | null; result?: string };
 
+/** The CLI's working folder (R3): the file system's root, which says nothing about the host's layout. */
+const AGENT_CWD = path.parse(os.tmpdir()).root;
+
+/** A result's error text: `result` when it is text, else its `errors`. */
+const resultText = (r: Result): string => (typeof r.result === 'string' ? r.result : ((r as { errors?: string[] }).errors ?? []).join('; '));
+
 const isCreditResult = (r: Result | null): boolean =>
   !!r && r.is_error === true && (r.api_error_status === 402 || (typeof r.result === 'string' && isCreditRefusal(r.result)));
 
@@ -135,7 +141,9 @@ export function createSdkRunner(o: SdkRunnerOptions): Runner {
     fs.mkdirSync(configDir);
     const token = o.gateway.issueRunCredential({ creatorId: input.creatorId, projectId: input.projectId, runId: input.turnId });
     const ac = new AbortController();
-    const onAbort = () => ac.abort();
+    // The worker aborts when it loses its lease (or the turn is stopped): the run credential is ended AT ONCE, so the
+    // gateway refuses every further request of this agent immediately, not only when the SDK run has wound down.
+    const onAbort = () => { o.gateway.endRun(token); ac.abort(); };
     input.signal.addEventListener('abort', onAbort, { once: true });
     const inbox = new Inbox();
     let sessionId = input.sessionId ?? '';
@@ -143,6 +151,8 @@ export function createSdkRunner(o: SdkRunnerOptions): Runner {
     let threw: string | null = null;
     let recordMissing = false;
     let prompted = false;
+    /** The SDK reported an assistant message: the conversation (resumed or new) reached the model. */
+    let sawAssistant = false;
     const stderrTail: string[] = [];
     try {
       const env = o.gateway.agentEnvironment(token, o.baseEnv ?? process.env, {
@@ -156,6 +166,8 @@ export function createSdkRunner(o: SdkRunnerOptions): Runner {
 
       const ctx = {
         projectId: input.projectId, creatorId: input.creatorId, turnId: input.turnId, workspaceDir: input.workspaceDir,
+        restoredFinal: input.restoredFinal ?? null,
+        checkWrite: hooks.checkWrite ? (p: string, b: number) => hooks.checkWrite!(p, b) : undefined,
         signal: ac.signal, tools: o.tools, lowCreditsThresholdMicroCredits: cfg.lowCreditsThresholdMicroCredits,
         onSavePoint: (label: string) => hooks.onSavePoint(label),
         onToolOutput: (out: Parameters<TurnHooks['onToolOutput']>[0]) => (hooks.onToolOutput ? hooks.onToolOutput(out) : Promise.reject(new Error('the host takes no tool outputs'))),
@@ -163,7 +175,7 @@ export function createSdkRunner(o: SdkRunnerOptions): Runner {
       };
       let balance: number | null = null;
       try { balance = await o.tools.balanceOf(input.creatorId); } catch { balance = null; }
-      inbox.push(await userContent({ input: input.input, recap: input.recap ?? null, marked: input.marked ?? null, references: input.references ?? [], balanceMicroCredits: balance, lowCreditsThresholdMicroCredits: cfg.lowCreditsThresholdMicroCredits }));
+      inbox.push(await userContent({ input: input.input, recap: input.recap ?? null, marked: input.marked ?? null, references: input.references ?? [], restoredFinal: !!input.restoredFinal, balanceMicroCredits: balance, lowCreditsThresholdMicroCredits: cfg.lowCreditsThresholdMicroCredits }));
 
       const sessionStore: SessionStore = {
         async append(key, entries) {
@@ -191,7 +203,11 @@ export function createSdkRunner(o: SdkRunnerOptions): Runner {
           allowedTools: [`mcp__${SERVER_NAME}__*`],
           title: `project ${input.projectId}`,
           env,
-          cwd: input.workspaceDir,
+          // R3: the CLI tells the model its working folder ("Primary working directory: ..."). The workspace's host path
+          // is not the model's to know (our tools take paths relative to it), so the CLI runs in the file system's root:
+          // the same for every turn, owned by root (nothing there for the CLI to pick up), and resume does not depend on
+          // it (the record store is keyed by project and session). README.md: "What the model is told".
+          cwd: AGENT_CWD,
           abortController: ac,
           sessionStore,
           sessionStoreFlush: 'eager',
@@ -211,6 +227,7 @@ export function createSdkRunner(o: SdkRunnerOptions): Runner {
           o.onMessage?.(m);
           const sid = (m as { session_id?: string }).session_id;
           if (sid) sessionId = sid;
+          if (m.type === 'assistant') sawAssistant = true;
           if (m.type === 'system' && (m as { subtype?: string }).subtype === 'mirror_error') {
             log({ level: 'error', event: 'session.mirror_error', detail: JSON.stringify(m).slice(0, 300), ...tag });
           }
@@ -245,10 +262,20 @@ export function createSdkRunner(o: SdkRunnerOptions): Runner {
       if (isCreditResult(lastResult) || (threw !== null && isCreditRefusal(threw) && !lastResult)) return { kind: 'out_of_credits' };
       if (state.creditRefused && !(lastResult?.is_error)) return { kind: 'out_of_credits' };
       if (recordMissing && input.sessionId) return { kind: 'resume_failed', reason: 'session_not_found: the conversation\'s record could not be loaded' };
+      // R1 (REQ-TECH-75): the record loaded but the CLI could not use it (entries not in its format, after a CLI upgrade
+      // say): it ends the run with an execution error ("No conversation found with session ID") before any model
+      // request. Not a failure of the work: the host starts a new conversation with a recap. Only when resuming, only
+      // when nothing reached the model, and never for an API error (those carry a status).
+      if (input.sessionId && !sawAssistant) {
+        const errText = lastResult ? resultText(lastResult) : threw ?? '';
+        const unreadable = /no conversation found/i.test(errText)
+          || (lastResult?.is_error === true && lastResult.subtype === 'error_during_execution' && !lastResult.api_error_status);
+        if (unreadable) return { kind: 'resume_failed', reason: `session_unreadable: ${errText || 'the CLI could not resume the stored record'}`.slice(0, 500) };
+      }
       if (lastResult?.subtype === 'error_max_turns') return { kind: 'failed', reason: `max_turns: the agent took ${cfg.maxTurns} model round trips without ending the turn`, ours: true };
       if (lastResult?.is_error) {
         const status = lastResult.api_error_status;
-        const text = typeof lastResult.result === 'string' ? lastResult.result : ((lastResult as { errors?: string[] }).errors ?? []).join('; ');
+        const text = resultText(lastResult);
         return { kind: 'failed', reason: `${status ? `api_error ${status}` : lastResult.subtype}: ${text}`.slice(0, 500), ours: true };
       }
       if (!lastResult) return { kind: 'failed', reason: `sdk: ${threw ?? 'the run ended with no result'}${stderrTail.length ? ` (${stderrTail.join(' ').slice(-300)})` : ''}`, ours: true };

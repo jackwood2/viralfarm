@@ -2,9 +2,10 @@
 // See README.md here and supabase/migrations/20261204070000_projects.sql.
 export * from './types';
 export { ProjectsError, type ProjectsErrorCode } from './errors';
+export { CREATOR_TAG, escapeCreatorText, creatorBlock } from './creator-text';
 export { readProjectSetting, copyOutLimits, type ProjectSetting, type CopyOutLimits, type Env } from './config';
 export { LocalDirProjectStore, assertKey, keys, type ProjectStore } from './store';
-export { FfmpegMedia, imageInfo, fitWithin, looksLikeMp4, type ImageShrinker, type FrameExtractor, type ImageInfo, type ImageFormat } from './media';
+export { FfmpegMedia, imageInfo, fitWithin, looksLikeMp4, pictureStructureFault, MAX_DECODE_PIXELS, type ImageShrinker, type FrameExtractor, type ImageInfo, type ImageFormat } from './media';
 export { PostgresSessionRecordStore, sessionResumable, type PostgresSessionRecordStoreOptions } from './sessions';
 export { copyOut, restoreVersion, takeVideo, CODE_EXTENSIONS, VOICE_EXTENSIONS, VOICE_WORDS_SUFFIX, type ManifestEntry, type CopyOut } from './workspace';
 export {
@@ -27,4 +28,16 @@ export {
   type CreatorAction,
   type CrashReport,
 } from './projects';
-export { ProjectWorker, purgeDeleted, type ProjectWorkerOptions, type RunOnceResult } from './worker';
+export { ProjectWorker, purgeDeleted, sweepStrays, type ProjectWorkerOptions, type RunOnceResult } from './worker';
+export { filmFileRefusal, filmRulesText, MAX_FOLDER_DEPTH, PLAIN_NAME, type FilmLimits } from './film-rules';
+export {
+  listProjects,
+  conversation,
+  codeVersions,
+  readVideo,
+  readReference,
+  type ProjectListItem,
+  type ConversationItem,
+  type CodeVersionItem,
+  type VideoRead,
+} from './read';

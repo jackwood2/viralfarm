@@ -6,12 +6,12 @@ request to Anthropic's Messages API, through OUR gateway, before it reaches the 
 in parody are explicitly allowed (DECISIONS-PENDING 69 (b): the videos are code-made parody, and brands may
 make content about themselves).
 
-**Why its own module, not lib/projects.** It needs the gateway (a run credential per call, and a charger
-that knows screening runs), while lib/projects only knows the `Screener` interface. Keeping lib/projects
+**Why its own module, not lib/projects.** It needs the gateway (a run credential per call, issued with kind
+`screening`), while lib/projects only knows the `Screener` interface. Keeping lib/projects
 free of the gateway keeps its tests independent of it.
 
 ```ts
-const gw = createGateway({ upstreamBaseUrl, providerApiKey, charger: new ScreeningCharger(pool, new CreditsCharger(pool, { env }), { env }) });
+const gw = createGateway({ upstreamBaseUrl, providerApiKey, charger: new CreditsCharger(pool, { env }) });
 const gatewayUrl = (await gw.listen()).url;
 const screener = new GatewayScreener({ gateway: gw, gatewayUrl, env });   // SCREEN_MODEL required
 await sendInput({ db: pool, store, screener, env }, { projectId, creatorId, input });
@@ -20,7 +20,7 @@ await sendInput({ db: pool, store, screener, env }, { projectId, creatorId, inpu
 ## The request
 
 `POST {gateway}/v1/messages`, `x-api-key` = a run credential the gateway issues for the run
-`screening:<inputId>:<try>`, `anthropic-version: 2023-06-01`, not streamed. Plain `fetch`: one request needs
+`screening:<inputId>:<try>` **with `kind: 'screening'`**, `anthropic-version: 2023-06-01`, not streamed. Plain `fetch`: one request needs
 no Agent SDK process. Body: `model` = `SCREEN_MODEL`; `max_tokens` 2048 (a bound, `SCREEN_MAX_TOKENS`); the
 system prompt `SCREEN_SYSTEM` (harmful-only, with the list of what is allowed); one tool, `verdict`
 (`strict: true`, `{verdict: "allowed" | "refused", reason}`), with `tool_choice: auto` and the instruction to
@@ -41,20 +41,26 @@ the request) is `ScreeningUnavailable('no_credits')`: `sendInput` answers `no_cr
 
 ## The charge
 
-The gateway measures the call like any other. `ScreeningCharger` is the gateway's `Charger`: runs whose id
-starts `screening:` are recorded in `project_screening_calls` (opened BEFORE the request is forwarded) and,
-on close, charged with lib/credits' `charge`, kind **`screening`**, naming the project, key
-`screening_call:<callId>`; every other run goes to the inner charger (lib/credits' `CreditsCharger`, kind
-`model`). Both tries of a retried input are charged as measured. A cost not priced exactly is charged as a
-floor and raised (`screening_call_floor`); an abandoned call is raised (`screening_call_abandoned`).
+The gateway measures the call like any other, and its one Charger, lib/credits' `CreditsCharger`, records it in
+`credit_model_calls` with the run credential's kind, **`screening`**, BEFORE the request is forwarded, and on close
+charges it as a `screening` entry naming the project (key `model_call:<callId>`). So a screening call gets exactly the
+money handling of the agent's calls (lib/credits/README.md): a cost not priced exactly is charged as a floor and raised
+(`model_call_floor`); a deduction that fails every retry is abandoned with its measured cost and taken later, once, by
+`chargePendingModelCalls` (or the gateway's late close, or `settleModelCallByHand`); a call left open is raised by
+`raiseOpenModelCalls` and counted by lib/ops' health. Both tries of a retried input are charged as measured.
 
-Why a wrapper: `CreditsCharger` charges every call as `model` and lib/credits was not to be changed. A
-`kind` (or a per-run kind) on `CreditsCharger` would make `project_screening_calls` unnecessary.
+There is no screening table of its own any more: lib/screening's former `ScreeningCharger` and
+`project_screening_calls` were dropped (SC1, SC2 of `docs/verification/projects-runner-render-2026-12-04.md`: abandoned
+screening calls were never charged and open ones never raised, because lib/credits' sweeps read only its own table).
+The run id stays `screening:<inputId>:<try>` so a call can be traced to its input; it is the kind, not the id, that
+makes a call a screening call (a run id that merely looks like one is an ordinary model call).
 
 ## Tested
 
 `tests/screening-gateway.spec.ts`: the real gateway, the scripted upstream (no real provider call), lib/credits
-on Postgres. The e2e test (`tests/project-agent-e2e.spec.ts`) screens every send this way.
+on Postgres: the call is a `credit_model_calls` row of kind screening and a `screening` entry; an abandoned call
+with a measured cost is charged once by `chargePendingModelCalls`; an open one is raised by `raiseOpenModelCalls`;
+each mark note is in the request the model receives. The e2e test (`tests/project-agent-e2e.spec.ts`) screens every send this way.
 
 ## Not known
 

@@ -10,7 +10,6 @@ import { CreditsCharger, chargeUpfront, balance } from '../../lib/credits';
 import { createGateway } from '../../lib/gateway';
 import { LocalDirProjectStore, PostgresSessionRecordStore, ProjectWorker } from '../../lib/projects';
 import { createSdkRunner, StandInRenderer, StandInViewer } from '../../lib/runner';
-import { ScreeningCharger } from '../../lib/screening';
 import { ElevenLabsVoice } from '../../lib/voice';
 import { standInFrames } from './projects-fakes';
 
@@ -23,7 +22,7 @@ const cfg = JSON.parse(process.argv[2]) as ChildConfig;
 const pool = new pg.Pool({ connectionString: cfg.dbUrl, max: 6 });
 const gw = createGateway({
   upstreamBaseUrl: cfg.upstreamUrl, providerApiKey: 'sk-ant-e2e-test-key',
-  charger: new ScreeningCharger(pool, new CreditsCharger(pool, { env: cfg.env }), { env: cfg.env }),
+  charger: new CreditsCharger(pool, { env: cfg.env }),
   log: (e) => { if (e.event.startsWith('call.')) process.stdout.write(`LOG ${JSON.stringify(e)}\n`); },
 });
 async function main(): Promise<void> {

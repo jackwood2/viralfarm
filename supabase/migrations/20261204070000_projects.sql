@@ -157,7 +157,9 @@ create table public.project_code_versions (
 create table public.project_files (
   id uuid primary key default gen_random_uuid(),
   project_id uuid not null references public.projects (id),
-  kind text not null check (kind in ('video', 'reference', 'code_blob', 'voice_blob')),
+  -- final_render: a final the render tool made (and the creator paid for) that is not delivered yet, kept across a pause
+  -- or a crash so it is not paid for twice; dropped when delivered, replaced, or when the film's code changes.
+  kind text not null check (kind in ('video', 'reference', 'code_blob', 'voice_blob', 'final_render')),
   storage_key text not null unique check (storage_key <> '' and length(storage_key) <= 500),
   sha256 text not null check (sha256 ~ '^[0-9a-f]{64}$'),
   bytes bigint not null check (bytes >= 0),
@@ -166,7 +168,7 @@ create table public.project_files (
   height int check (height >= 1),
   original_width int,
   original_height int,
-  -- A video: the code version it was made from, and the turn.
+  -- A video (or an undelivered final): the code version it was made from, and the turn.
   code_version int,
   turn_id uuid references public.project_turns (id),
   created_at timestamptz not null default now(),
@@ -181,6 +183,7 @@ create table public.project_files (
 -- REQ-PROD-69: the latest video file only. A second live video for a project is refused, whoever writes;
 -- the earlier one must be marked deleted in the same transaction as the new one is recorded.
 create unique index project_files_one_live_video on public.project_files (project_id) where kind = 'video' and deleted_at is null;
+create unique index project_files_one_live_final on public.project_files (project_id) where kind = 'final_render' and deleted_at is null;
 -- Code and voice objects are content-addressed: one row per project and content.
 create unique index project_files_one_blob on public.project_files (project_id, kind, sha256) where kind in ('code_blob', 'voice_blob');
 create index project_files_by_project on public.project_files (project_id, kind) where deleted_at is null;
@@ -433,56 +436,6 @@ grant select, insert, update on public.projects, public.project_inputs, public.p
   public.project_sessions to service_role;
 grant select, insert on public.project_code_versions, public.project_session_entries to service_role;
 
--- ---------------------------------------------------------------------------------------------
--- REQ-PROD-68: the screening calls. The screener's one model request goes through the gateway like any
--- other; its run is a screening run, so its cost is charged to the creator as a `screening` entry
--- naming the project (lib/screening's charger). Recorded open BEFORE the request is forwarded, like
--- credit_model_calls, so a crash between the provider's reply and the charge leaves a row to settle.
-create table public.project_screening_calls (
-  call_id uuid primary key,
-  creator_id uuid not null references public.creators (id),
-  project_id uuid not null references public.projects (id),
-  input_id uuid not null,
-  run_id text not null check (run_id <> '' and length(run_id) <= 200),
-  model text not null check (model <> '' and length(model) <= 200),
-  opened_at timestamptz not null default now(),
-  outcome text not null default 'open' check (outcome in ('open', 'charged', 'charged_floor', 'abandoned')),
-  cost_usd_micros bigint check (cost_usd_micros >= 0),
-  entry_id bigint unique references public.credit_entries (id),
-  provider_request_id text check (length(provider_request_id) <= 200),
-  reason text check (length(reason) <= 4000),
-  settled_at timestamptz,
-  constraint project_screening_calls_shape check (coalesce(
-    (outcome = 'open') = (settled_at is null)
-    and (outcome in ('charged', 'charged_floor') or entry_id is null), false))
-);
-create index project_screening_calls_open on public.project_screening_calls (opened_at) where outcome = 'open';
-create index project_screening_calls_by_input on public.project_screening_calls (input_id);
-
--- Settled once; never deleted.
-create function projects_private.project_screening_calls_guard() returns trigger
-language plpgsql set search_path = '' as $$
-begin
-  if tg_op = 'DELETE' then
-    raise exception 'screening calls are records; they are not deleted' using errcode = 'insufficient_privilege';
-  end if;
-  if old.outcome <> 'open' then
-    raise exception 'screening call % is settled (%); it does not change', old.call_id, old.outcome using errcode = 'insufficient_privilege';
-  end if;
-  if row (new.call_id, new.creator_id, new.project_id, new.input_id, new.run_id, new.model, new.opened_at)
-     is distinct from row (old.call_id, old.creator_id, old.project_id, old.input_id, old.run_id, old.model, old.opened_at) then
-    raise exception 'a screening call''s identity is fixed' using errcode = 'insufficient_privilege';
-  end if;
-  return new;
-end;
-$$;
-create trigger project_screening_calls_guard before update or delete on public.project_screening_calls
-  for each row execute function projects_private.project_screening_calls_guard();
-create trigger project_screening_calls_no_truncate before truncate on public.project_screening_calls
-  for each statement execute function projects_private.refuse_change();
-
--- Team-only: no creator reads it.
-revoke all on table public.project_screening_calls from anon, authenticated, service_role;
-revoke all on function projects_private.project_screening_calls_guard() from public, anon, authenticated, service_role;
-alter table public.project_screening_calls enable row level security;
-grant select, insert, update on public.project_screening_calls to service_role;
+-- REQ-PROD-68: the screener's calls have no table here. Its run credential carries kind `screening`, so the
+-- gateway records each call in lib/credits' credit_model_calls (kind screening) and charges it as a `screening`
+-- entry naming the project, with the same pending-charge sweep, open-call alerts and hand settling as any model call.

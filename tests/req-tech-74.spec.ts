@@ -190,7 +190,7 @@ describe('REQ-TECH-74 the control plane decides what is stored', () => {
     await w.send(projectId, creatorId, { kind: 'idea', text: 'x', wants: 'video' });
     await worker.runOnce();
     const given = w.runner.seen.at(-1)!.input;
-    expect(Object.keys(given).sort()).toEqual(['creatorId', 'input', 'marked', 'projectId', 'recap', 'references', 'sessionId', 'signal', 'turnId', 'workspaceDir']);
+    expect(Object.keys(given).sort()).toEqual(['creatorId', 'input', 'marked', 'projectId', 'recap', 'references', 'restoredFinal', 'sessionId', 'signal', 'turnId', 'workspaceDir']);
     expect(given.workspaceDir.startsWith(w.store.root)).toBe(false);
   });
 });

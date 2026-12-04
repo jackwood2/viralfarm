@@ -1,10 +1,12 @@
 // The creator's input as the user message of a turn (REQ-PROD-65, 66, 67; REQ-TECH-75): a recap when the conversation
 // is new after a lost one; the idea, an answer, notes with every frame mark in words and the marked frames (taken by the
 // control plane) attached, or the word to go on; what the creator wants back; references attached as images. The text is sent
-// as the client composed it (`client_composed`), so a creator's "/compact" is words, not a command.
+// as the client composed it (`client_composed`), so a creator's "/compact" is words, not a command. The creator's own words
+// are fenced in one <creator_input> block, escaped (prompt injection: lib/projects/creator-text.ts).
 import fs from 'node:fs';
 import { formatCredits } from '../credits/money';
 import type { CreatorInput, MarkedVideo } from './contract';
+import { creatorBlock, escapeCreatorText } from '../projects/creator-text';
 
 type ImageMime = 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp';
 export type ContentBlock =
@@ -40,6 +42,8 @@ export interface MessageContext {
   recap: string | null;
   /** REQ-PROD-67: the marked video and its frames. */
   marked: MarkedVideo | null;
+  /** P1: a final rendered before a pause was restored at renders/final.mp4 and the film has not changed since. */
+  restoredFinal?: boolean;
   references: { id: string; path: string }[];
   balanceMicroCredits: number | null;
   lowCreditsThresholdMicroCredits: number;
@@ -53,32 +57,37 @@ function picture(file: string | undefined): ContentBlock | null {
   return buf && mime ? { type: 'image', source: { type: 'base64', media_type: mime, data: buf.toString('base64') } } : null;
 }
 
-/** The content of the turn's user message. */
+/** A mark's note on one line: the creator's text, its line breaks folded, so it cannot start a line of its own. */
+const oneLine = (t: string) => t.replace(/\s+/g, ' ').trim();
+
+/**
+ * The content of the turn's user message. Everything the creator wrote (the idea, answer or notes, each mark's note,
+ * the references they cited) is inside ONE <creator_input> block (lib/projects/creator-text.ts), escaped so it cannot
+ * close the block or forge a tag; ViralFarm's own lines (what is wanted back, the balance and any LOW CREDITS notice,
+ * the resume words) are outside it. The recap is the host's, passed through as given (it fences the creator texts it
+ * quotes itself).
+ */
 export async function userContent(c: MessageContext): Promise<ContentBlock[]> {
   const blocks: ContentBlock[] = [];
   const text: string[] = [];
   const i = c.input;
   if (c.recap) text.push(`This project's earlier conversation could not be restored; this is a new conversation. What happened before (from ViralFarm's records, not from the creator):\n${c.recap}`);
-  if (i.kind === 'idea') text.push(`The creator's idea:\n${i.text}`);
-  else if (i.kind === 'answer') text.push(`The creator's answer:\n${i.text}`);
-  else if (i.kind === 'notes') text.push(`The creator's notes on the video:\n${i.text || '(no text)'}`);
-  else text.push(c.recap
-    ? 'Carry on with the work from the saved files in the project folder.'
-    : 'Credits were added (or the work was interrupted). Go on from where you stopped; your files are as you left them.');
-  if (i.kind !== 'resume') {
-    text.push(i.wants === 'intermediate'
-      ? 'The creator wants back: an intermediate result first (a plan, a script or a storyboard to look at), not the video yet. End this turn with show_plan (or ask_creator if you must).'
-      : 'The creator wants back: the full video. End this turn with deliver_video (or ask_creator if you cannot go on without an answer).');
-  }
 
   const images: ContentBlock[] = [];
   const missing: string[] = [];
   const refPicture = (id: string): ContentBlock | null => picture(c.references.find((r) => r.id === id)?.path);
+  /** The creator's own words, gathered into the one block. */
+  const theirs: string[] = [];
+  const ours: string[] = [];
+  if (i.kind === 'idea') theirs.push(i.text);
+  else if (i.kind === 'answer') theirs.push(i.text);
+  else if (i.kind === 'notes') theirs.push(i.text || '(no text)');
+
   if (i.kind === 'notes' && i.frameMarks?.length) {
     const order = i.frameMarks.map((m, idx) => ({ m, idx })).sort((a, b) => a.m.seconds - b.m.seconds);
-    const lines = order.map(({ m }, n) => `${n + 1}. At ${fmtS(m.seconds)}: ${m.verdict === 'good' ? 'GOOD (keep this)' : 'BAD (change this)'}${m.region ? `, about ${regionWords(m.region)}` : ''}${m.note ? `: "${m.note}"` : ''}${m.referenceId ? ` (with reference picture ${m.referenceId})` : ''}`);
+    const lines = order.map(({ m }, n) => `${n + 1}. At ${fmtS(m.seconds)}: ${m.verdict === 'good' ? 'GOOD (keep this)' : 'BAD (change this)'}${m.region ? `, about ${regionWords(m.region)}` : ''}${m.note ? `: "${oneLine(m.note)}"` : ''}${m.referenceId ? ` (with reference picture ${m.referenceId})` : ''}`);
     const which = c.marked ? `the latest video${c.marked.codeVersion !== null ? ` (rendered from code version ${c.marked.codeVersion})` : ''}` : 'the latest video';
-    text.push(`Marks on frames of ${which}:\n${lines.join('\n')}`);
+    theirs.push(`Marks on frames of ${which}:\n${lines.join('\n')}`);
     let unattached = 0;
     order.forEach(({ m, idx }, n) => {
       const f = c.marked?.frames.find((x) => x.markIndex === idx);
@@ -89,20 +98,35 @@ export async function userContent(c: MessageContext): Promise<ContentBlock[]> {
       } else unattached += 1;
       if (m.referenceId) {
         const ref = refPicture(m.referenceId);
-        if (ref) { images.push({ type: 'text', text: `Mark ${n + 1}'s reference picture ${m.referenceId}:` }); images.push(ref); } else missing.push(m.referenceId);
+        if (ref) { images.push({ type: 'text', text: `Mark ${n + 1}'s reference picture ${escapeCreatorText(m.referenceId)}:` }); images.push(ref); } else missing.push(m.referenceId);
       }
     });
-    if (unattached) text.push(`(${unattached === order.length ? 'The marked frames' : `${unattached} of the marked frames`} could not be attached.)`);
+    if (unattached) ours.push(`(${unattached === order.length ? 'The marked frames' : `${unattached} of the marked frames`} could not be attached.)`);
   }
 
   const refIds = i.kind === 'idea' || i.kind === 'notes' ? i.referenceIds ?? [] : [];
+  if (refIds.length) theirs.push(`Reference pictures: ${refIds.join(', ')}`);
   for (const id of refIds) {
     const ref = refPicture(id);
     if (!ref) { missing.push(id); continue; }
-    images.push({ type: 'text', text: `Reference picture ${id}:` });
+    images.push({ type: 'text', text: `Reference picture ${escapeCreatorText(id)}:` });
     images.push(ref);
   }
-  if (missing.length) text.push(`(Reference picture${missing.length > 1 ? 's' : ''} ${missing.join(', ')} could not be attached.)`);
+  if (missing.length) ours.push(`(Reference picture${missing.length > 1 ? 's' : ''} ${escapeCreatorText(missing.join(', '))} could not be attached.)`);
+
+  if (i.kind === 'resume') {
+    text.push(c.recap
+      ? 'Carry on with the work from the saved files in the project folder.'
+      : 'Credits were added (or the work was interrupted). Go on from where you stopped; your files are as you left them.');
+  } else {
+    const label = i.kind === 'idea' ? "The creator's idea" : i.kind === 'answer' ? "The creator's answer" : "The creator's notes on the video";
+    text.push(`${label}:\n${creatorBlock(theirs.join('\n\n'))}`);
+    text.push(i.wants === 'intermediate'
+      ? 'The creator wants back: an intermediate result first (a plan, a script or a storyboard to look at), not the video yet. End this turn with show_plan (or ask_creator if you must).'
+      : 'The creator wants back: the full video. End this turn with deliver_video (or ask_creator if you cannot go on without an answer).');
+  }
+  if (c.restoredFinal) ours.push('The final rendered before the pause is in renders/final.mp4 and the film has not changed since: deliver it with deliver_video if it is right; do not render it again.');
+  text.push(...ours);
 
   if (c.balanceMicroCredits !== null) {
     const low = c.balanceMicroCredits < c.lowCreditsThresholdMicroCredits;
