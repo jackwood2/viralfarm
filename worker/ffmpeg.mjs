@@ -4,6 +4,7 @@
 // count in place of -crf, because with -crf the chunks joined did not decode to the same frames as the
 // film encoded in one piece (75 of 90 frames differed), and x264's output changed with its thread count.
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
 import { RenderError } from './errors.mjs';
 import { config } from './config.mjs';
@@ -44,14 +45,15 @@ export const gopFor = (fps) => (fps % 2 === 0 ? fps / 2 : fps);
 /**
  * The encoder settings of a segment: everything after the input, before the output name. These are
  * recorded with each segment, and segments with different settings are never joined (REQ-TECH-36).
+ * Frames arrive already drawn at the segment's size (the engine draws at the scale), so nothing is scaled.
+ * -flags +cgop: closed GOPs (no picture refers across a keyframe), which x264 does by default; stated so
+ * the setting is part of the record and cannot silently change.
  */
-export function encodeSettings({ fps, scale, qp, threads }) {
-  const { width, height } = sizeFor(scale);
+export function encodeSettings({ fps, qp, threads }) {
   const g = gopFor(fps);
-  const vf = scale === 1 ? [] : ['-vf', `scale=${width}:${height}:flags=lanczos`];
-  return [...vf, '-c:v', 'libx264', '-preset', 'medium', '-qp', String(qp), '-threads', String(threads),
+  return ['-c:v', 'libx264', '-preset', 'medium', '-qp', String(qp), '-threads', String(threads),
     '-pix_fmt', 'yuv420p', '-profile:v', 'high', '-g', String(g), '-keyint_min', String(g), '-sc_threshold', '0',
-    '-bf', '2', '-b_strategy', '0', '-video_track_timescale', '15360', '-an'];
+    '-bf', '2', '-b_strategy', '0', '-flags', '+cgop', '-video_track_timescale', '15360', '-an'];
 }
 
 /**
@@ -60,7 +62,7 @@ export function encodeSettings({ fps, scale, qp, threads }) {
  */
 export async function encodeFrames({ pattern, first, count, fps, scale, out, qp, threads, single = false }) {
   const c = config();
-  const settings = encodeSettings({ fps, scale, qp: qp ?? c.ENCODE_QP, threads: threads ?? c.ENCODE_THREADS });
+  const settings = encodeSettings({ fps, qp: qp ?? c.ENCODE_QP, threads: threads ?? c.ENCODE_THREADS });
   const input = single ? ['-framerate', String(fps), '-i', pattern] : ['-framerate', String(fps), '-start_number', String(first), '-i', pattern];
   await run('ffmpeg', ['-v', 'error', '-y', ...input, '-frames:v', String(count), ...settings, '-f', 'mp4', out]);
   return settings;
@@ -107,4 +109,52 @@ export function topLevelBoxes(file) {
   } finally {
     fs.closeSync(fd);
   }
+}
+
+/** sha256 of a file's bytes, hex. */
+export function sha256File(file) {
+  const h = crypto.createHash('sha256'), fd = fs.openSync(file, 'r'), buf = Buffer.alloc(1 << 20);
+  try { let n; while ((n = fs.readSync(fd, buf, 0, buf.length, null)) > 0) h.update(buf.subarray(0, n)); } finally { fs.closeSync(fd); }
+  return h.digest('hex');
+}
+
+/**
+ * Decodes the whole file and fails on the first decoding error or warning (ffprobe's frame count does not:
+ * it exits 0 on damaged pictures). Returns the problem text, or '' if the file decodes cleanly.
+ */
+export async function decodeProblems(file) {
+  try {
+    const out = await new Promise((resolve) => {
+      const p = spawn('ffmpeg', ['-v', 'warning', '-xerror', '-i', file, '-f', 'null', '-'], { stdio: ['ignore', 'ignore', 'pipe'] });
+      const err = [];
+      p.stderr.on('data', (d) => err.push(d));
+      p.on('close', (code) => resolve({ code, text: Buffer.concat(err).toString().trim() }));
+      p.on('error', (e) => resolve({ code: -1, text: e.message }));
+    });
+    return out.code === 0 && !out.text ? '' : (out.text || `ffmpeg exit ${out.code}`).slice(0, 600);
+  } catch (e) { return String(e); }
+}
+
+/** How many edit-list boxes (elst) the file's index holds. */
+export function editLists(file) {
+  const moov = topLevelBoxes(file).find((b) => b.type === 'moov');
+  if (!moov) return 0;
+  const fd = fs.openSync(file, 'r');
+  try {
+    const buf = Buffer.alloc(moov.size);
+    fs.readSync(fd, buf, 0, moov.size, moov.offset);
+    let n = 0;
+    const walk = (off, end) => {
+      while (off + 8 <= end) {
+        let size = buf.readUInt32BE(off); const type = buf.toString('latin1', off + 4, off + 8);
+        if (size === 0) size = end - off;
+        if (size < 8 || off + size > end) return;
+        if (type === 'elst') n++;
+        if (['moov', 'trak', 'edts', 'mdia', 'minf', 'stbl'].includes(type)) walk(off + 8, off + size);
+        off += size;
+      }
+    };
+    walk(8, moov.size);
+    return n;
+  } finally { fs.closeSync(fd); }
 }

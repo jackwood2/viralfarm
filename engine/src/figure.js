@@ -29,7 +29,7 @@ export function makeFigure({ lit = '#f6f3ec', shade = '#b7c4e6' } = {}) {
     const kn = new THREE.Group(); kn.position.y = -1.2; hip.add(kn); J['kn' + side] = kn; kn.add(limb(1.25, 0.13));
     const foot = limb(0.26, 0.13); foot.position.y = -1.25; foot.rotation.x = -Math.PI / 2; kn.add(foot);
   }
-  g.userData.J = J; g.userData.body = body;
+  g.userData.J = J; g.userData.body = body; g.userData.isFigure = true;   // things.js holds a person to PERSON_SIZE
   return g;
 }
 

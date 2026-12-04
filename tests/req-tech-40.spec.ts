@@ -2,6 +2,8 @@
 // SYNC_TOLERANCE_MS of the start of that beat's narration, taken from the voiceover's word timings.
 // RTM: for the sample film and its word timings, every beat's first frame is within the tolerance of its
 // narration's start; a film shifted by more fails.
+// Also: word timings that cannot be a voice's are refused, and at every shot a film declares a cut, the picture
+// must really change sharply at that frame (worker/cuts.mjs), so the shot times the check rests on are true.
 import { describe, it, expect, afterAll } from 'vitest';
 import fs from 'node:fs';
 import { syncReport, checkSync, renderFilm, config } from '../worker/index.mjs';
@@ -22,6 +24,8 @@ describe('REQ-TECH-40 the voice is in sync with the beats', () => {
     // rise starts at 2.45 s, so its first frame is frame 74 (2.467 s); "Up" starts at 2.56 s
     expect(r.beats[1]).toMatchObject({ firstFrame: 74, narrationStart: 2.56 });
     for (const b of r.beats) expect(Math.abs(b.offsetMs)).toBeLessThanOrEqual(100);
+    // the landing is a declared cut and the picture cuts there; the rise is declared continuous, so not measured
+    expect(r.cuts!.map((c: any) => [c.shot, c.frame, c.ok])).toEqual([['land', 149, true]]);
   });
 
   it('the same film shifted 0.2 s late fails, naming the beat', async () => {
@@ -46,6 +50,32 @@ describe('REQ-TECH-40 the voice is in sync with the beats', () => {
     expect(checkSync({ shots: [[0, 'x'], [0.85, 'y']], beats: [{ shot: 'y', word: 1 }], words, fps: 30, toleranceMs: 100 }).ok).toBe(false);
     expect(() => checkSync({ shots: [[0, 'x']], beats: [{ shot: 'nope', word: 0 }], words, fps: 30, toleranceMs: 100 })).toThrow(/nope/);
     expect(() => checkSync({ shots: [[0, 'x']], beats: [{ shot: 'x', word: 5 }], words, fps: 30, toleranceMs: 100 })).toThrow(/word 5/);
+  });
+
+  it('word timings out of order, overlapping impossibly, ending before they start, or running past the film are refused', () => {
+    const shots: [number, string][] = [[0, 'x'], [1.0, 'y']];
+    const beats = [{ shot: 'x', word: 0 }, { shot: 'y', word: 1 }];
+    const W = (l: [string, number, number][]) => l.map(([w, s, e]) => ({ w, s, e }));
+    const run = (words: any, end: number | null = 2) => () => checkSync({ shots, beats, words, fps: 30, toleranceMs: 100, end });
+    expect(run(W([['a', 0, 0.2], ['b', 1.0, 1.2], ['c', 0.9, 1.0]]))).toThrow(/out of order: word 2/);
+    expect(run(W([['a', 0, 0.6], ['b', 0.5, 1.2]]))).toThrow(/overlap impossibly/);
+    expect(run(W([['a', 0, 0.6], ['b', 0.57, 1.2]]))).not.toThrow();          // a 30 ms overlap, as aligners round
+    expect(run(W([['a', 0.3, 0.2], ['b', 1.0, 1.2]]))).toThrow(/ends before it starts/);
+    expect(run(W([['a', 0, 0.2], ['b', 1.0, 2.4]]))).toThrow(/past the film's end/);
+    expect(run(W([['a', 0, 0.2], ['b', 1.0, 2.4]]), null)).not.toThrow();     // without the film's length, not judged
+  });
+
+  it('a film whose picture cuts 300 ms after its declared cut is refused before drawing; declared where it cuts, it passes', async () => {
+    const words = [{ w: 'one', s: 0, e: 0.3 }, { w: 'two', s: 0.5, e: 0.8 }, { w: 'three', s: 1.0, e: 1.2 }];
+    const beats = [{ shot: 'one', word: 0 }, { shot: 'two', word: 2 }];
+    const out = tmp.file('late.mp4');
+    const err = await renderFilm({ film: fixtureFilm('cut-late'), draft: true, audio: makeTone(tmp.file('v3.wav'), 1.9), out, beats, words }).catch((e: any) => e);
+    expect(err.code).toBe('sync');
+    expect(err.message).toMatch(/shot "two" is declared to cut at frame 15, but the picture changes by [0-9.]+ there/);
+    expect(fs.existsSync(out)).toBe(false);
+    const honest = await syncReport({ film: '/tests/fixtures/films/cut-late/honest.js', beats, words: words.map((w, i) => (i === 2 ? { ...w, s: 1.3, e: 1.5 } : w)), fps: 30, scale: 0.25 });
+    expect(honest.ok).toBe(true);
+    expect(honest.cuts![0]).toMatchObject({ shot: 'two', frame: 39, ok: true });
   });
 
   it('a render without beats and word timings is refused unless the sync check is explicitly skipped', async () => {

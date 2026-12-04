@@ -25,16 +25,19 @@ describe('REQ-TECH-44 the worker image file pins every version', () => {
     expect(text).not.toMatch(/^#\s*syntax=/m);                       // a syntax line would pull a floating frontend
   });
 
-  it('every system package is installed at an exact version, ffmpeg among them', () => {
+  it('every system package is listed at an exact version, ffmpeg among them, and the build refuses any other', () => {
+    const list = fs.readFileSync(path.join(repoRoot, 'worker/apt-packages.txt'), 'utf8').split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
+    expect(list.length).toBeGreaterThan(5);
+    for (const p of list) expect(p).toMatch(/^[a-z0-9.+-]+=[0-9][^\s]*$/);
+    const names = list.map((p) => p.split('=')[0]);
+    for (const n of ['ffmpeg', 'libx264-164', 'libavcodec60', 'fonts-liberation', 'fontconfig', 'libxcb-shape0', 'libcdio19t64', 'libcdio-cdda2t64', 'libcdio-paranoia2t64', 'libxv1']) expect(names).toContain(n);
+    // the one install line installs the list, after a dry run whose packages must all be in it
     const installs = instructions.filter((l) => /apt-get install/.test(l));
-    expect(installs.length).toBeGreaterThan(0);
-    for (const line of installs) {
-      const after = line.split(/apt-get install/)[1].split(/&&|;/)[0];
-      const pkgs = after.split(/\s+/).filter((w) => w && !w.startsWith('-'));
-      expect(pkgs.length).toBeGreaterThan(0);
-      for (const p of pkgs) expect(p).toMatch(/^[a-z0-9.+-]+=[0-9][^\s]*$/);
-    }
-    expect(text).toMatch(/\bffmpeg=\S+/);
+    expect(installs).toHaveLength(1);
+    expect(installs[0]).toMatch(/apt-get install -s --no-install-recommends \$\(cat \/tmp\/want\)/);
+    expect(installs[0]).toMatch(/comm -23 \/tmp\/would \/tmp\/want/);
+    expect(installs[0]).toMatch(/exit 1/);
+    expect(installs[0]).toMatch(/apt-get install -y --no-install-recommends \$\(cat \/tmp\/want\)/);
   });
 
   it('node packages come from the lock file (npm ci), and the browser is the one the base image carries for the locked Playwright', () => {
@@ -48,7 +51,7 @@ describe('REQ-TECH-44 the worker image file pins every version', () => {
 });
 
 const docker = dockerRunning();
-if (!docker) console.warn('REQ-TECH-44: Docker is not running, so the image is not built and the two-container test is SKIPPED.');
+if (!docker) console.warn('REQ-TECH-44: Docker is not running, so the image is not built and the two Docker tests are SKIPPED.');
 
 function sh(cmd: string, args: string[], timeout: number): Promise<{ code: number | null; out: string; err: string }> {
   return new Promise((resolve) => {
@@ -61,8 +64,8 @@ function sh(cmd: string, args: string[], timeout: number): Promise<{ code: numbe
   });
 }
 
-describe.skipIf(!docker)('REQ-TECH-44 two containers from the image draw an identical frame (needs Docker)', () => {
-  it('builds the image, and two containers draw frame 99 of the sample in software, pixel for pixel the same', async () => {
+describe.skipIf(!docker)('REQ-TECH-44 the image (needs Docker)', () => {
+  it('builds; two containers draw frame 99 of the sample in software, pixel for pixel the same', async () => {
     const build = spawnSync('docker', ['build', '-f', 'worker/Dockerfile', '-t', TAG, '.'], { cwd: repoRoot, encoding: 'utf8', timeout: 1_500_000 });
     expect(build.status, build.stderr.slice(-2000)).toBe(0);
 
@@ -75,7 +78,7 @@ describe.skipIf(!docker)('REQ-TECH-44 two containers from the image draw an iden
       'echo "PNGSIZE $(stat -c%s /tmp/frames/000099.png)"',
       'echo "FFMPEG $(ffmpeg -version | head -1)"',
     ].join('\n');
-    const run = () => sh('docker', ['run', '--rm', '--shm-size=2g', TAG, 'bash', '-c', script], 900_000);
+    const run = () => sh('docker', ['run', '--rm', '--init', '--shm-size=2g', TAG, 'bash', '-c', script], 900_000);
     const [a, b] = await Promise.all([run(), run()]);
     expect(a.code, a.err.slice(-2000)).toBe(0);
     expect(b.code, b.err.slice(-2000)).toBe(0);
@@ -88,17 +91,35 @@ describe.skipIf(!docker)('REQ-TECH-44 two containers from the image draw an iden
     };
     const A = parse(a.out), B = parse(b.out);
     console.log(`REQ-TECH-44: renderer "${A.rec.renderer}"; image "${A.rec.image}"; ${A.ffmpeg}; frame 99 pixels sha256 ${A.pixels}`);
-    // software drawing, really: the browser's own report
     expect(A.rec.renderer).toMatch(/SwiftShader/);
     expect(B.rec.renderer).toBe(A.rec.renderer);
     expect(B.rec.image).toBe(A.rec.image);
-    expect(A.rec.image).toMatch(/^viralfarm-worker /);
-    // the pinned ffmpeg is the one in use
-    const pinned = /\bffmpeg=\d+:([^\s]+)/.exec(text)![1];
+    expect(A.rec.image).toMatch(/^viralfarm-worker \S+ [0-9a-f]{16}$/);
+    const pinned = /^ffmpeg=\d+:(\S+)$/m.exec(fs.readFileSync(path.join(repoRoot, 'worker/apt-packages.txt'), 'utf8'))![1];
     expect(A.ffmpeg).toContain(`ffmpeg version ${pinned}`);
-    // a real picture, not an empty frame, and identical in both containers
     expect(A.pngSize).toBeGreaterThan(200_000);
     expect(A.pixels).toMatch(/^[0-9a-f]{64}$/);
     expect(B.pixels).toBe(A.pixels);
   }, 2_400_000);
+
+  it('the recorded identity is measured: it changes when the browser, the fonts, ffmpeg, the engine or the worker change', async () => {
+    const id = 'node -e "import(\'/app/worker/identity.mjs\').then((m) => console.log(\'ID \' + m.imageIdentity()))"';
+    const script = [
+      'set -e',
+      `${id}`,
+      `${id}`,                                                                       // the same again: stable
+      'B=$(ls -d /ms-playwright/chromium_headless_shell-*/*/ | head -1); f=$(ls $B | grep -m1 headless_shell); printf x >> "$B$f"', `${id}`,
+      'rm -f /usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf', `${id}`,
+      'printf x >> /usr/bin/ffmpeg', `${id}`,
+      'printf "\n" >> /app/engine/src/post.js', `${id}`,
+      'printf "\n" >> /app/worker/render.mjs', `${id}`,
+    ].join('\n');
+    const r = await sh('docker', ['run', '--rm', '--init', TAG, 'bash', '-c', script], 600_000);
+    expect(r.code, r.err.slice(-2000)).toBe(0);
+    const ids = r.out.split('\n').filter((l) => l.startsWith('ID ')).map((l) => l.slice(3));
+    console.log(`REQ-TECH-44 identities: ${ids.join(' | ')}`);
+    expect(ids).toHaveLength(7);
+    expect(ids[1]).toBe(ids[0]);
+    expect(new Set(ids.slice(1)).size).toBe(6);                                     // each change gave a new identity
+  }, 900_000);
 });

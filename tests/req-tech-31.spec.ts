@@ -3,18 +3,26 @@
 // MIN_VIDEO_SECONDS and MAX_VIDEO_SECONDS.
 // RTM: the final file's container, codec, size, frame rate, pixel format and audio codec are as stated, and
 // the index is at the front of the file.
-// The one full-size render in the suite: the whole sample film at 1080 x 1920, 30 fps.
+// Also: no edit lists, a closed GOP, both streams starting at 0 (docs/evidence/platform-upload-limits.md:
+// Meta's Reels "no edit lists ... closed GOP"; YouTube "No Edit Lists", "Closed GOP").
+// The one full-size render in the suite: the whole sample film at 1080 x 1920, 30 fps. The sample is 7 s,
+// shorter than the proposed MIN_VIDEO_SECONDS (15), so this file sets a test value of 5 for it.
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import fs from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { renderFilm, join, config, topLevelBoxes } from '../worker/index.mjs';
-import { SAMPLE, SAMPLE_BEATS, sampleWords, tempDir, makeTone, probeJson } from './helpers/worker-media';
+import { SAMPLE, SAMPLE_BEATS, sampleWords, tempDir, makeTone, probeJson, packets } from './helpers/worker-media';
 
 const tmp = tempDir('tech31');
 afterAll(() => tmp.remove());
 let r: any;
 let voice = '';
 
+const oldMin = process.env.MIN_VIDEO_SECONDS;
+afterAll(() => { if (oldMin === undefined) delete process.env.MIN_VIDEO_SECONDS; else process.env.MIN_VIDEO_SECONDS = oldMin; });
+
 beforeAll(async () => {
+  process.env.MIN_VIDEO_SECONDS = '5';                                  // test value: the sample is 7 s
   voice = makeTone(tmp.file('voice.wav'), 6.6);
   r = await renderFilm({ film: SAMPLE, audio: voice, out: tmp.file('final.mp4'), beats: SAMPLE_BEATS, words: sampleWords(), concurrency: 3, keepSegments: true });
 }, 900_000);
@@ -23,7 +31,7 @@ describe('REQ-TECH-31 the final file', () => {
   it('is one MP4: H.264 High, 1080 x 1920, 30 fps, yuv420p, and one AAC track', () => {
     const j = probeJson(r.file);
     expect(j.format.format_name).toMatch(/mp4/);
-    expect(j.format.tags.major_brand).toBe('isom');
+    expect(j.format.tags.major_brand).toMatch(/^iso[m4]$/);           // iso4: version-1 composition offsets (no edit list)
     const v = j.streams.filter((s: any) => s.codec_type === 'video');
     const a = j.streams.filter((s: any) => s.codec_type === 'audio');
     expect(v).toHaveLength(1);
@@ -40,6 +48,24 @@ describe('REQ-TECH-31 the final file', () => {
     const boxes = topLevelBoxes(r.file).map((b: any) => b.type);
     expect(boxes).toContain('moov');
     expect(boxes.indexOf('moov')).toBeLessThan(boxes.indexOf('mdat'));
+  });
+
+  it('has no edit lists, a closed GOP, and its picture and audio both start at 0 (read with ffprobe)', () => {
+    const trace = execFileSync('sh', ['-c', 'ffprobe -v trace "$1" 2>&1 >/dev/null', 'sh', r.file], { maxBuffer: 64 << 20 }).toString();
+    expect(trace).toMatch(/type:'moov'/);                                  // the trace does list the boxes
+    expect(trace).not.toMatch(/type:'elst'/);
+    expect(trace).not.toMatch(/type:'edts'/);
+    const j = probeJson(r.file);
+    for (const s of j.streams) expect(Number(s.start_time)).toBe(0);
+    // closed GOP: every I picture is a keyframe (IDR), and no picture after a keyframe in decode order is
+    // shown before it (nothing refers back across it)
+    const frames = execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'frame=key_frame,pict_type', '-of', 'csv=p=0', r.file]).toString().trim().split('\n');
+    const iFrames = frames.filter((l) => l.includes('I'));
+    expect(iFrames.length).toBe(Math.ceil(210 / 15));
+    for (const l of iFrames) expect(l.split(',')[0]).toBe('1');
+    const pk = packets(r.file, 'v:0');
+    pk.forEach((p, i) => { if (p.flags.startsWith('K')) for (const q of pk.slice(i + 1)) expect(q.pts).toBeGreaterThanOrEqual(p.pts); });
+    expect(r.record.audioAdvanceSamples).toBe(1024);
   });
 
   it('has a length within MIN_VIDEO_SECONDS and MAX_VIDEO_SECONDS', () => {

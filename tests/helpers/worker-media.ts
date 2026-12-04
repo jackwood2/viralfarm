@@ -33,6 +33,33 @@ export function makeTone(file: string, seconds: number, freq = 440) {
   return file;
 }
 
+/** A synthetic voice with a known onset: silence until `onset` seconds, then a 440 Hz tone, `seconds` long in all. */
+export function makeVoiceWithOnset(file: string, seconds: number, onset: number) {
+  execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', `aevalsrc=if(gte(t\\,${onset})\\,0.5*sin(2*PI*440*(t-${onset}))\\,0):s=48000:d=${seconds}`,
+    '-c:a', 'pcm_s16le', file]);
+  return file;
+}
+
+/** Decoded audio of a file, mono float samples at 48 kHz, from `from` seconds for `dur` seconds (all if omitted). */
+export function audioSamples(file: string, from = 0, dur?: number): Float32Array {
+  const args = ['-v', 'error', '-i', file, '-map', '0:a:0', '-ss', String(from), ...(dur ? ['-t', String(dur)] : []), '-ac', '1', '-ar', '48000', '-f', 'f32le', '-'];
+  const raw = execFileSync('ffmpeg', args, { maxBuffer: 256 << 20 });
+  return new Float32Array(raw.buffer, raw.byteOffset, raw.byteLength / 4);
+}
+
+/** The time (seconds) of the first decoded audio sample louder than `level`. */
+export function onsetOf(file: string, level = 0.1): number {
+  const x = audioSamples(file);
+  const i = x.findIndex((v) => Math.abs(v) > level);
+  return i < 0 ? NaN : i / 48000;
+}
+
+/** Every packet of a stream: { pts, dts, flags } in decode order (stream 'v:0' or 'a:0'). */
+export function packets(file: string, stream: string): { pts: number; dts: number; flags: string }[] {
+  const out = execFileSync('ffprobe', ['-v', 'error', '-select_streams', stream, '-show_entries', 'packet=pts,dts,flags', '-of', 'csv=p=0', file]).toString();
+  return out.trim().split('\n').filter(Boolean).map((l) => { const [pts, dts, flags] = l.split(','); return { pts: Number(pts), dts: Number(dts), flags }; });
+}
+
 /** Per-frame (or, with `copy`, per-packet) MD5s of a file's video stream, from ffmpeg's framemd5. */
 export function frameHashes(file: string, { copy = false, frames }: { copy?: boolean; frames?: number } = {}): string[] {
   const args = ['-v', 'error', '-i', file, '-map', '0:v:0'];

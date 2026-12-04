@@ -17,10 +17,15 @@ import { makeLetters, resetCanvas, INK, YEL, SANS } from './letters.js';
 import { loadWords, makeWords } from './words.js';
 import { box, ball, cyl, placed, withEdges, canvasTex, skyDome, ground, road } from './world.js';
 import { buildings, buildingMaterial, instPlain, car, palm } from './city.js';
-import { makeThings, project, SAFE, MIN_SIZE } from './things.js';
+import { makeThings, project, SAFE, MIN_SIZE, PERSON_SIZE } from './things.js';
 import { checkFilm, checkPose, need, isPos, isNum } from './check.js';
 
 const W = 1080, H = 1920, FPS = 30;
+// The drawing scale (?scale=, 0 < S <= 1): the canvas, the finishing pass and the lettering are drawn at this
+// share of 1080 x 1920. Everything a film sees (E.W, E.H, the things' boxes, SAFE, the lettering's
+// coordinates) stays in 1080 x 1920 units, so the picture's composition does not change with it.
+const S = Number(new URLSearchParams(location.search).get('scale') || 1);
+const PW = Math.round((W * S) / 2) * 2, PH = Math.round((H * S) / 2) * 2;
 
 function fail(e) {
   const msg = String((e && (e.stack || e.message)) || e);
@@ -31,14 +36,17 @@ window.addEventListener('unhandledrejection', (ev) => fail(ev.reason));
 
 async function start() {
   THREE.ColorManagement.enabled = false;
-  const canvas = document.getElementById('c'), o = document.getElementById('o').getContext('2d');
+  need(isNum(S) && S > 0 && S <= 1, 'the page', `?scale= must be a number above 0 and at most 1, not ${S}`);
+  const canvas = document.getElementById('c'), oc = document.getElementById('o'), o = oc.getContext('2d');
+  document.getElementById('stage').style.width = `${PW}px`; document.getElementById('stage').style.height = `${PH}px`;
+  for (const c of [canvas, oc]) { c.width = PW; c.height = PH; c.style.width = `${PW}px`; c.style.height = `${PH}px`; }
   const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, preserveDrawingBuffer: true });
-  renderer.setSize(W, H, false); renderer.outputColorSpace = THREE.LinearSRGBColorSpace; renderer.autoClear = false;
+  renderer.setSize(PW, PH, false); renderer.outputColorSpace = THREE.LinearSRGBColorSpace; renderer.autoClear = false;
   { const gl = renderer.getContext(), ext = gl.getExtension('WEBGL_debug_renderer_info'); window.engineRenderer = ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER); }
-  const post = makePost(renderer, W, H), things = makeThings(W, H), L = makeLetters(o, W, H);
+  const post = makePost(renderer, W, H, PW, PH), things = makeThings(W, H), L = makeLetters(o, W, H, S);
 
   // motion blur: the frame is the average of n pictures spread over the shutter
-  const rtSub = new THREE.WebGLRenderTarget(W, H, { type: THREE.HalfFloatType }), rtAcc = new THREE.WebGLRenderTarget(W, H, { type: THREE.HalfFloatType });
+  const rtSub = new THREE.WebGLRenderTarget(PW, PH, { type: THREE.HalfFloatType }), rtAcc = new THREE.WebGLRenderTarget(PW, PH, { type: THREE.HalfFloatType });
   const qCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1), qScene = new THREE.Scene(), quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2)); qScene.add(quad);
   const vsQ = 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }';
   const accM = new THREE.ShaderMaterial({ uniforms: { t: { value: null }, w: { value: 1 } }, vertexShader: vsQ, fragmentShader: 'uniform sampler2D t; uniform float w; varying vec2 vUv; void main(){ gl_FragColor = vec4(texture2D(t, vUv).rgb * w, 1.0); }', blending: THREE.AdditiveBlending, depthTest: false, depthWrite: false, transparent: true });
@@ -53,7 +61,7 @@ async function start() {
     cam.position.copy(from); cam.up.set(0, 1, 0); cam.lookAt(to); cam.fov = fov; cam.updateProjectionMatrix(); cam.updateMatrixWorld(); return cam; };
 
   const E = {
-    THREE, W, H, FPS, LAYER, MIN_SIZE, camera, look, setLayer, GRADE, KEY, SAFE, ...M,
+    THREE, W, H, FPS, LAYER, MIN_SIZE, PERSON_SIZE, camera, look, setLayer, GRADE, KEY, SAFE, ...M,
     flat, two, edge, plain, glow,
     makeFigure, figure, pose, mixPose, POSES, runPose, walkPose, standOn,
     box, ball, cyl, placed, withEdges, canvasTex, skyDome, ground, road,
@@ -69,6 +77,8 @@ async function start() {
   const F = await mod.build(E);
   checkFilm(F, filmUrl);
   const shots = F.shots.map(([t0, name]) => [t0, name]);
+  // which shots start with a cut (the default) and which the camera moves into without one
+  const shotKinds = Object.fromEntries(F.shots.map(([, name, kind]) => [name, kind || 'cut']));
   await document.fonts.ready;
 
   const shotAt = (t) => { let s = shots[0]; for (const x of shots) if (t >= x[0]) s = x; return s[1]; };
@@ -87,7 +97,7 @@ async function start() {
     need(isNum(t), 'renderAt', `needs { t: seconds }, not t = ${t}`);
     let r = poseAt(t);
     if (!noDraw) {
-      resetCanvas(o); L.boxes.length = 0;
+      resetCanvas(o); o.setTransform(S, 0, 0, S, 0, 0); L.boxes.length = 0;
       const n = Math.max(1, Math.round(r.mb || 1)), shutter = r.shutter ?? 1 / 60, seed = Math.floor(t * FPS) * 0.37;
       if (n === 1) post.render(r.scene, r.camera, { ...r, seed }, null);
       else {
@@ -105,7 +115,7 @@ async function start() {
     window.things = seen;
     return { t, shot: shotAt(t), drawn: !noDraw, things: seen, letters: noDraw ? [] : L.boxes.map((b) => ({ ...b })), offLayer: offLayer(r.scene), ...(r.info || {}) };
   };
-  window.filmEnd = F.end; window.shotTimes = shots;
+  window.filmEnd = F.end; window.shotTimes = shots; window.shotKinds = shotKinds; window.engineScale = S;
   window.renderAt({ t: 0 });
   window.ready = true;
 }

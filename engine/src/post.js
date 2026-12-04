@@ -19,10 +19,12 @@ export function setLayer(obj, n) { obj.traverse((o) => o.layers.set(n)); return 
  */
 export const GRADE = Object.freeze({ sat: 1.25, con: 1.1, vig: 0.3, grain: 0.028, glow: 0.4, tint: '#2a22a0', tintAmt: 0, dim: 1, lift: 0, gLo: '#000000', gHi: '#ffffff', gAmt: 0 });
 
-export function makePost(renderer, W, H) {
-  const rt = (w = W, h = H, samples = 4) => new THREE.WebGLRenderTarget(w, h, { samples, depthBuffer: true, type: THREE.HalfFloatType });
+// W, H: the frame in 1080 x 1920 units, in which blur sizes are given; PW, PH: the pixels actually drawn (the
+// drawing scale). Blur offsets are fractions of the frame, so a smaller drawing blurs the same share of it.
+export function makePost(renderer, W, H, PW = W, PH = H) {
+  const rt = (w = PW, h = PH, samples = 4) => new THREE.WebGLRenderTarget(w, h, { samples, depthBuffer: true, type: THREE.HalfFloatType });
   const bg = rt(), mid = rt(), fg = rt(), you = rt();
-  const h2 = () => rt(W / 2, H / 2, 0), h4 = () => rt(W / 4, H / 4, 0);
+  const h2 = () => rt(Math.round(PW / 2), Math.round(PH / 2), 0), h4 = () => rt(Math.round(PW / 4), Math.round(PH / 4), 0);
   const m1 = h2(), m2 = h2(), a = h2(), b = h2(), c = h2(), d = h2(), e = h4(), f = h4();
   const cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1), quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2)), scene = new THREE.Scene(); scene.add(quad);
   const vs = `varying vec2 uv_; void main(){ uv_ = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`;

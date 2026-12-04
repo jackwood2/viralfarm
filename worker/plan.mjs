@@ -21,6 +21,8 @@ import { render, parseArgs, runCommand } from './render.mjs';
 import { join } from './join.mjs';
 import { gopFor } from './ffmpeg.mjs';
 import { checkSync, describeSyncFailures } from './sync.mjs';
+import { measureCuts, assertCuts } from './cuts.mjs';
+import { still } from '../engine/tools/page.mjs';
 
 /** How many frames a film of `end` seconds has at `fps`: enough that the picture is never shorter than the film. */
 export const filmFrames = (end, fps) => Math.ceil(end * fps - 1e-6);
@@ -45,7 +47,7 @@ export function plan({ frames, chunkFrames, fps = config().FINAL_FPS }) {
 export async function filmInfo({ film, mode, timeout = config().PAGE_READY_TIMEOUT }) {
   const p = await openFilm({ film, mode, timeout });
   try {
-    return { end: p.end, shots: p.shots, renderer: p.renderer, browser: p.browserVersion };
+    return { end: p.end, shots: p.shots, kinds: p.kinds, renderer: p.renderer, browser: p.browserVersion };
   } finally {
     await p.close();
   }
@@ -86,12 +88,22 @@ export async function renderFilm(opts = {}) {
   if (!audio || ![].concat(audio).length) throw new RenderError('audio', 'renderFilm needs the voiceover (audio)');
   if (!skipSync && (!beats || !words)) throw new RenderError('bad-input', 'renderFilm needs the film\'s beats and the voiceover\'s word timings for the sync check (REQ-TECH-40); pass skipSync: true only to render without it');
 
-  // 1. the film's length and shots; the sync check before anything is drawn
-  const info = await filmInfo({ film, mode, timeout: pageReadyTimeout });
-  let sync = null;
-  if (!skipSync) {
-    sync = checkSync({ shots: info.shots, beats, words, fps, toleranceMs: c.SYNC_TOLERANCE_MS });
-    if (!sync.ok) throw new RenderError('sync', `the voice is out of sync with the picture: ${describeSyncFailures(sync)}`, sync);
+  // 1. before anything is drawn: the film's length and shots; the word timings (in order, inside the film);
+  //    the sync check on the declared shot times; the picture at every declared cut; the length bounds
+  const fp = await openFilm({ film, mode, timeout: pageReadyTimeout, scale });
+  let sync = null, cuts = [];
+  const info = { end: fp.end, shots: fp.shots };
+  try {
+    if (!skipSync) {
+      sync = checkSync({ shots: fp.shots, beats, words, fps, toleranceMs: c.SYNC_TOLERANCE_MS, end: fp.end });
+      if (!sync.ok) throw new RenderError('sync', `the voice is out of sync with the picture: ${describeSyncFailures(sync)}`, sync);
+      const draw = async (n) => { await fp.page.evaluate((t) => { window.renderAt({ t }); }, n / fps); fp.check(); return still(fp.page); };
+      cuts = await measureCuts({ p: fp, fps, minChange: c.CUT_MIN_CHANGE, ratio: c.CUT_RATIO, draw });
+      assertCuts(cuts, { minChange: c.CUT_MIN_CHANGE, ratio: c.CUT_RATIO });
+      sync.cuts = cuts;
+    }
+  } finally {
+    await fp.close();
   }
   const frames = filmFrames(info.end, fps);
   const seconds = frames / fps;

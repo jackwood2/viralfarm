@@ -3,7 +3,7 @@
 // 1. It loads (the contract and word timings are validated by the page).
 // 2. Every 0.25 s: nothing visible off the engine's layers; each named thing listed in --things (default:
 //    every marked thing) that is in view is whole (frac >= 0.9), inside the safe area and at least
-//    MIN_SIZE px on its longer side.
+//    MIN_SIZE px on its longer side (PERSON_SIZE for a figure from E.figure).
 // 3. A frame depends only on t: four times spread over the film, each drawn first by a fresh page,
 //    are compared pixel for pixel with the same times drawn after the whole film.
 // Exit code 1 if anything fails.
@@ -26,7 +26,7 @@ try {
     if (r.offLayer.length) fault(`t=${t.toFixed(2)} not on a layer (never drawn): ${r.offLayer.join(', ')}`);
     for (const x of r.things) {
       if (names && !names.includes(x.name)) continue;
-      if (!x.ok) fault(`t=${t.toFixed(2)} ${r.shot}: "${x.name}" frac ${x.frac}, box ${JSON.stringify(x.box)}, size ${x.size}px${x.safe ? '' : ', outside SAFE'}${x.big ? '' : ', too small'}`);
+      if (!x.ok) fault(`t=${t.toFixed(2)} ${r.shot}: "${x.name}" frac ${x.frac}, box ${JSON.stringify(x.box)}, size ${x.size}px${x.safe ? '' : ', outside SAFE'}${x.big ? '' : `, too small (needs ${x.min}px)`}`);
     }
   }
   const times = [0.05, 0.35, 0.65, 0.95].map((k) => +(k * end).toFixed(3)), fresh = [];

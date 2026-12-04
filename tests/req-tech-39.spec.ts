@@ -2,12 +2,18 @@
 // size happens once, after the check passes.
 // RTM: a draft render of the sample film has the draft size and frame rate and the same length in seconds
 // as the final.
+// The draft is drawn at the smaller size (the engine's scale option), not drawn full and shrunk, so it costs
+// less drawing; here also: at the draft scale a frame still depends only on its time, and the picture keeps
+// the full-size composition. The second half of the row (the check stage, then one final render) belongs to the
+// job pipeline and REQ-PROD-55 and is not tested here.
 import { describe, it, expect, afterAll } from 'vitest';
-import { renderFilm, filmInfo, filmFrames, config } from '../worker/index.mjs';
+import { renderFilm, filmInfo, filmFrames, config, blocks, change } from '../worker/index.mjs';
+import { openPage, still, diffPngs } from '../engine/tools/page.mjs';
 import { SAMPLE, SAMPLE_BEATS, sampleWords, tempDir, makeTone, probeJson } from './helpers/worker-media';
 
 const tmp = tempDir('tech39');
 afterAll(() => tmp.remove());
+const at = (p: any, t: number) => p.page.evaluate((t: number) => (window as any).renderAt({ t }), t);
 
 describe('REQ-TECH-39 the draft render', () => {
   it('has the draft size and rate and the final\'s length in seconds', async () => {
@@ -16,7 +22,8 @@ describe('REQ-TECH-39 the draft render', () => {
     expect(DRAFT_FPS).toBeLessThan(30);
     const info = await filmInfo({ film: SAMPLE });
     const finalSeconds = filmFrames(info.end, 30) / 30;
-    const r = await renderFilm({ film: SAMPLE, draft: true, audio: makeTone(tmp.file('v.wav'), 6.6), out: tmp.file('draft.mp4'), beats: SAMPLE_BEATS, words: sampleWords(), concurrency: 2 });
+    // the sample is 7 s, under the proposed MIN_VIDEO_SECONDS (15): a test value of 5 here
+    const r = await renderFilm({ film: SAMPLE, draft: true, audio: makeTone(tmp.file('v.wav'), 6.6), out: tmp.file('draft.mp4'), beats: SAMPLE_BEATS, words: sampleWords(), concurrency: 2, lengthBounds: { min: 5, max: 90 } });
     const v = probeJson(r.file).streams.find((s: any) => s.codec_type === 'video');
     expect([v.width, v.height]).toEqual([Math.round(1080 * DRAFT_SCALE / 2) * 2, Math.round(1920 * DRAFT_SCALE / 2) * 2]);
     expect(v.r_frame_rate).toBe(`${DRAFT_FPS}/1`);
@@ -25,6 +32,32 @@ describe('REQ-TECH-39 the draft render', () => {
     // the same command: every segment is a render() segment with the draft's scale and rate
     expect(r.segmentRecords.length).toBeGreaterThan(1);
     for (const s of r.segmentRecords) expect(s).toMatchObject({ kind: 'segment', scale: DRAFT_SCALE, fps: DRAFT_FPS });
+  });
+
+  it('is drawn at the draft size: frames still depend only on their time, and the composition is the full-size one', async () => {
+    const { DRAFT_SCALE } = config();
+    const times = [0.6, 3.3, 6.4];
+    const fresh: Buffer[] = [];
+    for (const t of times) { const q = await openPage({ film: SAMPLE, scale: DRAFT_SCALE }); try { await at(q, t); fresh.push(await still(q.page)); } finally { await q.close(); } }
+    const d = await openPage({ film: SAMPLE, scale: DRAFT_SCALE }), f = await openPage({ film: SAMPLE });
+    try {
+      expect(d.page.viewportSize()).toEqual({ width: 540 * DRAFT_SCALE * 2, height: 960 * DRAFT_SCALE * 2 });
+      for (let t = 7; t >= 0; t -= 0.25) await at(d, t);
+      for (let i = 0; i < times.length; i++) {
+        const rd = await at(d, times[i]);
+        const small = await still(d.page);
+        expect((await diffPngs(d.page, fresh[i], small)).differing).toBe(0);           // time alone decides the frame
+        const rf = await at(f, times[i]);
+        const big = await still(f.page);
+        // the same composition: lettering and named things in the same places (1080 x 1920 units), and the
+        // same picture at the scale of 54 x 96 blocks
+        expect(rd.letters.map((x: any) => x.box)).toEqual(rf.letters.map((x: any) => x.box));
+        expect(rd.things.map((x: any) => x.box)).toEqual(rf.things.map((x: any) => x.box));
+        const c = change(await blocks(d.page, small), await blocks(d.page, big));
+        console.log(`draft vs full at t=${times[i]}: mean block difference ${c.toFixed(2)} of 255`);
+        expect(c).toBeLessThan(4);
+      }
+    } finally { await d.close(); await f.close(); }
   });
 
   it('DRAFT_SCALE and DRAFT_FPS are read from the environment', () => {

@@ -10,7 +10,9 @@ export const INK = '#0b0a10', YEL = '#ffd60a';
 // Helvetica on a Mac; Arial or its metric twin Liberation Sans on Linux; any sans-serif as the last resort.
 export const SANS = '"Helvetica Neue", Helvetica, Arial, "Liberation Sans", "Nimbus Sans", sans-serif';
 
-export function makeLetters(o, W = 1080, H = 1920) {
+// S: the drawing scale. The driver scales the canvas's transform by S, so lettering is placed in 1080 x 1920
+// units; shadows are not transformed by the canvas, so their sizes are scaled here.
+export function makeLetters(o, W = 1080, H = 1920, S = 1) {
   const boxes = [];
   const note = (kind, text, x0, y0, x1, y1) => boxes.push({ kind, text, box: [x0, y0, x1, y1].map(Math.round) });
 
@@ -19,7 +21,7 @@ export function makeLetters(o, W = 1080, H = 1920) {
     o.save();
     o.font = `800 ${size}px ${SANS}`; o.textAlign = align; o.textBaseline = 'alphabetic'; o.letterSpacing = `${size * spacing}px`; o.lineJoin = 'round'; o.miterLimit = 2;
     const w = o.measureText(s).width, x0 = align === 'center' ? x - w / 2 : align === 'right' ? x - w : x;
-    o.shadowColor = 'rgba(0,0,0,0.35)'; o.shadowBlur = size * 0.18; o.shadowOffsetY = size * 0.05; o.strokeStyle = INK; o.lineWidth = size * 0.16; o.strokeText(s, x, y);
+    o.shadowColor = 'rgba(0,0,0,0.35)'; o.shadowBlur = size * 0.18 * S; o.shadowOffsetY = size * 0.05 * S; o.strokeStyle = INK; o.lineWidth = size * 0.16; o.strokeText(s, x, y);
     o.shadowColor = 'transparent'; o.fillStyle = col; o.fillText(s, x, y);
     o.restore();
     note(kind, s, x0, y - size * 0.78, x0 + w, y + size * 0.12);

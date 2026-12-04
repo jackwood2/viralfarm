@@ -47,9 +47,17 @@ background, foreground and middle layers; defaults 5, 20, 0), `grade` (this fram
 (anything you want reported back). The page checks all of this when it loads and stops with a message
 saying what is wrong and what the right shape is.
 
-Check a film: `node engine/tools/still.mjs --film /<folder>/film.js 0.5 3.0` writes stills to
-`out/stills/`; `node engine/tools/check.mjs --film /<folder>/film.js --things "you,the car"` checks the
-named things' framing and that frames do not depend on order.
+**A shot starts with a cut unless you say otherwise.** The render checks the picture: at each shot's start
+it must change sharply (a new angle, a new place), and not on the frames just before or after. A shot the
+camera moves into without a cut is written `[T2, 'rise', 'continuous']`. The film may load files only from
+its own folder (`words.json`, …) and the engine; anything else stops the render.
+
+Check a film: `node engine/tools/still.mjs --film /<folder>/film.js --out out/<name> 0.5 3.0` writes stills
+(only at the times you give: the default folder `out/stills/` is shared, so name your own);
+`node engine/tools/check.mjs --film /<folder>/film.js --things "you,the car"` checks the named things'
+framing every 0.25 s (`--step 0.1` for finer) and that frames do not depend on order. Stills show four
+moments; check sees forty in ten seconds, so it finds the framing slips between your stills. Run it before
+you call a film done.
 
 ## What makes a short hold attention
 
@@ -66,8 +74,9 @@ named things' framing and that frames do not depend on order.
    inside the frame), `box`, `size` (longer side in px), `safe`, `big` and `ok` (all three good). The safe
    area `E.SAFE` is x 90 to 950, y 360 to 1330: below the hook and readout band (top 345 px), above the
    caption band (from 1340) and the bottom fifth, clear of the platforms' buttons on the right. A thing
-   must be at least `E.MIN_SIZE` = 120 px on its longer side; a person the shot is about should be a
-   fifth of the frame's height (about 380 px) or more.
+   must be at least `E.MIN_SIZE` = 120 px on its longer side, and a person (`E.figure`) at least
+   `E.PERSON_SIZE` = 240 px (an eighth of the height); both are checked. When the shot is about the person
+   alone, frame them at about a fifth of the height (380 px) or more: that is advice, not checked.
 6. **Every change the words name happens on the subject as it is said**: cue it with `words.at('car')`.
 7. **The biggest picture comes early**; the last shot is the biggest event, not the hero after it.
 8. **One readout** counting live while it changes. **Colour that pops**: saturated walls and sky.
@@ -77,6 +86,13 @@ named things' framing and that frames do not depend on order.
 **Camera.** `E.camera(fov = 40, near = 0.1, far = 5000)` makes it; `E.look(cam, from, to, fov)` places
 it at point `from`, aims it at point `to` (both `E.V(x, y, z)`) and sets the field of view. Call
 `E.look` in every `pose(t)`. A tall frame is narrow: at 40° it is about 23° wide, so aim at the subject.
+
+*Framing arithmetic* (fov 40°): at distance d metres the frame shows 0.73 d m of height and 0.41 d m of
+width. A 1.8 m person is 1.8 / (0.73 d) × 1920 px tall: 380 px at 12.5 m, 240 px at 20 m. A 4.6 m car
+side-on fills the safe area's width (860 px) at about 14 m; a person beside it is then about 340 px. Halve
+the distance and everything doubles; a wider fov shrinks it. *Aim below the subject*: the safe area's
+centre is y 845, about 115 px above the frame's centre, so to put a subject there aim the camera at a point
+about 0.06 × 0.73 d m below it (0.6 m at 14 m).
 
 **Sky and ground.** `E.skyDome(stops)`: each stop is `[elevation, colour]`, elevation from -1 (straight
 down) through 0 (the horizon) to 1 (straight up), in rising order, at least two. Avoid going from blue to
@@ -109,7 +125,13 @@ shares its layer. `renderAt().offLayer` lists what you forgot.
 `E.pose(fig, pose)` with a pose from `E.POSES` (stand, startled, lookUp, crouch, leap, float, flung, land,
 pleased, shrug, reach, recoil), a blend `E.mixPose(a, b, k)`, or `E.runPose(distance / 2.4)` /
 `E.walkPose(distance / 1.5)`. A pose is `{ lean, tilt, head, turn, sway, drop, armL, armR, legL, legR }`,
-angles in degrees, each limb `[forward, out, bend]`. `E.standOn(fig, E.V(x, surfaceY, z), yaw, pose)`
+angles in degrees: `lean` bends the body forward at the waist (negative: back), `sway` bends it sideways,
+`head` nods (negative looks up), `turn` turns the head, `tilt` tilts it to the side, `drop` lowers the hips
+(in head widths; the figure is 5 tall); each limb is `[forward, out, bend]`: swing towards the front, swing
+away from the body, bend at the elbow or knee. A pose sets every joint; to adjust one, copy and change it
+(`{ ...E.runPose(ph), lean: 30 }`; `runPose(ph, { lean })` takes it as an option) or blend two with
+`mixPose`. Forward lean and leg swing happen in the figure's own side view: seen head-on a run reads as a
+walk and a lean is invisible, so film a run from the side or three-quarters. `E.standOn(fig, E.V(x, surfaceY, z), yaw, pose)`
 puts its lowest point on a surface: use it for feet on a floor, roof or car.
 
 **Time and easing.** `E.seg(t, a, b)` is 0 before a, 1 after b, smooth between; `E.lin` the same,
@@ -139,6 +161,9 @@ Frames are drawn in any order, in several browsers at once. In `pose` and `lette
 ## What is expensive
 
 In the render container frames are drawn in software: a heavy frame with motion blur took about 12 s on
-two cores, against under a second on a graphics card. Cost grows with `mb` (it multiplies the whole frame:
-use it only on fast moves), blur passes (`bgBlur`, `fgBlur`, `midBlur`), large surfaces close to the
+two cores, against under a second on a graphics card. **Motion blur**: `mb` sub-frames are spread over
+`shutter` seconds and averaged; each is a whole extra drawing, so `mb: 6` costs six frames. Too few for the
+motion and you see separate ghost copies (`mb: 3` on a fast pass did): keep the movement between
+sub-frames under about 15 px, i.e. `mb` ≈ on-screen pixels moved in `shutter` ÷ 15, usually 6 to 8 with
+`shutter: 1/60` on a fast move, and `mb: 1` on anything slow. Cost also grows with blur passes (`bgBlur`, `fgBlur`, `midBlur`), large surfaces close to the
 camera, and many separate meshes (use `E.buildings` / `E.instPlain`). Lettering is cheap.

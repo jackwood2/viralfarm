@@ -11,7 +11,7 @@ export const isColour = (c) => (typeof c === 'string' && c.length > 0) || (typeo
 /** A short, readable picture of a value for an error message. */
 export function show(x) { if (x && x.isMaterial) return `a material (${x.type})`; if (x && x.isObject3D) return `a ${x.type}`; try { const s = JSON.stringify(x, (k, v) => (v && v.isObject3D ? `[${v.type}]` : v && v.isMaterial ? `[${v.type}]` : typeof v === 'function' ? '[function]' : v)); return s === undefined ? String(x) : s.length > 120 ? s.slice(0, 117) + '...' : s; } catch { return String(x); } }
 
-const SHAPE = 'build(E) must return { end: seconds, shots: [[0, "first"], [2.4, "second"], ...], pose(t) { ... return { scene, camera } }, letter(t, L) { ... } (optional) }';
+const SHAPE = 'build(E) must return { end: seconds, shots: [[0, "first"], [2.4, "second"], [4.9, "third", "continuous"], ...], pose(t) { ... return { scene, camera } }, letter(t, L) { ... } (optional) }';
 
 /** Validates what a film's build() returned; throws a message naming the fault and the right shape. */
 export function checkFilm(F, url) {
@@ -21,7 +21,8 @@ export function checkFilm(F, url) {
   need(Array.isArray(F.shots) && F.shots.length > 0, w, `shots must be a non-empty list of [start time, name] pairs, not ${show(F.shots)}. ${SHAPE}`);
   const names = new Set();
   F.shots.forEach((s, i) => {
-    need(Array.isArray(s) && s.length === 2, w, `shots[${i}] is ${show(s)}; each shot is [start time in seconds, name], e.g. [2.4, "rise"] (a shot ends where the next starts)`);
+    need(Array.isArray(s) && (s.length === 2 || s.length === 3), w, `shots[${i}] is ${show(s)}; each shot is [start time in seconds, name], e.g. [2.4, "rise"] (a shot ends where the next starts), or [2.4, "rise", "continuous"] for a shot the camera moves into without a cut`);
+    need(s.length === 2 || s[2] === 'cut' || s[2] === 'continuous', w, `shots[${i}]'s third item is ${show(s[2])}; it is "cut" (the default: the picture changes sharply at the shot's start) or "continuous" (no cut: the camera moves on into the shot)`);
     need(isNum(s[0]) && s[0] >= 0 && s[0] < F.end, w, `shots[${i}] starts at ${show(s[0])}; a start is a number from 0 up to (not including) end = ${F.end}`);
     need(typeof s[1] === 'string' && s[1].trim().length > 0, w, `shots[${i}]'s name is ${show(s[1])}; the second item is the shot's name as text, e.g. [${s[0]}, "rise"], not its end time`);
     need(!names.has(s[1]), w, `two shots are named "${s[1]}"; names must differ`);

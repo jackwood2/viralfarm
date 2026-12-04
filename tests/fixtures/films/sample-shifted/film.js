@@ -9,7 +9,7 @@ export async function build(E) {
   const back = (t) => Math.max(0, t - SHIFT);
   return {
     end: f.end + SHIFT,
-    shots: f.shots.map(([t, name]) => [t === 0 ? 0 : t + SHIFT, name]),
+    shots: f.shots.map(([t, name, ...kind]) => [t === 0 ? 0 : t + SHIFT, name, ...kind]),
     pose: (t) => f.pose(back(t)),
     letter: f.letter ? (t, L) => f.letter(back(t), L) : undefined,
   };

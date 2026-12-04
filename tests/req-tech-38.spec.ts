@@ -3,6 +3,8 @@
 // RTM: a film that fetches an outside address fails the render and names the address.
 import { describe, it, expect, afterAll } from 'vitest';
 import fs from 'node:fs';
+import net from 'node:net';
+import { openPage } from '../engine/tools/page.mjs';
 import { render } from '../worker/index.mjs';
 import { SAMPLE, fixtureFilm, tempDir } from './helpers/worker-media';
 
@@ -23,6 +25,34 @@ describe('REQ-TECH-38 no requests outside the job folder and the engine', () => 
     const err = await render({ film: fixtureFilm('reads-outside-folder'), first: 0, count: 2, scale: 0.25, out: tmp.file('l.mp4') }).catch((e: any) => e);
     expect(err.code).toBe('outside-request');
     expect(err.message).toMatch(/\/package\.json/);
+  });
+
+  it('a film that opens a WebSocket to another address fails the render, and nothing reaches that address', async () => {
+    const got: string[] = [];
+    const server = net.createServer((sock) => { sock.once('data', (d) => got.push(d.toString('latin1').split('\r\n')[0])); sock.on('error', () => {}); setTimeout(() => sock.destroy(), 200); });
+    await new Promise<void>((r) => server.listen(47401, '127.0.0.1', () => r()));
+    try {
+      const out = tmp.file('ws.mp4');
+      const err = await render({ film: fixtureFilm('websocket-outside'), first: 0, count: 2, scale: 0.25, out }).catch((e: any) => e);
+      expect(err).toBeInstanceOf(Error);
+      expect(err.code).toBe('outside-request');
+      expect(err.message).toContain('ws://127.0.0.1:47401/leak');
+      expect(got).toEqual([]);
+      expect(fs.existsSync(out)).toBe(false);
+    } finally { await new Promise<void>((r) => server.close(() => r())); }
+  });
+
+  it('the engine\'s own page opener is fenced by default: its server serves nothing outside the engine, three.js and the film\'s folder', async () => {
+    const p = await openPage({ film: SAMPLE });
+    try {
+      const status = async (u: string) => (await fetch(p.base + u)).status;
+      expect(await status('/engine/films/sample/words.json')).toBe(200);
+      expect(await status('/node_modules/three/package.json')).toBe(200);
+      expect(await status('/package.json')).toBe(404);
+      expect(await status('/docs/REQUIREMENTS.md')).toBe(404);
+      expect(await status('/engine/..%2fpackage.json')).toBe(404);
+      expect(await status('/node_modules/playwright-core/package.json')).toBe(404);
+    } finally { await p.close(); }
   });
 
   it('the sample film, which loads only the engine, three.js and its own folder, renders and records what it loaded', async () => {

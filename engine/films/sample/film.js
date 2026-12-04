@@ -74,5 +74,6 @@ export async function build(E) {
     L.caption(t, words, { yellow: YELLOW });
   }
 
-  return { end: END, shots: [[0, 'hook'], [T_RISE, 'rise'], [T_LAND, 'land']], pose, letter };
+  // the rise is the camera moving on without a cut; the landing is a cut to the street
+  return { end: END, shots: [[0, 'hook'], [T_RISE, 'rise', 'continuous'], [T_LAND, 'land']], pose, letter };
 }

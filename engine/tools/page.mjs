@@ -20,18 +20,41 @@ export const W = 1080, H = 1920;
 // engine/src/things.js.
 export const SAFE = { x0: 90, y0: 360, x1: 950, y1: 1330 };
 
-/** The repository root: the server serves it, so the page can load /node_modules/three. */
+/** The repository root: the server serves the parts of it a film needs (the engine, three.js, the film's folder). */
 export const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.json': 'application/json', '.png': 'image/png', '.jpg': 'image/jpeg', '.glb': 'model/gltf-binary', '.hdr': 'application/octet-stream', '.woff2': 'font/woff2' };
 
-/** A static file server over `root` on a free local port. Paths outside root are refused. */
-export async function serve(root = repoRoot) {
+/** The frame's size in pixels when drawn at `scale` (1 = 1080 x 1920), rounded to even numbers. */
+export function framePixels(scale = 1) {
+  if (!(typeof scale === 'number' && scale > 0 && scale <= 1)) throw new Error(`scale must be a number above 0 and at most 1, not ${scale}`);
+  return { width: Math.round((W * scale) / 2) * 2, height: Math.round((H * scale) / 2) * 2 };
+}
+
+/** The URL paths a film's page may load: the engine, three.js, and the film's own folder (its URL path's folder). */
+export function filmPrefixes(film) {
+  const p = String(film).split('?')[0];
+  if (!p.startsWith('/') || p.split('/').includes('..')) throw new Error(`film must be a module path under the repository root, such as /engine/films/sample/film.js, not ${film}`);
+  return ['/engine/', '/node_modules/three/', path.posix.dirname(p) + '/'];
+}
+
+const decoded = (p) => { try { return decodeURIComponent(p); } catch { return null; } };
+/** True if a URL path is inside one of the prefixes, with no way of climbing out of it. */
+export function pathAllowed(pathname, prefixes) {
+  const p = decoded(pathname);
+  return p !== null && !p.includes('\\') && !p.split('/').includes('..') && prefixes.some((x) => p.startsWith(x));
+}
+
+/**
+ * A static file server over `root` on a free local port. Only paths under `prefixes` are served (null: the
+ * whole root); anything else, and anything resolving outside root, is answered 404.
+ */
+export async function serve(root = repoRoot, prefixes = null) {
   const base = path.resolve(root);
   const server = http.createServer((req, res) => {
-    const rel = decodeURIComponent((req.url || '/').split('?')[0]);
-    const file = path.resolve(base, '.' + rel);
-    if (!file.startsWith(base + path.sep) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) { res.writeHead(404); res.end(); return; }
+    const rel = decoded((req.url || '/').split('?')[0]);
+    const file = rel === null ? '' : path.resolve(base, '.' + rel);
+    if (rel === null || (prefixes && !pathAllowed((req.url || '/').split('?')[0], prefixes)) || !file.startsWith(base + path.sep) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) { res.writeHead(404); res.end(); return; }
     res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-store' });
     fs.createReadStream(file).pipe(res);
   });
@@ -56,12 +79,24 @@ export function launchOptions(mode = process.env.ENGINE_BROWSER || 'chrome') {
  * Opens `/engine/index.html?film=<film>` and waits until the page says it is ready.
  * Fails at once, with the page's own message, if the page reports an error, throws, or asks for a file
  * the server does not have; fails after `timeout` ms if it simply never becomes ready.
- * `onPage(page, base)`, if given, runs after the page is made and before it loads anything (the render
- * pipeline, worker/, uses it to refuse requests outside the job's folder and the engine).
- * Returns { page, browser, base, renderer, requests, failed, close }.
+ *
+ * The fence (on unless `fence: false`; REQ-TECH-38): the page may load only the engine, three.js and the
+ * film's own folder, from the local server, which serves nothing else. Every other request (pages, workers,
+ * fetch, beacons, EventSource) is refused before it leaves the browser; every WebSocket is refused (the
+ * local server speaks none); service workers are blocked. A refusal before the page is ready fails the
+ * open; after it, the address is added to `blocked` for the caller to check. Not covered: WebRTC (peer
+ * connections and their STUN/TURN traffic do not pass through the browser tool's interception); the
+ * worker container's lack of any network (REQ-TECH-43) is what closes that.
+ *
+ * `scale` (0 < scale <= 1) draws the frame at that share of 1080 x 1920: the canvas, the finishing pass and
+ * the lettering are all drawn smaller, the composition is the same (engine/README.md).
+ * `onPage(page, base)`, if given, runs after the page is made and before it loads anything.
+ * Returns { page, browser, base, renderer, requests, failed, blocked, scale, width, height, close }.
  */
-export async function openPage({ film = '/engine/films/sample/film.js', root = repoRoot, mode, timeout = 60_000, log = null, onPage = null } = {}) {
-  const { server, base } = await serve(root);
+export async function openPage({ film = '/engine/films/sample/film.js', root = repoRoot, mode, timeout = 60_000, log = null, onPage = null, fence = true, scale = 1 } = {}) {
+  const { width, height } = framePixels(scale);
+  const prefixes = fence ? filmPrefixes(film) : null;
+  const { server, base } = await serve(root, prefixes);
   let browser;
   try {
     browser = await chromium.launch(launchOptions(mode));
@@ -73,12 +108,28 @@ export async function openPage({ film = '/engine/films/sample/film.js', root = r
     await Promise.race([browser.close(), new Promise((r) => setTimeout(r, 5000))]).catch(() => {});
     server.close();
   };
+  const requests = [], failed = [], blocked = [];
   try {
-    const page = await browser.newPage({ viewport: { width: W, height: H }, deviceScaleFactor: 1 });
-    const requests = [], failed = [];
+    const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 1, serviceWorkers: fence ? 'block' : 'allow' });
     let reject;
     const broken = new Promise((_, r) => { reject = r; });
     broken.catch(() => {});
+    const outside = (url) => {
+      blocked.push(url);
+      reject(Object.assign(new Error(`the film asked for ${url}, which is outside the film's folder and the engine (allowed: ${prefixes.join(', ')} on ${base})`), { blocked }));
+    };
+    if (fence) {
+      const ctx = page.context();
+      await ctx.route('**/*', (route) => {
+        const url = route.request().url();
+        let ok = false;
+        try { const u = new URL(url); ok = u.origin === base && pathAllowed(u.pathname, prefixes); } catch { ok = false; }
+        if (ok) return route.continue();
+        outside(url);
+        return route.abort('blockedbyclient');
+      });
+      await ctx.routeWebSocket(() => true, (ws) => { outside(ws.url()); ws.close({ code: 1008, reason: 'refused by the render fence' }); });
+    }
     page.on('request', (req) => requests.push(req.url()));
     page.on('requestfailed', (req) => { failed.push(req.url()); reject(new Error(`the page could not load ${req.url()}: ${req.failure()?.errorText}`)); });
     page.on('response', (res) => { if (res.status() >= 400) { failed.push(res.url()); reject(new Error(`the page asked for a file the server does not have: ${res.url()} (${res.status()})`)); } });
@@ -88,24 +139,26 @@ export async function openPage({ film = '/engine/films/sample/film.js', root = r
       if (log && (m.type() === 'error' || m.type() === 'warning')) log(`[${m.type()}] ${m.text()}`);
     });
     if (onPage) await onPage(page, base);
-    await page.goto(`${base}/engine/index.html?film=${encodeURIComponent(film)}`);
+    await page.goto(`${base}/engine/index.html?film=${encodeURIComponent(film)}${scale === 1 ? '' : `&scale=${scale}`}`);
     const ready = page.waitForFunction('window.ready === true || !!window.engineError', null, { timeout, polling: 100 })
       .then(() => page.evaluate(() => window.engineError || null))
       .then((err) => { if (err) throw new Error(`[engine] ${err}`); });
     await Promise.race([ready, broken]);
-    // from here a failed request is recorded, not thrown: the caller checks `failed`
+    // from here a failed or refused request is recorded, not thrown: the caller checks `failed` and `blocked`
     reject = () => {};
     const renderer = await page.evaluate(() => window.engineRenderer);
-    return { page, browser, base, renderer, requests, failed, close };
+    return { page, browser, base, renderer, requests, failed, blocked, scale, width, height, close };
   } catch (e) {
     await close();
+    if (blocked.length && !e.blocked) e.blocked = blocked;
     throw e;
   }
 }
 
-/** The frame on screen as PNG bytes (to `file` too, if given). No time limit: a frame in software can take many seconds. */
+/** The frame on screen as PNG bytes (to `file` too, if given), at the page's drawing size. No time limit: a frame in software can take many seconds. */
 export async function still(page, file = undefined) {
-  return page.screenshot({ path: file, type: 'png', clip: { x: 0, y: 0, width: W, height: H }, timeout: 0 });
+  const { width, height } = page.viewportSize() || { width: W, height: H };
+  return page.screenshot({ path: file, type: 'png', clip: { x: 0, y: 0, width, height }, timeout: 0 });
 }
 
 /**

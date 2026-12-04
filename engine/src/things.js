@@ -9,9 +9,12 @@ import * as THREE from 'three';
 // platforms' like/comment/share buttons on the right and a 5% margin on the left.
 export const SAFE = { x0: 90, y0: 360, x1: 950, y1: 1330 };
 // The smallest a named thing may be on screen and still count as shown: its box at least this many pixels
-// on its longer side (about a sixteenth of the frame's height). A person the shot is about should be bigger
-// still, about a fifth of the height (380 px) or more.
+// on its longer side (about a sixteenth of the frame's height).
 export const MIN_SIZE = 120;
+// A person (a figure from E.figure) must be at least this big on its longer side: an eighth of the frame's
+// height. When the shot is about the person alone, frame them bigger, about a fifth (380 px); that is advice
+// in GUIDE.md, not checked.
+export const PERSON_SIZE = 240;
 
 export function makeThings(W, H) {
   const list = [];
@@ -23,7 +26,8 @@ export function makeThings(W, H) {
     /**
      * [{ name, frac, box: [x0, y0, x1, y1] | null, size, safe, big, ok }] for every marked thing in `scene` and visible.
      * frac: share of its points inside the frame; size: its box's longer side in pixels; safe: the box is inside
-     * SAFE; big: size >= MIN_SIZE; ok: shown properly (frac >= 0.9, safe and big).
+     * SAFE; min: the size it must reach (PERSON_SIZE for a figure, MIN_SIZE for anything else); big: size >= min;
+     * ok: shown properly (frac >= 0.9, safe and big).
      */
     measure(scene, camera) {
       const out = [];
@@ -48,8 +52,10 @@ export function makeThings(W, H) {
         }
         if (!n) continue;
         const box = inside ? bx.map(Math.round) : null, frac = +(inside / n).toFixed(2), size = box ? Math.max(box[2] - box[0], box[3] - box[1]) : 0;
-        const safe = !!box && box[0] >= SAFE.x0 && box[1] >= SAFE.y0 && box[2] <= SAFE.x1 && box[3] <= SAFE.y1, big = size >= MIN_SIZE;
-        out.push({ name: ob.userData.thing, frac, box, size, safe, big, ok: frac >= 0.9 && safe && big });
+        let person = false; ob.traverse((m) => { if (m.userData.isFigure) person = true; });
+        const min = person ? PERSON_SIZE : MIN_SIZE;
+        const safe = !!box && box[0] >= SAFE.x0 && box[1] >= SAFE.y0 && box[2] <= SAFE.x1 && box[3] <= SAFE.y1, big = size >= min;
+        out.push({ name: ob.userData.thing, frac, box, size, min, safe, big, ok: frac >= 0.9 && safe && big });
       }
       return out;
     },

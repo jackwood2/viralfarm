@@ -22,7 +22,7 @@ the contract the render pipeline and the tests rely on.
 | `src/city.js` | `buildings` (thousands in one draw, windows in the shader), `instPlain`, `car`, `palm`. |
 | `src/letters.js` | Lettering: `hook`, `caption`, `readout`, `tag`, `txt`; `resetCanvas`. |
 | `src/words.js` | The voice's clock from word timings: `at(phrase)`, `atEnd(phrase)`, `current(t)`. |
-| `src/things.js` | On-screen boxes of named things; `SAFE`, `MIN_SIZE`. |
+| `src/things.js` | On-screen boxes of named things; `SAFE`, `MIN_SIZE`, `PERSON_SIZE`. |
 | `src/math.js` | Easing (`seg`, `sm`, `pop`…), `rnd` (seeded, order-free), `seeded` (build time only). |
 | `films/sample/` | A 7-second sample film (`film.js`) and its word timings (`words.json`, a fixture: there is no voice file). |
 | `films/contract/` | A 3-second test film, not a short: a ball on a known path (so a test can check the frame drawn for t shows the scene at t, to one frame) and a second shot that overrides the grade, uses motion blur and a tag (state a later frame must not inherit). |
@@ -35,14 +35,15 @@ Tests: `tests/engine-contract.spec.ts` (`npm test`).
 
 ## The frame contract
 
-**A film** is an ES module, served under the repository root, exporting:
+**A film** is an ES module, served under the repository root, exporting (it may load files only from its
+own folder and the engine: see "The fence" below):
 
 ```js
 export async function build(E) {           // E: everything the engine offers (see GUIDE.md)
   // build the scene once: objects, materials, word timings
   return {
     end: 7.0,                               // length in seconds
-    shots: [[0, 'hook'], [2.45, 'rise'], [4.95, 'land']],   // [start time, name], first at 0
+    shots: [[0, 'hook'], [2.45, 'rise', 'continuous'], [4.95, 'land']],   // [start time, name, kind?], first at 0
     pose(t) {                               // set EVERY object, the camera and options for time t
       return { scene, camera, mb: 1, shutter: 1 / 60, bgBlur: 0, fgBlur: 0, grade: {}, info: {} };
     },
@@ -53,7 +54,10 @@ export async function build(E) {           // E: everything the engine offers (s
 
 `end` is a number above 0; `shots` a non-empty list of `[start, name]` pairs, the first at 0, starts
 rising and below `end`, names non-empty and unique text; `pose` a function; `letter` a function or
-absent. The page checks this (and the word timings' format, and what `pose` returns) when it loads, and
+absent. A shot may carry a third item, its kind: `'cut'` (the default: the picture changes sharply at the
+shot's start) or `'continuous'` (the camera moves on into the shot without a cut). The render pipeline's
+sync check (`worker/cuts.mjs`) measures the picture at every declared cut and refuses a film whose picture
+does not cut there. The page checks this (and the word timings' format, and what `pose` returns) when it loads, and
 fails with a message saying what is wrong and what the right shape is, e.g. `shots[0]'s name is 0.5; the
 second item is the shot's name as text, e.g. [0, "rise"], not its end time`.
 
@@ -70,14 +74,17 @@ overrides `GRADE` for this frame only. `info` is copied into `renderAt`'s result
 | `window.engineError` | A message instead, if loading or building failed (also logged as `[engine] …`). |
 | `window.filmEnd` | The film's length in seconds. |
 | `window.shotTimes` | `[[t0, name], ...]`, sorted. |
+| `window.shotKinds` | `{ name: 'cut' \| 'continuous' }` for every shot. |
+| `window.engineScale` | The drawing scale (below). |
 | `window.things` | The last frame's `things`. |
 | `window.engineRenderer` | The WebGL renderer string (tells a graphics card from SwiftShader). |
 
 `things` lists every object the film marked with `E.markThing(obj, name)` that is in the scene and
-visible: `{ name, frac, box: [x0, y0, x1, y1] | null, size, safe, big, ok }`; `frac` is the share of its
+visible: `{ name, frac, box: [x0, y0, x1, y1] | null, size, min, safe, big, ok }`; `frac` is the share of its
 points inside the frame, `size` the box's longer side in pixels, `safe` whether the box lies inside
 `SAFE` (x 90–950, y 360–1330: clear of the hook and readout band, the caption band, the bottom fifth and
-the platforms' buttons on the right), `big` whether `size` is at least `MIN_SIZE` (120 px), and `ok`
+the platforms' buttons on the right), `min` the size it must reach (`PERSON_SIZE`, 240 px, for a figure
+from `E.figure`; `MIN_SIZE`, 120 px, for anything else), `big` whether `size` is at least `min`, and `ok`
 whether it is shown properly (`frac` ≥ 0.9, `safe` and `big`). `letters` is
 the lettering drawn this frame with its boxes. `offLayer` names visible meshes not on an engine layer
 (they are never drawn; it should be empty).
@@ -105,6 +112,23 @@ no-draw data, and, when only the drawing is broken, on the drawn ball being 113.
 puts it), for a page that opens a WebSocket to an outside host (`wss://example.com/leak` reported), and
 for a grade carried from one shot into later frames (2,040,441 px differ); an unbroken copy passes.
 
+**The drawing scale.** `/engine/index.html?film=…&scale=0.5` (and `openPage({ scale })`) draws the frame
+at that share of 1080 × 1920 (rounded to even pixels): the WebGL canvas, every render target of the
+finishing pass and the lettering canvas are that size. Everything a film sees stays in 1080 × 1920 units
+(`E.W`, `E.H`, `SAFE`, the things' and letters' boxes, `E.project`), blur sizes are fractions of the frame,
+and lettering is drawn through a scaled transform with its shadows scaled to match, so the composition is
+the same at any scale. Drafts use it (`REQ-TECH-39`). Grain and one-pixel lines are per pixel, so they are
+relatively coarser in a smaller drawing.
+
+**The fence** (`REQ-TECH-38`, on by default in `openPage`). The local server serves only `/engine/`,
+`/node_modules/three/` and the film's own folder (the folder of its URL path), and answers everything else
+404. In the browser, every request to anything else (from the page, a worker or a beacon; to the local
+server or another address) is refused before it is sent, every WebSocket is refused, and service workers
+are blocked. Before the page is ready a refusal fails `openPage` with the address; after it, the address
+is added to the returned `blocked` list. Not covered: WebRTC, whose connections do not pass through the
+browser tool's interception; the worker container's lack of any network (`REQ-TECH-43`) closes that.
+`openPage({ fence: false })` turns the fence off, for tools only.
+
 ## Running it
 
 ```
@@ -121,7 +145,8 @@ npm test -- tests/engine-contract.spec.ts        # the contract tests
   `mcr.microsoft.com/playwright:v1.63.0-noble`.
 
 `openPage` fails at once with the page's own message if the film throws, a file is missing (any
-response of 400 or more, e.g. word timings not copied), or a request fails; otherwise it waits up to
+response of 400 or more, e.g. word timings not copied), a request fails, or the film asks for anything
+outside its fence; otherwise it waits up to
 `timeout` (default 60 s). `still` has no time limit, since a frame in software can take many seconds.
 
 **One film is drawn by one kind of browser** (and one image and font set), start to end: a graphics

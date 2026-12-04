@@ -20,16 +20,41 @@ export function firstFrameAt(start, fps) {
 
 const loadWords = (words) => (typeof words === 'string' ? JSON.parse(fs.readFileSync(words, 'utf8')) : words);
 
+/** How much one word may overlap the next (seconds): aligners round to tens of milliseconds, not more. */
+export const WORD_OVERLAP = 0.05;
+
+/**
+ * Refuses word timings that cannot be a voice's (RenderError 'bad-input'): a start or end below 0, an end
+ * before its start, a word starting before the word before it, a word starting more than WORD_OVERLAP
+ * before the previous word ends, or (when the film's length `end` is given) a word ending after the film.
+ * Words without numbers are left to the beat check, which fails a beat whose word has no start.
+ */
+export function validateWords(list, end = null) {
+  let prev = null;
+  list.forEach((w, i) => {
+    if (!(w && Number.isFinite(w.s) && Number.isFinite(w.e))) return;
+    const name = `word ${i} ("${w.w}", ${w.s} to ${w.e} s)`;
+    if (w.s < 0 || w.e < w.s) throw new RenderError('bad-input', `the word timings are impossible: ${name} ${w.s < 0 ? 'starts before 0' : 'ends before it starts'}`);
+    if (prev) {
+      if (w.s < prev.w.s) throw new RenderError('bad-input', `the word timings are out of order: ${name} starts before word ${prev.i} ("${prev.w.w}", at ${prev.w.s} s)`);
+      if (w.s < prev.w.e - WORD_OVERLAP) throw new RenderError('bad-input', `the word timings overlap impossibly: ${name} starts ${Math.round((prev.w.e - w.s) * 1000)} ms before word ${prev.i} ("${prev.w.w}") ends at ${prev.w.e} s`);
+    }
+    if (end !== null && w.e > end + 1e-9) throw new RenderError('bad-input', `the word timings run past the film's end: ${name} ends after the film's ${end} s`);
+    prev = { w, i };
+  });
+}
+
 /**
  * Checks beats against word timings. Returns { ok, fps, toleranceMs, beats: [...], failures: [...] },
  * each beat { shot, word, text, shotStart, narrationStart, firstFrame, frameTime, offsetMs, ok }
  * (offsetMs > 0: the picture is late). Throws a RenderError('bad-input') if a beat names a shot or a
  * word that does not exist.
  */
-export function checkSync({ shots, beats, words, fps, toleranceMs = config().SYNC_TOLERANCE_MS }) {
+export function checkSync({ shots, beats, words, fps, toleranceMs = config().SYNC_TOLERANCE_MS, end = null }) {
   const list = loadWords(words);
   if (!Array.isArray(beats) || !beats.length) throw new RenderError('bad-input', 'the sync check needs the film\'s beats: [{ shot, word }, ...]');
   if (!Array.isArray(list) || !list.length) throw new RenderError('bad-input', 'the sync check needs the voiceover\'s word timings: [{ w, s, e }, ...]');
+  validateWords(list, end);
   const out = beats.map((b) => {
     const shot = shots.find((s) => s[1] === b.shot);
     if (!shot) throw new RenderError('bad-input', `beat names shot "${b.shot}", which the film does not have (its shots: ${shots.map((s) => s[1]).join(', ')})`);
@@ -48,9 +73,23 @@ export function describeSyncFailures(r) {
   return r.failures.map((b) => `beat "${b.shot}" (word ${b.word}, "${b.text}", at ${b.narrationStart.toFixed(3)} s): its first frame ${b.firstFrame} is at ${b.frameTime.toFixed(3)} s, ${Math.abs(b.offsetMs)} ms ${b.offsetMs > 0 ? 'late' : 'early'}`).join('; ') + ` (tolerance ${r.toleranceMs} ms, SYNC_TOLERANCE_MS)`;
 }
 
-/** Opens the film to read its shots, then checks the beats. Same result as checkSync. */
-export async function syncReport({ film, beats, words, fps = config().FINAL_FPS, toleranceMs, mode, timeout }) {
-  const { filmInfo } = await import('./plan.mjs');
-  const info = await filmInfo({ film, mode, timeout });
-  return checkSync({ shots: info.shots, beats, words, fps, toleranceMs });
+/**
+ * Opens the film (at `scale`), checks the beats against the word timings (checkSync) and the picture at
+ * every declared cut (worker/cuts.mjs). Returns checkSync's result with `cuts`; `ok` covers both.
+ */
+export async function syncReport({ film, beats, words, fps = config().FINAL_FPS, toleranceMs, mode, timeout, scale = 1 }) {
+  const c = config();
+  const { openFilm } = await import('./page.mjs');
+  const { measureCuts } = await import('./cuts.mjs');
+  const { still } = await import('../engine/tools/page.mjs');
+  const p = await openFilm({ film, mode, timeout: timeout ?? c.PAGE_READY_TIMEOUT, scale });
+  try {
+    const r = checkSync({ shots: p.shots, beats, words, fps, toleranceMs, end: p.end });
+    const draw = async (n) => { await p.page.evaluate((t) => { window.renderAt({ t }); }, n / fps); p.check(); return still(p.page); };
+    r.cuts = await measureCuts({ p, fps, minChange: c.CUT_MIN_CHANGE, ratio: c.CUT_RATIO, draw });
+    r.ok = r.ok && r.cuts.every((x) => x.ok);
+    return r;
+  } finally {
+    await p.close();
+  }
 }

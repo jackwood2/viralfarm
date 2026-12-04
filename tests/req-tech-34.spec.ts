@@ -5,6 +5,7 @@
 // frames as the film rendered in one piece.
 // Drawn at the draft size and rate (REQ-TECH-39) to keep the test short; the encoder settings are the same.
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import fs from 'node:fs';
 import { render, join, plan, filmInfo, filmFrames, config } from '../worker/index.mjs';
 import { SAMPLE, tempDir, makeTone, frameHashes, pictTypes } from './helpers/worker-media';
 
@@ -61,6 +62,18 @@ describe('REQ-TECH-34 chunks joined equal the film rendered in one piece', () =>
     const joined = frameHashes(out, { copy: true });
     const parts = segs.flatMap((s) => frameHashes(s, { copy: true }));
     expect(joined).toEqual(parts);
+  });
+
+  it('refuses chunks that do not start on the keyframe grid, or are not the sizes plan() makes', async () => {
+    const a = tmp.file('off_a.mp4'), b = tmp.file('off_b.mp4');
+    await render({ film: SAMPLE, first: 0, count: 10, scale, fps, out: a });
+    await render({ film: SAMPLE, first: 10, count: 20, scale, fps, out: b });
+    await expect(join({ segments: [a, b], audio: voice, out: tmp.file('off.mp4') })).rejects.toThrow(/not on the keyframe grid/);
+    // on the grid and contiguous, but not plan()'s sizes: 15 frames, then 30, then 15
+    const u = [[0, 15], [15, 30], [45, 15]].map(([first, count]) => ({ first, count, out: tmp.file(`uneven_${first}.mp4`) }));
+    await Promise.all(u.map((x) => render({ film: SAMPLE, first: x.first, count: x.count, scale, fps, out: x.out })));
+    await expect(join({ segments: u.map((x) => x.out), audio: voice, out: tmp.file('uneven.mp4') })).rejects.toThrow(/not the sizes plan\(\) makes/);
+    expect(fs.existsSync(tmp.file('off.mp4'))).toBe(false);
   });
 
   it('refuses segments that leave a gap or overlap', async () => {

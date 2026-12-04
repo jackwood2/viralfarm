@@ -15,11 +15,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import crypto from 'node:crypto';
 import { still, diffPngs } from '../engine/tools/page.mjs';
 import { config } from './config.mjs';
 import { RenderError } from './errors.mjs';
 import { openFilm } from './page.mjs';
-import { encodeFrames, ffmpegVersion, probe, pictTypes, sizeFor } from './ffmpeg.mjs';
+import { encodeFrames, ffmpegVersion, probe, pictTypes, sizeFor, gopFor, sha256File, decodeProblems } from './ffmpeg.mjs';
 import { imageIdentity } from './identity.mjs';
 
 export const recordPath = (segment) => path.resolve(segment) + '.json';
@@ -67,10 +68,31 @@ async function drawFrame(p, n, fps, frameTimeout) {
 }
 
 /**
+ * The frames of a segment that are drawn again by a fresh page and compared with the run (REQ-TECH-33):
+ *   - every frame on the keyframe grid inside the segment (n % gop = 0, after its first frame): each is
+ *     where some chunking of the film could start a chunk, and a chunk's first frame is drawn fresh, so
+ *     these are exactly the frames a join could expose;
+ *   - the tail: the frame just after the segment (if the film has one), drawn at the end of the run, so the
+ *     frame the next chunk starts with fresh is compared with it drawn after this chunk's frames;
+ *   - `k` sampled frames (the last, then evenly back), as before.
+ * The segment's own first frame is drawn fresh by the run itself (the page has drawn only its frame 0).
+ */
+export function checkedFrames(first, count, k, gop, filmN) {
+  const out = new Set(timeCheckSamples(first, count, k));
+  for (let n = Math.ceil((first + 1) / gop) * gop; n < first + count; n += gop) out.add(n);
+  const tail = first + count < filmN ? first + count : null;
+  if (tail !== null) out.add(tail);
+  out.delete(first);
+  return { frames: [...out].sort((a, b) => b - a), tail };
+}
+
+const sha256 = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
+
+/**
  * Renders one segment. Returns its record (also written to `<out>.json`).
- * Options: film, first, count, scale (default 1), fps (default FINAL_FPS), out, mode (ENGINE_BROWSER),
- * pageReadyTimeout, frameTimeout, timeCheckFrames (defaults from config), keepFrames (a folder to keep
- * the PNGs in, named by frame number), log (a function for progress lines).
+ * Options: film, first, count, scale (default 1: drawn at 1080 x 1920; a draft draws smaller), fps
+ * (default FINAL_FPS), out, mode (ENGINE_BROWSER), pageReadyTimeout, frameTimeout, timeCheckFrames
+ * (defaults from config), keepFrames (a folder to keep the PNGs in, named by frame number), log.
  */
 export async function render(opts) {
   const c = config();
@@ -94,40 +116,42 @@ export async function render(opts) {
   fs.mkdirSync(frames, { recursive: true });
 
   const started = Date.now();
-  let p = null, fresh = null;
+  let p = null;
   try {
-    p = await openFilm({ film, mode, timeout: pageReadyTimeout });
-    const lastT = (first + count - 1) / fps;
-    if (lastT > p.end + 1e-9) throw new RenderError('bad-input', `frame ${first + count - 1} (t = ${lastT.toFixed(3)} s) is past the film's end (${p.end} s)`);
-    const samples = timeCheckSamples(first, count, timeCheckFrames);
+    p = await openFilm({ film, mode, timeout: pageReadyTimeout, scale });
+    const filmN = Math.ceil(p.end * fps - 1e-6);
+    if (first + count > filmN) throw new RenderError('bad-input', `frame ${first + count - 1} (t = ${((first + count - 1) / fps).toFixed(3)} s) is past the film's end (${p.end} s, ${filmN} frames at ${fps} fps)`);
+    const gop = gopFor(fps);
+    const { frames: checks, tail } = checkedFrames(first, count, timeCheckFrames, gop, filmN);
     const midRun = new Map();
+    let head = null;
     const t0 = Date.now();
     for (let n = first; n < first + count; n++) {
       const png = await drawFrame(p, n, fps, frameTimeout);
       fs.writeFileSync(path.join(frames, `${String(n).padStart(6, '0')}.png`), png);
-      if (samples.includes(n)) midRun.set(n, png);
+      if (n === first) head = png;
+      if (checks.includes(n)) midRun.set(n, png);
       if (log) log(`frame ${n} drawn`);
     }
     const drawMs = (Date.now() - t0) / count;
+    // the next chunk's first frame, drawn after this chunk's frames (not part of this segment)
+    if (tail !== null) midRun.set(tail, await drawFrame(p, tail, fps, frameTimeout));
+
+    // REQ-TECH-33: each checked frame again, drawn first by a fresh page (the film reloaded), latest first;
+    // it must be identical to the same frame drawn mid-run
+    const timeCheck = [];
+    for (const n of checks) {
+      await p.refresh();
+      const again = await drawFrame(p, n, fps, frameTimeout);
+      const d = await diffPngs(p.page, midRun.get(n), again);
+      timeCheck.push({ frame: n, differing: d.differing, why: n === tail ? 'tail' : n % gop === 0 ? 'keyframe grid' : 'sample' });
+      if (d.differing) {
+        throw new RenderError('time-dependence', `frame ${n} drawn by a fresh browser differs from the same frame drawn mid-run in ${d.differing} pixels (box ${JSON.stringify(d.box)}, largest difference ${d.maxDelta} of 255): the film carries state from frame to frame, so a frame does not depend only on its time${n === tail ? ' (the next chunk would start with a different picture)' : n % gop === 0 ? ' (a chunk starting here would differ from the film drawn in one piece)' : ''}`, { frame: n, ...d });
+      }
+    }
     const { renderer, browserVersion, loaded, blocked } = p;
     await p.close();
     p = null;
-
-    // REQ-TECH-33: the sampled frames again, from a fresh browser, latest first (so the first one drawn has
-    // only the page's own frame 0 before it); each must be identical to the same frame drawn mid-run
-    fresh = await openFilm({ film, mode, timeout: pageReadyTimeout });
-    if (fresh.renderer !== renderer) throw new RenderError('renderer', `a fresh browser reported renderer "${fresh.renderer}", the run "${renderer}"`);
-    const timeCheck = [];
-    for (const n of samples) {
-      const again = await drawFrame(fresh, n, fps, frameTimeout);
-      const d = await diffPngs(fresh.page, midRun.get(n), again);
-      timeCheck.push({ frame: n, differing: d.differing });
-      if (d.differing) {
-        throw new RenderError('time-dependence', `frame ${n} drawn by a fresh browser differs from the same frame drawn mid-run in ${d.differing} pixels (box ${JSON.stringify(d.box)}, largest difference ${d.maxDelta} of 255): the film carries state from frame to frame, so a frame does not depend only on its time`, { frame: n, ...d });
-      }
-    }
-    await fresh.close();
-    fresh = null;
 
     const settings = await encodeFrames({ pattern: path.join(frames, '%06d.png'), first, count, fps, scale, out: partial });
     const j = await probe(partial);
@@ -137,12 +161,16 @@ export async function render(opts) {
     if (Number(v[0].nb_read_frames) !== count) throw new RenderError('encode', `the segment holds ${v[0].nb_read_frames} frames, not ${count}`);
     if (v[0].width !== width || v[0].height !== height) throw new RenderError('encode', `the segment is ${v[0].width} x ${v[0].height}, not ${width} x ${height}`);
     if ((await pictTypes(partial, 1)) !== 'I') throw new RenderError('encode', 'the segment does not start on a keyframe');
+    const bad = await decodeProblems(partial);
+    if (bad) throw new RenderError('encode', `the segment does not decode cleanly: ${bad}`);
     fs.renameSync(partial, outAbs);
 
     const rec = {
-      kind: 'segment', version: 1, film, first, count, fps, scale, width, height,
+      kind: 'segment', version: 2, film, first, count, fps, scale, width, height, gop, filmFrames: filmN,
       seconds: count / fps, renderer, browser: browserVersion, mode, image: imageIdentity(),
       encoder: { ffmpeg: ffmpegVersion(), args: settings },
+      sha256: sha256File(outAbs),
+      head: { frame: first, png: sha256(head) }, tail: tail === null ? null : { frame: tail, png: sha256(midRun.get(tail)) },
       timeCheck, loaded: [...new Set(loaded)].sort(), blocked: [...blocked],
       file: path.basename(outAbs), drawMsPerFrame: Math.round(drawMs), totalMs: Date.now() - started,
     };
@@ -154,7 +182,6 @@ export async function render(opts) {
     throw e;
   } finally {
     if (p) await p.close();
-    if (fresh) await fresh.close();
     if (!keepFrames) fs.rmSync(frames, { recursive: true, force: true });
   }
 }
