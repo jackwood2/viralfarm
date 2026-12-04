@@ -9,6 +9,8 @@
 //   { "subjectX": 9 }          "you" stands 9 m to the side: outside the safe area (or out of frame)
 //   { "endShift": -1 }         the film is a second shorter than the timeline
 //   { "freezeFrom": 0.4 }      from this time on, every frame is the frame at this time (a frozen picture)
+//   { "shrinkAt": 0.5 }        drawn at this scale (the page's address says it), the canvases are laid out at half
+//                              their width: the picture does not fill the captured frame (at that size only)
 export async function build(E) {
   const { THREE, LAYER, V } = E;
   const here = (f) => new URL(`./${f}`, import.meta.url);
@@ -17,6 +19,8 @@ export async function build(E) {
   const timeline = await (await fetch(here('timeline.json'))).json();
   const fx = await (await fetch(here('fixture.json'))).json();
   const END = timeline.reduce((s, b) => s + b.seconds, 0) + (fx.endShift ?? 0);
+  const scale = Number(new URLSearchParams(location.search).get('scale')) || 1;
+  const shrink = () => { if (fx.shrinkAt === scale) for (const id of ['c', 'o']) document.getElementById(id).style.width = `${Math.round(540 * scale)}px`; };
 
   const scene = new THREE.Scene();
   const cam = E.camera(40);
@@ -32,6 +36,7 @@ export async function build(E) {
   const frozen = (t) => (fx.freezeFrom !== undefined && t > fx.freezeFrom ? fx.freezeFrom : t);
 
   function pose(t0) {
+    shrink();
     const t = frozen(t0), k = shotAt(t);
     domes.forEach((d, i) => { d.visible = i === k; });
     me.visible = true;

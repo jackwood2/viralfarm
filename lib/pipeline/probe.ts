@@ -9,6 +9,10 @@
 // sample it also measures where the page's two canvases are, since the render captures the page's top-left
 // frame-sized rectangle: a film that moves, shrinks, enlarges, hides or covers its canvases changes what is
 // captured without any error.
+//
+// Before opening the page it also hashes the film's folder with the worker's own `filmHash` (worker/render.mjs:
+// every file of the film's folder and its word timings and beats), so the check stage can compare the films its
+// probe looked at and its draft and final were drawn from, each hash taken in the container that used the files.
 import type { JobContainer } from '../host';
 
 export interface ProbeThing {
@@ -36,15 +40,25 @@ export interface ProbeResult {
   scale: number;
   frame: { width: number; height: number };
   renderer: string;
+  /** The worker's filmHash of the film's folder, with its words.json and beats.json as the render's inputs (null if either is missing). */
+  filmHash: string | null;
   samples: ProbeSample[];
 }
 
 /** The script run in the container (ES module, read from standard input). Arguments: film, scale, step, draw windows. */
 export const PROBE_SCRIPT = String.raw`
-import { openPage, framePixels } from '/app/engine/tools/page.mjs';
+import fs from 'node:fs';
+import path from 'node:path';
+import { openPage, framePixels, repoRoot } from '/app/engine/tools/page.mjs';
+import { filmHash } from '/app/worker/render.mjs';
 const [film, scaleArg, stepArg, windowsArg] = process.argv.slice(2);
 const scale = Number(scaleArg), step = Number(stepArg), windows = JSON.parse(windowsArg);
 const frame = framePixels(scale);
+// the render's inputs as worker/plan.mjs hashes them: { words, beats }, each parsed from its file
+const dir = path.resolve(repoRoot, '.' + path.posix.dirname(film));
+const read = (f) => { try { return JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')); } catch { return undefined; } };
+const words = read('words.json'), beats = read('beats.json');
+const hash = words !== undefined && beats !== undefined ? filmHash(film, { words, beats }) : null;
 const p = await openPage({ film, scale });
 try {
   const end = await p.page.evaluate(() => window.filmEnd);
@@ -74,7 +88,7 @@ try {
     if (p.blocked.length || p.failed.length) throw new Error('the film asked for something outside its folder: ' + JSON.stringify([...p.blocked, ...p.failed]).slice(0, 300));
     samples.push(s);
   }
-  process.stdout.write(JSON.stringify({ film, end, scale, frame, renderer: p.renderer, samples }) + '\n');
+  process.stdout.write(JSON.stringify({ film, end, scale, frame, renderer: p.renderer, filmHash: hash, samples }) + '\n');
 } finally {
   await p.close();
 }

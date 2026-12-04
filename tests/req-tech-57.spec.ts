@@ -21,9 +21,17 @@ describe.skipIf(!!skip)('REQ-TECH-57: one full-size render, only after the draft
   const host = countingHost();
   const config = pipelineTestConfig({ finalScale: 0.25 });
   let job: Awaited<ReturnType<typeof savedFilmJob>>;
-  afterAll(() => { removePipelineContainers(); store.remove(); });
+  // per-stage time limits, distinct from each other and from the general one, read back from each container
+  const RENDER_SECONDS = 3_000, CHECK_SECONDS = 2_400;
+  const saved = { r: process.env.JOB_RENDER_MAX_SECONDS, c: process.env.JOB_CHECK_MAX_SECONDS };
+  afterAll(() => {
+    removePipelineContainers(); store.remove();
+    for (const [k, v] of [['JOB_RENDER_MAX_SECONDS', saved.r], ['JOB_CHECK_MAX_SECONDS', saved.c]] as const) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  });
 
   beforeAll(async () => {
+    process.env.JOB_RENDER_MAX_SECONDS = String(RENDER_SECONDS);
+    process.env.JOB_CHECK_MAX_SECONDS = String(CHECK_SECONDS);
     job = await savedFilmJob(store, { hook: false });                       // a draft that fails the hook-text check
     const r = await renderRunner(stageContext({ job, stage: 'render', store, host, config }));
     if (r.kind !== 'finished') throw new Error(`the draft did not render: ${JSON.stringify(r)}`);
@@ -39,15 +47,33 @@ describe.skipIf(!!skip)('REQ-TECH-57: one full-size render, only after the draft
       .map((e) => (e.message === 'render finished' ? `render ${e.kind}` : e.message));
     console.log(`REQ-TECH-57 order: ${order.join(' -> ')}`);
     expect(order).toEqual(['draft failed the checks', 'render draft', 'draft passed the checks', 'render final']);
+    // the final was drawn in the passing round's container, not the one the agent worked in
+    const started = ctx.log.events.filter((e) => e.message === 'container started').map((e) => e.kind);
+    expect(started).toEqual(['render', 'check', 'render']);
     expect(rendersLogged(ctx.log, 'final')).toBe(1);
     const files = out.kind === 'finished' ? out.files : new Map();
     const rec = jsonFile<CheckRecord>(files, 'check.json', 'check');
+    // the same film files: three hashes, each taken by the worker in the container that used the files
+    expect(rec.passingDraftFilm).toMatch(/^[0-9a-f]{64}$/);
     expect(rec.finalFilm).toBe(rec.passingDraftFilm);
+    expect(rec.passingProbeFilm).toBe(rec.passingDraftFilm);
+    expect(jsonFile<{ filmHash: string }>(files, 'final.json', 'check').filmHash).toBe(rec.finalFilm);
+    expect(rec.finalChecks).toEqual([]);
     expect(rec.finalRenderer).toBe(rec.passingDraftRenderer);
     // the final's own record names the same film as the draft's
     expect(jsonFile<{ film: string }>(files, 'final.json', 'check').film).toBe('/job/film.js');
     // and the film files saved with the final are the fixed ones (the hook restored), not the scene stage's
     expect(JSON.parse(files.get('fixture.json')!.toString())).toEqual({});
+  }, 900_000);
+
+  it('each container is started for its stage, so the per-stage limits apply (JOB_RENDER_* for the containers that render, JOB_CHECK_* for the agent\'s)', () => {
+    // set before any container started (beforeAll below the describe's top); read back from each container
+    const kinds = host.starts.map((s) => s.stage);
+    console.log(`REQ-TECH-57 container stages: ${JSON.stringify(kinds)}; time limits ${JSON.stringify(host.limits.map((l) => l.maxSeconds))}`);
+    expect(kinds.length).toBeGreaterThan(0);
+    expect(kinds.every((k) => k === 'render' || k === 'check')).toBe(true);
+    expect(kinds).toContain('check');
+    host.starts.forEach((s, i) => expect(host.limits[i].maxSeconds).toBe(s.stage === 'render' ? RENDER_SECONDS : CHECK_SECONDS));
   });
 
   it('a draft that never passes: the attempt fails at the round ceiling and no final render is made', async () => {
@@ -57,5 +83,5 @@ describe.skipIf(!!skip)('REQ-TECH-57: one full-size render, only after the draft
     expect(out.kind).toBe('failed');
     expect(rendersLogged(ctx.log, 'final')).toBe(0);
     expect(ctx.log.events.some((e) => e.message === 'render started' && e.kind === 'final')).toBe(false);
-  });
+  }, 900_000);
 });

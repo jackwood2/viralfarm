@@ -108,6 +108,35 @@ export function randomFrames(first, count, gop, r, seed) {
 }
 
 /**
+ * The frames a draft compares with the full-size picture (REQ-TECH-39): the segment cut into `k` equal parts (as
+ * equal as whole frames allow), one frame picked at random in each from `seed`. A difference that covers any whole
+ * part is always caught; a shorter one with the share of its part it covers.
+ */
+export function draftMatchFrames(first, count, k, seed) {
+  const parts = Math.max(1, Math.min(count, k)), next = seeded(seed + 'd'), out = [];
+  for (let i = 0; i < parts; i++) {
+    const lo = first + Math.floor((i * count) / parts), hi = first + Math.floor(((i + 1) * count) / parts) - 1;
+    out.push(lo + Math.min(hi - lo, Math.floor(next() * (hi - lo + 1))));
+  }
+  return out;
+}
+
+/** The largest mean, over any 3 x 3 neighbouring blocks of a 54 x 96 grid, of the two grids' difference, and where. */
+export function localChange(a, b, gx = 54, gy = 96) {
+  const d = a.map((v, i) => Math.abs(v - b[i]));
+  let value = 0, at = [0, 0];
+  for (let y = 0; y < gy; y++) for (let x = 0; x < gx; x++) {
+    let s = 0, n = 0;
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      const yy = y + dy, xx = x + dx;
+      if (yy >= 0 && yy < gy && xx >= 0 && xx < gx) { s += d[yy * gx + xx]; n++; }
+    }
+    if (s / n > value) { value = s / n; at = [x, y]; }
+  }
+  return { value, at };
+}
+
+/**
  * The hash of a film: every file in its own folder (links followed; at most 2,000 files and 200 MB) and the
  * inputs it was rendered with (the word timings and beats, when given). Chunks with different hashes are
  * never joined (REQ-TECH-34, 36): they were drawn from different versions of the film.
@@ -147,7 +176,7 @@ const compare = (p, a, b) => (a.equals(b) ? { differing: 0, box: null, maxDelta:
  * Renders one segment. Returns its record (also written to `<out>.json`).
  * Options: film, first, count, scale (default 1: drawn at 1080 x 1920; a draft draws smaller), fps
  * (default FINAL_FPS), out, mode (ENGINE_BROWSER), pageReadyTimeout, frameTimeout, timeCheckFrames,
- * timeCheckRandom, fullTimeCheck (defaults from config), inputs (the word timings and beats, hashed into
+ * timeCheckRandom (defaults from config), inputs (the word timings and beats, hashed into
  * the record's filmHash), filmHash (given instead, as renderFilm does: hashed once for every chunk), keepFrames (a folder to keep the PNGs in, named by frame number), log.
  */
 export async function render(opts) {
@@ -155,7 +184,7 @@ export async function render(opts) {
   const {
     film, first, count, scale = 1, fps = c.FINAL_FPS, out, mode = process.env.ENGINE_BROWSER || 'chrome',
     pageReadyTimeout = c.PAGE_READY_TIMEOUT, frameTimeout = c.FRAME_TIMEOUT, timeCheckFrames = c.TIME_CHECK_FRAMES,
-    timeCheckRandom = c.TIME_CHECK_RANDOM, fullTimeCheck = !!c.TIME_CHECK_FULL, inputs = null, keepFrames = null, log = null,
+    timeCheckRandom = c.TIME_CHECK_RANDOM, inputs = null, keepFrames = null, log = null,
   } = opts || {};
   if (!isWhole(first) || first < 0) throw new RenderError('bad-input', `first must be a whole frame number of 0 or more, not ${first}`);
   if (!isWhole(count) || count < 1) throw new RenderError('bad-input', `count must be a whole number of frames, at least 1, not ${count}`);
@@ -219,45 +248,55 @@ export async function render(opts) {
       if (d.differing) throw fail(n, d, 'drawn by a fresh browser');
     }
 
-    // REQ-TECH-33 (2): every frame of the segment, drawn with another history. By default at a low resolution,
-    // twice (forwards and backwards, each from a fresh context); with fullTimeCheck at the segment's own size,
-    // backwards, against the run's own frames.
-    const orderScale = fullTimeCheck ? scale : Math.min(scale, c.TIME_CHECK_ORDER_SCALE);
+    // REQ-TECH-33 (2), the order pass: every frame of the segment drawn again with another history, at the run's
+    // own size and from the run's own address (a film cannot tell this pass from the run by its scale or URL), and
+    // compared pixel for pixel with the run's own frames, the pictures that are delivered. The frames are split
+    // into TIME_CHECK_STRIDE classes (n - first mod stride); each class is drawn by its own fresh page, latest
+    // first. So every frame is drawn with no earlier frame before it (any history from earlier frames, at any
+    // distance, shows), and with no frame closer than `stride` frames before it on either side (a history that
+    // looks both ways, within that distance, shows too).
+    const stride = Math.max(1, Math.min(count, c.TIME_CHECK_STRIDE));
     const all = Array.from({ length: count }, (_, i) => first + i);
-    let forward = null;
-    if (!fullTimeCheck) {
-      const q = await freshPage({ scale: orderScale });
-      forward = new Map();
-      for (const n of all) forward.set(n, await drawFrame(q, n, fps, frameTimeout));
-      await closeFresh(q);
-    }
-    {
-      const q = await freshPage({ scale: orderScale });
-      for (const n of [...all].reverse()) {
-        const back = await drawFrame(q, n, fps, frameTimeout);
-        const ref = forward ? forward.get(n) : fs.readFileSync(pngOf(n));
-        const d = await compare(q, ref, back);
-        if (d.differing) { await closeFresh(q); throw fail(n, d, `drawn after the frames that follow it (the order check, ${fullTimeCheck ? 'full size' : `at scale ${orderScale}`})`); }
+    for (let r = 0; r < stride; r++) {
+      const q = await freshPage();
+      for (const n of all.filter((x) => (x - first) % stride === r).reverse()) {
+        const again = await drawFrame(q, n, fps, frameTimeout);
+        const d = await compare(q, fs.readFileSync(pngOf(n)), again);
+        if (d.differing) { await closeFresh(q); throw fail(n, d, `drawn with another history (the order pass: the frames ${stride} apart, latest first, at the run's own size)`); }
       }
       await closeFresh(q);
     }
-    const orderCheck = { frames: count, scale: orderScale, full: fullTimeCheck, differing: 0 };
+    const orderCheck = { frames: count, scale, stride, differing: 0 };
 
-    // REQ-TECH-39: a draft must show what the final shows: one of its frames, picked at random, drawn at full
-    // size by a fresh page and compared at the scale of 54 x 96 blocks
+    // REQ-TECH-39: a draft must show what the final shows. DRAFT_MATCH_FRAMES of its frames, one picked at random
+    // in each of that many equal parts of the segment, drawn at full size by one fresh page and compared at the
+    // scale of 54 x 96 blocks, two ways: the mean over the whole frame (a picture drawn differently all over), and
+    // the largest mean over any 3 x 3 blocks (60 x 60 pixels at full size: a subject moved, added or left out)
     let draftCheck = null;
     if (scale < 1) {
-      const n = first + Math.floor(seeded(seed + '1')() * count);
+      const picks = draftMatchFrames(first, count, c.DRAFT_MATCH_FRAMES, seed);
       const q = await freshPage({ scale: 1 });
-      const full = await drawFrame(q, n, fps, frameTimeout);
-      const diff = change(await blocks(q.page, fs.readFileSync(pngOf(n))), await blocks(q.page, full));
-      await closeFresh(q);
-      // the limit is DRAFT_MATCH_MAX at a scale of 0.5 or more, and grows as 0.5 / scale below it: the smaller the
-      // drawing, the more its grain and one-pixel lines differ from the full-size picture's (measured on the sample:
-      // at most 1.4 at 0.5, 2.9 at 0.25, 9.5 at 0.123)
-      const max = Math.round(c.DRAFT_MATCH_MAX * Math.max(1, 0.5 / scale) * 100) / 100;
-      draftCheck = { frame: n, change: Math.round(diff * 100) / 100, max };
-      if (diff > max) throw new RenderError('draft-mismatch', `frame ${n} drawn at scale ${scale} is not the picture drawn at full size (mean difference of 54 x 96 blocks ${diff.toFixed(2)} of 255, more than ${max}: DRAFT_MATCH_MAX at this scale): the film draws something different at a different drawing size, so its draft cannot stand for its final`, draftCheck);
+      // the limits are DRAFT_MATCH_MAX and DRAFT_MATCH_LOCAL_MAX at a scale of 0.5 or more, and grow as 0.5 / scale
+      // below it: the smaller the drawing, the more its grain and one-pixel lines differ from the full-size picture's
+      // (measured on the sample: mean at most 1.4 at 0.5, 2.9 at 0.25, 9.5 at 0.123; 3 x 3 local at most 9 at 0.5,
+      // 20 at 0.25; a 0.35 m box moved, 113)
+      const grow = Math.max(1, 0.5 / scale);
+      const max = Math.round(c.DRAFT_MATCH_MAX * grow * 100) / 100, localMax = Math.round(c.DRAFT_MATCH_LOCAL_MAX * grow * 100) / 100;
+      const compared = [];
+      try {
+        for (const n of picks) {
+          const full = await drawFrame(q, n, fps, frameTimeout);
+          const a = await blocks(q.page, fs.readFileSync(pngOf(n))), b = await blocks(q.page, full);
+          const m = change(a, b), loc = localChange(a, b);
+          compared.push({ frame: n, change: Math.round(m * 100) / 100, local: Math.round(loc.value * 100) / 100, at: loc.at });
+          const rec = { frames: compared, frame: n, change: Math.round(m * 100) / 100, max, local: Math.round(loc.value * 100) / 100, localMax };
+          if (m > max) throw new RenderError('draft-mismatch', `frame ${n} drawn at scale ${scale} is not the picture drawn at full size (mean difference of 54 x 96 blocks ${m.toFixed(2)} of 255, more than ${max}: DRAFT_MATCH_MAX at this scale): the film draws something different at a different drawing size, so its draft cannot stand for its final`, rec);
+          if (loc.value > localMax) throw new RenderError('draft-mismatch', `frame ${n} drawn at scale ${scale} is not the picture drawn at full size around block (${loc.at[0]}, ${loc.at[1]}) of 54 x 96, about (${loc.at[0] * 20}, ${loc.at[1] * 20}) px at full size (mean difference over 3 x 3 blocks ${loc.value.toFixed(2)} of 255, more than ${localMax}: DRAFT_MATCH_LOCAL_MAX at this scale): something is drawn in a different place, or only at one size, so the draft cannot stand for the final`, rec);
+        }
+      } finally { await closeFresh(q); }
+      const worst = (k) => Math.max(...compared.map((x) => x[k]));
+      const worstFrame = compared.reduce((w, x) => (x.local > w.local ? x : w), compared[0]);
+      draftCheck = { frames: compared, frame: worstFrame?.frame ?? null, change: worst('change'), max, local: worst('local'), localMax };
     }
     const checkMs = Date.now() - t1;
     const { renderer, browserVersion, loaded, blocked } = p;
@@ -294,7 +333,7 @@ export async function render(opts) {
       sha256: sha256File(outAbs),
       head: { frame: first, png: sha256(head), decoded: headDecoded },
       tail: tail === null ? null : { frame: tail, png: sha256(midRun.get(tail)), decoded: tailDecoded },
-      timeCheckPlan: { sampled: timeCheckFrames, random: timeCheckRandom, seed, full: fullTimeCheck },
+      timeCheckPlan: { sampled: timeCheckFrames, random: timeCheckRandom, seed, stride },
       timeCheck, orderCheck, draftCheck, loaded: [...new Set(loaded)].sort(), blocked: [...blocked],
       file: path.basename(outAbs), drawMsPerFrame: Math.round(drawMs), checkMs, totalMs: Date.now() - started,
     };
@@ -342,10 +381,10 @@ const num = (v) => (v === undefined ? undefined : Number(v));
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   runCommand(async () => {
-    const a = parseArgs(process.argv.slice(2), ['verbose', 'fullTimeCheck']);
+    const a = parseArgs(process.argv.slice(2), ['verbose']);
     return render({
       film: a.film, first: num(a.first), count: num(a.count), scale: num(a.scale) ?? 1, fps: num(a.fps), out: a.out,
-      keepFrames: a.keepFrames ?? null, timeCheckFrames: num(a.timeCheckFrames), timeCheckRandom: num(a.timeCheckRandom), fullTimeCheck: a.fullTimeCheck ? true : undefined, pageReadyTimeout: num(a.pageReadyTimeout),
+      keepFrames: a.keepFrames ?? null, timeCheckFrames: num(a.timeCheckFrames), timeCheckRandom: num(a.timeCheckRandom), pageReadyTimeout: num(a.pageReadyTimeout),
       frameTimeout: num(a.frameTimeout), log: a.verbose ? (s) => process.stderr.write(s + '\n') : null,
     });
   });

@@ -1,7 +1,7 @@
 // The render pipeline (REQ-TECH-12; REQ-TECH-31 to 40). See worker/README.md.
 export { config, CONFIG_NAMES } from './config.mjs';
 export { RenderError } from './errors.mjs';
-export { render, readRecord, recordPath, timeCheckSamples, checkedFrames, randomFrames, filmHash, firstFrameMd5 } from './render.mjs';
+export { render, readRecord, recordPath, timeCheckSamples, checkedFrames, randomFrames, draftMatchFrames, localChange, filmHash, firstFrameMd5 } from './render.mjs';
 export { join, MUST_MATCH, AAC_PRIMING } from './join.mjs';
 export { plan, filmFrames, filmInfo, renderFilm } from './plan.mjs';
 export { checkSync, syncReport, firstFrameAt, describeSyncFailures, validateWords, WORD_OVERLAP } from './sync.mjs';

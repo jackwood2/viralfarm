@@ -11,7 +11,8 @@
 //   render      a draft, in the job's container, with the worker's own render command (REQ-TECH-39)
 //   check       the mechanical checks on the draft; failures go to the agent to fix within the stage's round
 //               ceiling, the draft is rendered again after each fix; only when every check passes is the one
-//               full-size render made (REQ-TECH-56, 57), and its file checked again
+//               full-size render made (REQ-TECH-56, 57), from exactly the passing film files, and checked again
+//               with every check the draft passed
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -21,18 +22,15 @@ import {
   type AgentConfig, type AgentRunner, type AgentStage, type AgentTools, type CallRecord, type Ceilings, type GuideSource, type RunEnd,
   type StageInputs, type Timeline, type UsageReport,
 } from '../agent';
-import type { FileSet, WorkerHost } from '../host';
+import type { FileSet, JobContainer, WorkerHost } from '../host';
 import { readFolder } from '../host';
 import type { Job, WorkerStage } from '../jobs';
-import {
-  checkFrameBands, checkGeometry, checkLength, checkPicture, checkSound, draftSeconds, readAudio, readFrames, runChecks,
-  type CheckFailure, type CheckReport,
-} from './checks';
+import { checkGeometry, runChecks, type CheckFailure, type CheckReport } from './checks';
 import type { PipelineConfig } from './config';
-import { copyIn, renderInContainer, throwIfAborted, withJobContainer, filmUrl } from './container';
+import { copyIn, renderInContainer, stopEverything, throwIfAborted, withJobContainer, filmUrl } from './container';
 import { agentCallsCost, agentCost, combineCosts, computeCost, type StageCost } from './costs';
 import { errorText, type Log } from './log';
-import { probeFilm } from './probe';
+import { probeFilm, type ProbeResult } from './probe';
 import { beatSpans, renderBeats, validateScene, type RenderBeat, type SceneDeclaration } from './scene';
 import { inputRef, jsonBuffer, jsonFile, type StageStore } from './storage';
 import type { VoiceInterface, Word } from './voice';
@@ -229,13 +227,13 @@ export const render: StageRunner = async (ctx) => {
   ctx.costs.push(NO_COST);
   const t0 = Date.now();
   try {
-    const draft = await withJobContainer(ctx.host, { jobId: ctx.job.id, config: ctx.config, signal: ctx.signal, log: ctx.log, stage: ctx.stage, attempt: ctx.attempt }, async (c) => {
+    const draft = await withJobContainer(ctx.host, { jobId: ctx.job.id, config: ctx.config, signal: ctx.signal, log: ctx.log, stage: ctx.stage, attempt: ctx.attempt, hostStage: 'render' }, async (c) => {
       await copyIn(c, files, ctx.log, ids(ctx));
-      return renderInContainer(c, { kind: 'draft', config: ctx.config, log: ctx.log, ctx: ids(ctx) });
+      return renderInContainer(c, { kind: 'draft', config: ctx.config, log: ctx.log, ctx: ids(ctx), outDir: path.join(ctx.tmp, 'draft') });
     });
     const cost = computeCost(Date.now() - t0, ctx.config, ctx.config.draftRenderWorstCaseMicros);
     ctx.costs[slot] = cost;
-    return { kind: 'finished', files: new Map([['draft.mp4', draft.video], ['draft.json', jsonBuffer(draft.record)], ['beats.json', jsonBuffer(beats)]]), cost };
+    return { kind: 'finished', files: new Map([['draft.mp4', fs.readFileSync(draft.file)], ['draft.json', jsonBuffer(draft.record)], ['beats.json', jsonBuffer(beats)]]), cost };
   } catch (e) {
     ctx.costs[slot] = computeCost(Date.now() - t0, ctx.config, ctx.config.draftRenderWorstCaseMicros);
     throw e;
@@ -246,30 +244,48 @@ export const render: StageRunner = async (ctx) => {
 export interface CheckRecord {
   rounds: { round: number; ok: boolean; failures: CheckFailure[] }[];
   fixRounds: number;
-  /** The film files (by hash) the passing draft and the final were drawn from (REQ-TECH-57: the same). */
+  /**
+   * REQ-TECH-57, the same film files: the worker's filmHash (worker/render.mjs) of the film the passing draft was
+   * drawn from (its own record's), of the film the passing round's probe looked at, and of the film the final was
+   * drawn from (the final's own record's). Each is taken by the worker in the container that used the files; the
+   * stage finishes only if all three agree.
+   */
   passingDraftFilm: string | null;
+  passingProbeFilm: string | null;
   finalFilm: string | null;
   passingDraftRenderer: string | null;
   finalRenderer: string | null;
+  /** Every check run again on the final file and a probe of the final's film at the final's size. */
   finalChecks: CheckFailure[];
 }
 
+type DraftRecord = { renderer: string; filmHash?: string };
+
+/**
+ * The check stage (REQ-TECH-56, 57). Each round runs in a fresh container started for it, fed only the film's
+ * files and the control plane's inputs (the timeline, the beats, the word timings, the voice): nothing the agent
+ * ran can be in it. There the draft (round 0: the render stage's; later: drawn again there) and a probe of the
+ * page are checked. A failure goes to the agent, which works in a container of its own (`check`); when it ends,
+ * every process it left is stopped and its work folder copied out: those files are the film from then on. When a
+ * round passes, the final is rendered in that same round's container, after every process in it is stopped, from
+ * the very files the passing draft was drawn from, and is checked with every check the draft passed. The film
+ * hashes (CheckRecord) must agree, or the stage fails.
+ */
 export const check: StageRunner = async (ctx) => {
   let film = without(await stageFiles(ctx, 'scene_code'), INPUTS);
   const inputs = await filmInputs(ctx, film);
   const rendered = await stageFiles(ctx, 'render');
-  let draft = rendered.get('draft.mp4');
-  let draftRecord = jsonFile<{ renderer: string }>(rendered, 'draft.json', 'the render stage');
-  if (!draft) throw new Error('the render stage saved no draft.mp4');
+  const firstDraft = rendered.get('draft.mp4');
+  if (!firstDraft) throw new Error('the render stage saved no draft.mp4');
+  const firstRecord = jsonFile<DraftRecord>(rendered, 'draft.json', 'the render stage');
   const ceilings = ctx.agentConfig.ceilings.check;
-  const record: CheckRecord = { rounds: [], fixRounds: 0, passingDraftFilm: null, finalFilm: null, passingDraftRenderer: null, finalRenderer: null, finalChecks: [] };
+  const record: CheckRecord = { rounds: [], fixRounds: 0, passingDraftFilm: null, passingProbeFilm: null, finalFilm: null, passingDraftRenderer: null, finalRenderer: null, finalChecks: [] };
   // every agent call of every fix round, priced together and rounded once (lib/agent: callsCostMicros), so the
   // stage's agent cost stays inside its worst case; a runner that reports no calls is priced from its usage
   const agentCalls: CallRecord[] = [];
   const agentCosts: StageCost[] = [];
   let tokensUsed = 0;
   const local = agentDir(ctx, 'check');
-  const draftFile = path.join(ctx.tmp, 'draft.mp4');
   const t0 = Date.now();
   // the container's time (probes, draft renders after fixes, the final) at the PLACEHOLDER rate, bounded by the
   // compute part of the stage's worst case (costs.ts, stageWorstCaseMicros)
@@ -282,80 +298,131 @@ export const check: StageRunner = async (ctx) => {
     const agent = agentCalls.length ? [agentCallsCost(agentCalls, ctx.agentConfig), ...agentCosts] : agentCosts;
     return combineCosts([...agent, ctx.costs[computeSlot]], 'check:agent+render-compute') ?? NO_COST;
   };
+  const hook = beatSpans(inputs.beats, inputs.words, Infinity)[inputs.tl.findIndex((b) => b.type === 'hook')];
+  const probeArgs = (c: JobContainer) => ({ film: filmUrl(c), step: ctx.config.probeStepSeconds, timeoutMs: ctx.config.probeTimeoutMs });
+  const filmFiles = (): FileSet => new Map([...film, ...pick(inputs.files, ['timeline.json', 'beats.json', 'words.json', 'voice.wav'])]);
+  const roundOpts = { jobId: ctx.job.id, config: ctx.config, signal: ctx.signal, log: ctx.log, stage: ctx.stage, attempt: ctx.attempt, hostStage: 'render' };
+
+  // the agent's own container, started at the first fix round and kept for the next ones
+  let agentBox: JobContainer | null = null;
+  const onAbort = () => { void agentBox?.destroy(); };
+  const closeAgentBox = async () => {
+    if (!agentBox) return;
+    const name = agentBox.name;
+    await agentBox.destroy();
+    agentBox = null;
+    ctx.log({ level: 'info', component: 'pipeline.container', ...ids(ctx), message: 'container destroyed', container: name, kind: 'check' });
+  };
+  ctx.signal.addEventListener('abort', onAbort, { once: true });
 
   try {
-    const outcome = await withJobContainer(ctx.host, { jobId: ctx.job.id, config: ctx.config, signal: ctx.signal, log: ctx.log, stage: ctx.stage, attempt: ctx.attempt }, async (c): Promise<StageOutcome> => {
-      await copyIn(c, inputs.files, ctx.log, ids(ctx));
-      const hook = beatSpans(inputs.beats, inputs.words, Infinity)[inputs.tl.findIndex((b) => b.type === 'hook')];
-      for (let round = 0; ; round++) {
-        throwIfAborted(ctx.signal);
-        // 1. the checks on the current draft
-        fs.writeFileSync(draftFile, draft!);
-        const probeArgs = { film: filmUrl(c), step: ctx.config.probeStepSeconds, timeoutMs: ctx.config.probeTimeoutMs };
-        const probe = await probeFilm(c, { ...probeArgs, scale: ctx.config.draftScale, drawWindows: [[0, hook.to]] });
-        const atFinal = ctx.config.finalScale === ctx.config.draftScale ? probe : await probeFilm(c, { ...probeArgs, scale: ctx.config.finalScale, drawWindows: [] });
+    for (let round = 0; ; round++) {
+      throwIfAborted(ctx.signal);
+      // 1. a fresh container fed only the film and the inputs: the draft (drawn again after a fix) and the page probe
+      const outcome = await withJobContainer(ctx.host, roundOpts, async (c): Promise<StageOutcome | { kind: 'fix'; failures: CheckFailure[] }> => {
+        await copyIn(c, filmFiles(), ctx.log, ids(ctx));
+        let draftFile: string, draftRecord: DraftRecord;
+        if (round === 0) {
+          draftFile = path.join(ctx.tmp, 'draft-0.mp4');
+          fs.writeFileSync(draftFile, firstDraft);
+          draftRecord = firstRecord;
+        } else {
+          const again = await renderInContainer(c, { kind: 'draft', config: ctx.config, log: ctx.log, ctx: ids(ctx), outDir: path.join(ctx.tmp, `draft-${round}`) });
+          draftFile = again.file;
+          draftRecord = again.record;
+        }
+        const probe = await probeFilm(c, { ...probeArgs(c), scale: ctx.config.draftScale, drawWindows: [[0, hook.to]] });
+        const atFinal = ctx.config.finalScale === ctx.config.draftScale ? probe : await probeFilm(c, { ...probeArgs(c), scale: ctx.config.finalScale, drawWindows: [] });
         const report: CheckReport = await runChecks({ draftFile, probe, timeline: inputs.tl, scene: inputs.scene, beats: inputs.beats, words: inputs.words, maxStillSeconds: ctx.config.maxStillSeconds });
         const failures = [...report.failures, ...(atFinal === probe ? [] : checkGeometry(atFinal).map((f) => ({ ...f, message: `${f.message} (at the final's size)` })))];
         record.rounds.push({ round, ok: failures.length === 0, failures });
         ctx.log({ level: failures.length ? 'warn' : 'info', component: 'pipeline.check', ...ids(ctx), message: failures.length ? 'draft failed the checks' : 'draft passed the checks', round, failed: failures.map((f) => f.check).join(',') || undefined, measured: report.measured });
-        if (!failures.length) break;
-
-        // 2. a failure goes to the agent, within the stage's round ceiling (REQ-TECH-53, 56)
-        if (record.fixRounds >= ceilings.maxRounds || tokensUsed >= ceilings.maxTokens) {
-          return { kind: 'failed', error: `the draft still fails the checks after ${record.fixRounds} fix round(s), the round ceiling being ${ceilings.maxRounds}: ${failures.map((f) => f.check).join(', ')}`, cost: total() };
+        // the probe and the draft must be of one film: the files in this container (the probe's hash) are the ones the draft was drawn from (its record's)
+        if (!draftRecord.filmHash || probe.filmHash !== draftRecord.filmHash) {
+          return { kind: 'failed', error: `the draft checked in round ${round} was not drawn from the film files the probe looked at (film hashes ${String(draftRecord.filmHash).slice(0, 12)} and ${String(probe.filmHash).slice(0, 12)})`, cost: total() };
         }
-        record.fixRounds += 1;
-        fs.rmSync(local, { recursive: true, force: true });
-        fs.mkdirSync(local, { recursive: true });
-        writeAll(local, film);
-        writeAll(local, pick(inputs.files, ['timeline.json', 'beats.json', 'words.json']));
-        fs.writeFileSync(path.join(local, 'check-report.json'), jsonBuffer({ failures }));
-        await copyIn(c, new Map([['check-report.json', jsonBuffer({ failures })]]), ctx.log, ids(ctx));
-        // the agent's tools act in this stage's container; what it writes is also kept in `local`, read back below
-        const tools = mirroredTools(localFolderTools(local, { signal: ctx.signal }), containerTools(c, { maxTimeoutMs: ctx.agentConfig.toolTimeoutMs ?? 120_000, signal: ctx.signal }));
-        const { end, cost } = await runAgent(ctx, 'check', local, { maxRounds: 1, maxTokens: Math.max(1, ceilings.maxTokens - tokensUsed) }, {
-          tools, inputs: { stage: 'check', timeline: inputs.tl, failures: failures.map((f) => ({ check: f.check, message: f.message })) },
-        });
-        if (end.calls) agentCalls.push(...end.calls);
-        else agentCosts.push(cost);
-        tokensUsed += totalTokens(end.usage);
-        const other = notResult(end, cost);
-        if (other) return other.kind === 'refused' ? { ...other, cost: total() } : { kind: 'failed', error: (other as { error: string }).error, cost: total() };
+        if (failures.length) return { kind: 'fix', failures };
 
-        // 3. the fixed film, drawn again as a draft
-        const fixed = without(readFolder(local), INPUTS);
-        const changed: FileSet = new Map([...fixed].filter(([n, b]) => !film.get(n)?.equals(b)));
-        film = fixed;
-        const v = validateScene(jsonFile(film, 'scene.json', 'the fixed film'), inputs.tl);
-        if (!v.ok) return { kind: 'failed', error: `the fixed scene.json: ${v.reasons.join('; ')}`, cost: total() };
-        inputs.scene = v.scene;
-        if (changed.size) await copyIn(c, changed, ctx.log, ids(ctx));
-        const again = await renderInContainer(c, { kind: 'draft', config: ctx.config, log: ctx.log, ctx: ids(ctx) });
-        draft = again.video;
-        draftRecord = again.record;
-      }
+        // 2. passed: the one full-size render (REQ-TECH-57), here, from these files, with nothing else running
+        record.passingDraftFilm = draftRecord.filmHash;
+        record.passingProbeFilm = probe.filmHash;
+        record.passingDraftRenderer = draftRecord.renderer;
+        // nothing of the agent's is left running for this job, here or in its own container
+        await closeAgentBox();
+        await stopEverything(c);
+        const final = await renderInContainer(c, { kind: 'final', config: ctx.config, log: ctx.log, ctx: ids(ctx), outDir: path.join(ctx.tmp, 'final') });
+        record.finalFilm = final.record.filmHash ?? null;
+        record.finalRenderer = final.record.renderer;
+        // 3. the final checked as the draft was: every check, on its file and on a probe of its film at its own size
+        const finalProbe: ProbeResult = await probeFilm(c, { ...probeArgs(c), scale: ctx.config.finalScale, drawWindows: [[0, hook.to]] });
+        const finalReport = await runChecks({ draftFile: final.file, probe: finalProbe, timeline: inputs.tl, scene: inputs.scene, beats: inputs.beats, words: inputs.words, maxStillSeconds: ctx.config.maxStillSeconds });
+        record.finalChecks = finalReport.failures.map((f) => ({ ...f, message: f.message.replace(/^the draft\b/, 'the final') }));
+        ctx.log({ level: record.finalChecks.length ? 'warn' : 'info', component: 'pipeline.check', ...ids(ctx), message: record.finalChecks.length ? 'final failed the checks' : 'final passed the checks', failed: record.finalChecks.map((f) => f.check).join(',') || undefined });
+        if (record.finalFilm !== record.passingDraftFilm || finalProbe.filmHash !== record.passingDraftFilm) {
+          return { kind: 'failed', error: `the final was not drawn from the film files the passing draft was (film hashes: draft ${String(record.passingDraftFilm).slice(0, 12)}, final ${String(record.finalFilm).slice(0, 12)}, final's probe ${String(finalProbe.filmHash).slice(0, 12)})`, cost: total() };
+        }
+        if (record.finalChecks.length) {
+          return { kind: 'failed', error: `the final render fails the checks the draft passed: ${record.finalChecks.map((f) => `${f.check}: ${f.message}`).join('; ')}`, cost: total() };
+        }
+        return {
+          kind: 'finished',
+          cost: total(),
+          files: new Map([...film, ['draft.mp4', fs.readFileSync(draftFile)], ['final.mp4', fs.readFileSync(final.file)], ['final.json', jsonBuffer(final.record)], ['check.json', jsonBuffer(record)]]),
+        };
+      });
+      if (outcome.kind !== 'fix') return outcome;
+      const { failures } = outcome;
 
-      // 4. the one full-size render (REQ-TECH-57), from the same film files as the passing draft, then its file checked
-      record.passingDraftFilm = filesHash(film);
-      record.passingDraftRenderer = draftRecord.renderer;
-      const final = await renderInContainer(c, { kind: 'final', config: ctx.config, log: ctx.log, ctx: ids(ctx) });
-      record.finalFilm = filesHash(film);
-      record.finalRenderer = final.record.renderer;
-      const finalFile = path.join(ctx.tmp, 'final.mp4');
-      fs.writeFileSync(finalFile, final.video);
-      const small = await readFrames(finalFile, 54, 96);
-      record.finalChecks = [...checkPicture(small), ...checkFrameBands(await readFrames(finalFile, 108, 192)), ...checkLength(await draftSeconds(finalFile), inputs.tl), ...checkSound(await readAudio(finalFile))];
-      if (record.finalChecks.length) {
-        return { kind: 'failed', error: `the final render fails the checks the draft passed: ${record.finalChecks.map((f) => f.message).join('; ')}`, cost: total() };
+      // 4. a failure goes to the agent, within the stage's round ceiling (REQ-TECH-53, 56)
+      if (record.fixRounds >= ceilings.maxRounds || tokensUsed >= ceilings.maxTokens) {
+        return { kind: 'failed', error: `the draft still fails the checks after ${record.fixRounds} fix round(s), the round ceiling being ${ceilings.maxRounds}: ${failures.map((f) => f.check).join(', ')}`, cost: total() };
       }
-      return {
-        kind: 'finished',
-        cost: total(),
-        files: new Map([...film, ['draft.mp4', draft!], ['final.mp4', final.video], ['final.json', jsonBuffer(final.record)], ['check.json', jsonBuffer(record)]]),
-      };
-    });
-    return outcome;
+      record.fixRounds += 1;
+      fs.rmSync(local, { recursive: true, force: true });
+      fs.mkdirSync(local, { recursive: true });
+      writeAll(local, film);
+      writeAll(local, pick(inputs.files, ['timeline.json', 'beats.json', 'words.json']));
+      const report = new Map([['check-report.json', jsonBuffer({ failures })]]);
+      writeAll(local, report);
+      throwIfAborted(ctx.signal);
+      if (!agentBox) {
+        agentBox = await ctx.host.start({ jobId: ctx.job.id, namePrefix: ctx.config.containerPrefix, stage: 'check', ...(ctx.config.workerImage ? { image: ctx.config.workerImage } : {}) });
+        ctx.log({ level: 'info', component: 'pipeline.container', ...ids(ctx), message: 'container started', container: agentBox.name, kind: 'check' });
+        await copyIn(agentBox, new Map([...film, ...pick(inputs.files, ['timeline.json', 'beats.json', 'words.json'])]), ctx.log, ids(ctx));
+      }
+      await copyIn(agentBox, report, ctx.log, ids(ctx));
+      // the agent's tools act in its container; what it writes is also kept in `local`
+      const tools = mirroredTools(localFolderTools(local, { signal: ctx.signal }), containerTools(agentBox, { maxTimeoutMs: ctx.agentConfig.toolTimeoutMs ?? 120_000, signal: ctx.signal }));
+      const { end, cost } = await runAgent(ctx, 'check', local, { maxRounds: 1, maxTokens: Math.max(1, ceilings.maxTokens - tokensUsed) }, {
+        tools, inputs: { stage: 'check', timeline: inputs.tl, failures: failures.map((f) => ({ check: f.check, message: f.message })) },
+      });
+      if (end.calls) agentCalls.push(...end.calls);
+      else agentCosts.push(cost);
+      tokensUsed += totalTokens(end.usage);
+      const other = notResult(end, cost);
+      if (other) return other.kind === 'refused' ? { ...other, cost: total() } : { kind: 'failed', error: (other as { error: string }).error, cost: total() };
+
+      // 5. the fixed film: the agent's container as it now is, with every process it left stopped. Everything copied
+      //    into it (by the stage, and by the agent's own writes, which go to `local` too) is in `local`; copy-out
+      //    gives what changed since it was copied in, and what is gone
+      throwIfAborted(ctx.signal);
+      const out = await agentBox.copyOut({ stopProcesses: true });
+      const now = readFolder(local);
+      for (const n of out.deleted) now.delete(n);
+      for (const [n, b] of out.changed) now.set(n, b);
+      // what came out is now what was copied in, for the next round's copy-out
+      if (out.changed.size) await agentBox.copyIn(out.changed);
+      film = without(now, INPUTS);
+      if (!film.has('film.js')) return { kind: 'failed', error: 'the fixed film has no film.js', cost: total() };
+      let scene: unknown;
+      try { scene = jsonFile(film, 'scene.json', 'the fixed film'); } catch (e) { return { kind: 'failed', error: errorText(e), cost: total() }; }
+      const v = validateScene(scene, inputs.tl);
+      if (!v.ok) return { kind: 'failed', error: `the fixed scene.json: ${v.reasons.join('; ')}`, cost: total() };
+      inputs.scene = v.scene;
+    }
   } finally {
+    ctx.signal.removeEventListener('abort', onAbort);
+    await closeAgentBox();
     ctx.costs[computeSlot] = compute();
   }
 };

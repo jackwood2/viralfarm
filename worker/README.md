@@ -41,7 +41,7 @@ plan({ frames: 210, chunkFrames: 60, fps: 30 });   // [{ first: 0, count: 60 }, 
 node worker/render.mjs --film /engine/films/sample/film.js --first 0 --count 60 [--scale 1] [--fps 30] --out seg.mp4 [--keep-frames dir]
 node worker/join.mjs --audio voice.wav [--audio sound.wav] --out film.mp4 [--min-seconds 1 --max-seconds 180] seg_*.mp4
 node worker/plan.mjs --film … --audio voice.wav --out film.mp4 --beats beats.json --words words.json [--draft] [--scale 1]
-  [--fps 30] [--chunk-frames 60] [--concurrency 2] [--min-seconds 15] [--max-seconds 90] [--time-check-random 2] [--full-time-check]
+  [--fps 30] [--chunk-frames 60] [--concurrency 2] [--min-seconds 15] [--max-seconds 90] [--time-check-random 2]
 node worker/plan.mjs --frames 210 --chunk-frames 60 --fps 30
 ```
 
@@ -58,32 +58,46 @@ file and no record behind.
    first frame), `TIME_CHECK_FRAMES` sampled frames (the last, then evenly back), and `TIME_CHECK_RANDOM`
    frames picked at random between grid points from a seed drawn fresh for this render and recorded, so a film
    cannot know which;
-2. draws **every frame** of its range twice more, in two fresh contexts, at `TIME_CHECK_ORDER_SCALE` (0.125):
-   once forwards and once backwards, and compares them frame by frame. Every frame thus meets a second,
-   different history. With `fullTimeCheck` (`TIME_CHECK_FULL=1`, `--full-time-check`) that pass is at the
-   segment's own size, backwards, against the run's own frames.
+2. **the order pass**: draws every frame of its range once more, **at the range's own size and from the run's
+   own address** (a film cannot tell this pass from the run by its scale, its URL or its canvas), split into
+   `TIME_CHECK_STRIDE` (4) classes: fresh page r draws the frames first + r, first + r + stride, ... latest
+   first. Each frame is compared pixel for pixel with **the run's own frame**, the picture that is delivered.
 
 A film's page also has no storage at all (the engine refuses it), so nothing outlives a page. `join` compares
-each chunk's last-drawn frame with the next chunk's first frame, as pictures and as decoded files.
+each chunk's last-drawn frame with the next chunk's first frame, as pictures and as decoded files, and
+`renderFilm` hashes the film's folder again after the join and refuses the film if it changed while it was drawn.
 
-What is proven: at every grid frame, at the seam, at the sampled and random frames, any two drawings agree
-exactly; and every frame of the range is the same drawn after the frames before it as after the frames after
-it, at the low resolution. What is not proven: that a frame is the same after *every* possible history (no
-check can draw them all); and the order pass is at 0.125 scale, so a film that changes only details smaller than
-about 8 pixels, or that reads its drawing buffer's size, can pass it (`fullTimeCheck` closes the second).
-Cost, measured 2026-12-04 on the sample's frames 60 to 119 (2 s, one chunk), in seconds per rendered second
-(`checkMs` in every record):
+What is proven, for every frame of the range, every time: its picture does not depend on any earlier frame
+having been drawn (in the order pass no earlier frame comes before it), nor on any frame fewer than
+`TIME_CHECK_STRIDE` frames away on either side (none of those comes before it either); and at every grid frame,
+at the seam, at the sampled and the random frames, a fresh page agrees with the run exactly.
 
-| Where | Size | Drawing | Checks | Checks with `fullTimeCheck` |
-|---|---|---|---|---|
-| Worker image, SwiftShader, 4 cores | full, 30 fps | 51 | 31 (+62%) | 63 (+124%) |
-| Worker image, SwiftShader, 4 cores | draft 0.5 | 19 | 28 (+143%) | 28 |
-| Developer Mac, graphics card | full | 7.3 | 9.6 | 9.3 |
+**What is not proven (the limit).** No set of passes short of drawing every frame in its own fresh page can show
+that a frame is the same after *every* possible history. A film whose frame depends on having drawn frames at
+`TIME_CHECK_STRIDE` or more frames away **on both sides** (for example: frame 16 changes if frame 12 or frame 20
+was drawn before it) looks the same in the run (12 comes first) and in the order pass (20 comes first); only
+the fresh draws catch it, which happens when a random frame lands on an affected frame (about
+`TIME_CHECK_RANDOM` in the chunk's non-grid frames; 2 in 56 for a 60-frame chunk at 30 fps). The test
+`tests/req-tech-33.spec.ts` › "LIMIT" shows it passing. Drawing every frame fresh would close it at the cost of a
+page load (the film built again) per frame. Wording suggested for `REQ-TECH-33`: "A frame depends only on its
+time. Every frame of a render is drawn a second time with no earlier frame, and no frame within
+`TIME_CHECK_STRIDE` frames, drawn before it, at the render's own size, and must be identical to the delivered
+frame; grid frames, the frame after each chunk and `TIME_CHECK_RANDOM` random frames are also drawn by a fresh
+browser. A film that fails any of these fails the render. A dependence on frames further away on both sides is
+caught only by the random frames."
 
-Most of the standard cost is the seven fresh pages per 2-second chunk (each builds the film and draws its
-frame 0) and, for a draft, the one full-size comparison frame; checking every frame at full size costs about
-one more drawing of the film. Another container was running on the same machine during the image's
-measurement, so those numbers are an upper bound.
+Cost, measured 2026-12-04 in the worker image (SwiftShader, 4 cores), the sample's frames 60 to 89 (1 s at
+30 fps, one chunk), in seconds per rendered second (`checkMs` in every record; `worker/bench/draft.mjs`):
+
+| Size | Drawing | Checks before (order pass at 0.125, one draft frame) | Checks now |
+|---|---|---|---|
+| full, 30 fps | 46 to 48 | 34.0 (+71%) | 66.6 (+144%) |
+| draft 0.5, 30 fps | 16.8 | 29.5 (+176%) | 38.9 (+232%) |
+
+Whole chunk, start to finish: full size 87.7 s before, 117.7 s now (+34%); draft 48.2 s before, 57.5 s now
+(+19%). The order pass now costs one more drawing of every frame at the render's own size (it was two drawings
+at an eighth of the size), and `TIME_CHECK_STRIDE` page loads per chunk; a draft also draws `DRAFT_MATCH_FRAMES`
+(4) frames at full size per chunk instead of one. Measured one run each, nothing else running.
 
 **Joining (`REQ-TECH-34`, `36`).** `join` refuses: records that are not version-3 segment records;
 segments drawn in another image than the joiner's own (`join` runs where the chunks were drawn);
@@ -147,10 +161,18 @@ remains, and what the container's lack of any network (`REQ-TECH-43`) closes: an
 none of these sees.
 
 **The draft is the final, smaller (`REQ-TECH-39`).** The page is 1080 × 1920 at every scale; only the drawing
-buffers shrink. Each draft segment also draws one of its frames (picked at random) at full size in a fresh
-context and compares them at the scale of 54 × 96 blocks: more than `DRAFT_MATCH_MAX` (3 at a scale of 0.5,
-growing as 0.5 / scale below it) fails the render with `draft-mismatch`. Measured: the sample 0.5 to 1.4; a film
-that draws differently by its drawing buffer's size 11.9.
+buffers shrink. Each draft segment also draws `DRAFT_MATCH_FRAMES` (4) of its frames at full size in one fresh
+context: the segment is cut into that many equal parts and one frame is picked at random in each (from the
+render's recorded seed; `join` checks the record names those frames). Each is compared with the draft's at the
+scale of 54 × 96 blocks, two ways: the mean over the whole frame must not exceed `DRAFT_MATCH_MAX` (a picture
+drawn differently all over), and the mean over any 3 × 3 blocks (60 × 60 px at full size) must not exceed
+`DRAFT_MATCH_LOCAL_MAX` (a subject moved, added or left out: something small that hardly moves the mean). Both
+limits are at a scale of 0.5 and grow as 0.5 / scale below it. Over either, the render fails with
+`draft-mismatch`. Measured: the sample at 0.5, mean 0.5 to 1.4 and local up to 9.7; at 0.25, local up to 20; a
+film that draws differently by its drawing buffer's size, mean 11.9; a 0.35 m box moved between the draft and
+full size, local 113. What is caught every time: a difference over the whole frame or in any 60 × 60 px patch,
+on any frame of a part it covers whole (so, with 4 parts, anything lasting half a chunk); a shorter difference
+is caught with the share of its part it covers. A difference smaller than about 3 × 3 blocks and faint can pass.
 
 `film` is a module path under the repository root, as the engine page takes it. The film's page may load
 only `/engine/`, `/node_modules/three/` and the film's own folder (`REQ-TECH-38`).
@@ -170,9 +192,9 @@ unless `skipSync: true` is passed.
 | `FINAL_FPS` | 30 | |
 | `ENCODE_QP`, `ENCODE_THREADS` | 23, 4 | see below |
 | `TIME_CHECK_FRAMES` | 1 | sampled frames per segment drawn again fresh, on top of the grid frames and the next chunk's first (`REQ-TECH-33`) |
-| `TIME_CHECK_RANDOM`, `TIME_CHECK_ORDER_SCALE`, `TIME_CHECK_FULL` | 2, 0.125, 0 | random frames per segment; the order pass's scale; 1 for the full check (`REQ-TECH-33`) |
+| `TIME_CHECK_RANDOM`, `TIME_CHECK_STRIDE` | 2, 4 | random frames per segment drawn fresh; the order pass's classes (`REQ-TECH-33`). `TIME_CHECK_ORDER_SCALE` and `TIME_CHECK_FULL` are gone: set, they are refused |
 | `CUT_RATIO`, `CUT_NOISE_FLOOR`, `CONTINUOUS_CUT_RATIO`, `CONTINUOUS_WINDOW` | 1.5, 1, 3, 1 s | the shot-list guard (`REQ-TECH-40`) |
-| `DRAFT_MATCH_MAX` | 3 | the draft-against-full-size limit at scale 0.5 (`REQ-TECH-39`) |
+| `DRAFT_MATCH_MAX`, `DRAFT_MATCH_LOCAL_MAX`, `DRAFT_MATCH_FRAMES` | 3, 30, 4 | the draft-against-full-size limits at scale 0.5, whole-frame mean and 3 × 3-block mean; frames compared per segment (`REQ-TECH-39`) |
 | `MIN_FRAME_WIDTH` | 64 | the smallest frame a scale may give; smaller is `bad-input` before a browser starts |
 | `AUDIO_START` | `trim-priming-silent-start` | decision 42: also `late-21ms`, `edit-list` |
 | `ENGINE_BROWSER` | `chrome` (`swiftshader` in the image) | which browser draws; in `swiftshader` mode the browser's renderer string must say SwiftShader |
@@ -212,7 +234,7 @@ With `DRAFT_FPS` 15 against 30, a draft costs about a fifth of the final's drawi
 ## The image
 
 ```
-docker build -f worker/Dockerfile -t viralfarm-worker .
+docker build -f worker/Dockerfile -t viralfarm-worker .          # the tests use the tag viralfarm-worker:test
 docker run --rm --init --shm-size=2g viralfarm-worker node worker/render.mjs --film /engine/films/sample/film.js --first 99 --count 1 --out /tmp/seg.mp4
 ```
 

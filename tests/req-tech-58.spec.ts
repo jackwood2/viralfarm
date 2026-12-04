@@ -5,7 +5,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { expireLeases, readJob } from '../lib/jobs';
-import { submitIdea, runJob, runNextStage, memoryLog, StandInVoice, type WorkerDeps, type LogEvent } from '../lib/pipeline';
+import { submitIdea, runJob, runNextStage, memoryLog, StandInVoice, jsonLog, type WorkerDeps, type LogEvent } from '../lib/pipeline';
 import { makeCreator } from './helpers/ledger-db';
 import {
   pipelineSkipReason, removePipelineContainers, pipelineContainers, countingHost, pipelineTestConfig, agentTestConfig, jobsTestConfig,
@@ -14,6 +14,28 @@ import {
 
 const skip = pipelineSkipReason();
 if (skip) console.log(`REQ-TECH-58 ${skip}`);
+
+describe('REQ-TECH-58 / 65: the worker\'s own log lines go through lib/ops\'s redacting logger', () => {
+  it('a failure\'s text, a key and the idea never reach a line; ids, the stage, durations, costs and codes do', () => {
+    const key = 'sk-ant-api03-' + 'Z'.repeat(40), idea = 'a hamster that doubles every hour';
+    const lines: string[] = [];
+    const write = process.stdout.write.bind(process.stdout);
+    (process.stdout as unknown as { write: unknown }).write = (chunk: unknown) => { lines.push(String(chunk)); return true; };
+    const job = randomUUID();
+    try {
+      jsonLog({ level: 'warn', component: 'pipeline.worker', job, stage: 'check', attempt: 2, message: 'stage failed', ms: 1234.4, costMicros: 5000,
+        error: `the draft render failed: [draft-mismatch] provider replied 401 {"key":"${key}","idea":"${idea}"}`, idea, reply: `{"key":"${key}"}`, failed: 'hook_text,subject' });
+      jsonLog({ level: 'info', component: 'pipeline.check', job, stage: 'check', attempt: 1, message: `stage ${key}` });
+    } finally {
+      (process.stdout as unknown as { write: unknown }).write = write;
+    }
+    expect(lines).toHaveLength(2);
+    const [a, b] = lines.map((l) => JSON.parse(l));
+    for (const l of lines) { expect(l).not.toContain(key); expect(l).not.toContain(idea); expect(l).not.toContain('provider replied'); }
+    expect(a).toMatchObject({ level: 'warn', component: 'pipeline.worker', message: 'stage failed', jobId: job, stage: 'check', attempt: 2, durationMs: 1234, costMicros: 5000, code: 'hook_text:subject', errorName: 'Error' });
+    expect(b.message).not.toContain(key);
+  });
+});
 
 describe.skipIf(!!skip)('REQ-TECH-58: the worker', () => {
   let t: Awaited<ReturnType<typeof pipelineDb>>;

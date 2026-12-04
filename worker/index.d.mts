@@ -3,8 +3,8 @@
 export interface Config {
   DRAFT_SCALE: number; DRAFT_FPS: number; SYNC_TOLERANCE_MS: number; PAGE_READY_TIMEOUT: number; FRAME_TIMEOUT: number;
   MIN_VIDEO_SECONDS: number; MAX_VIDEO_SECONDS: number; FINAL_FPS: number; ENCODE_QP: number; ENCODE_THREADS: number;
-  TIME_CHECK_FRAMES: number; TIME_CHECK_RANDOM: number; TIME_CHECK_ORDER_SCALE: number; TIME_CHECK_FULL: number;
-  DRAFT_MATCH_MAX: number; MIN_FRAME_WIDTH: number; CUT_RATIO: number; CUT_NOISE_FLOOR: number; CONTINUOUS_CUT_RATIO: number;
+  TIME_CHECK_FRAMES: number; TIME_CHECK_RANDOM: number; TIME_CHECK_STRIDE: number;
+  DRAFT_MATCH_MAX: number; DRAFT_MATCH_LOCAL_MAX: number; DRAFT_MATCH_FRAMES: number; MIN_FRAME_WIDTH: number; CUT_RATIO: number; CUT_NOISE_FLOOR: number; CONTINUOUS_CUT_RATIO: number;
   CONTINUOUS_WINDOW: number; AUDIO_START: 'trim-priming-silent-start' | 'late-21ms' | 'edit-list';
 }
 export function config(): Config;
@@ -21,7 +21,7 @@ export class RenderError extends Error {
 export type Mode = 'chrome' | 'swiftshader';
 export interface RenderOptions {
   film: string; first: number; count: number; scale?: number; fps?: number; out: string; mode?: Mode;
-  pageReadyTimeout?: number; frameTimeout?: number; timeCheckFrames?: number; timeCheckRandom?: number; fullTimeCheck?: boolean;
+  pageReadyTimeout?: number; frameTimeout?: number; timeCheckFrames?: number; timeCheckRandom?: number;
   inputs?: unknown; filmHash?: string; keepFrames?: string | null; log?: ((line: string) => void) | null;
 }
 export interface SegmentRecord {
@@ -29,10 +29,10 @@ export interface SegmentRecord {
   width: number; height: number; seconds: number; renderer: string; browser: string; mode: Mode; image: string;
   gop: number; filmFrames: number; encoder: { ffmpeg: string; args: string[] }; sha256: string;
   head: { frame: number; png: string; decoded: string }; tail: { frame: number; png: string; decoded: string } | null;
-  timeCheckPlan: { sampled: number; random: number; seed: string; full: boolean };
+  timeCheckPlan: { sampled: number; random: number; seed: string; stride: number };
   timeCheck: { frame: number; differing: number; why: string }[];
-  orderCheck: { frames: number; scale: number; full: boolean; differing: number };
-  draftCheck: { frame: number; change: number; max: number } | null; checkMs: number;
+  orderCheck: { frames: number; scale: number; stride: number; differing: number };
+  draftCheck: { frames: { frame: number; change: number; local: number; at: [number, number] }[]; frame: number | null; change: number; max: number; local: number; localMax: number } | null; checkMs: number;
   loaded: string[]; blocked: string[]; file: string; drawMsPerFrame: number; totalMs: number;
 }
 export function render(opts: RenderOptions): Promise<SegmentRecord>;
@@ -41,11 +41,13 @@ export function recordPath(file: string): string;
 export function timeCheckSamples(first: number, count: number, k: number): number[];
 export function checkedFrames(first: number, count: number, k: number, gop: number, filmN: number): { frames: number[]; tail: number | null };
 export function randomFrames(first: number, count: number, gop: number, r: number, seed: string): number[];
+export function draftMatchFrames(first: number, count: number, k: number, seed: string): number[];
+export function localChange(a: number[], b: number[], gx?: number, gy?: number): { value: number; at: [number, number] };
 export function filmHash(film: string, inputs?: unknown): string;
 export function firstFrameMd5(file: string): Promise<string>;
 
 export interface FilmRecord {
-  kind: 'film'; version: number; film: string; frames: number; fps: number; width: number; height: number;
+  kind: 'film'; version: number; film: string; filmHash: string; frames: number; fps: number; width: number; height: number;
   seconds: number; audioSeconds: number; videoSeconds: number; renderer: string; browser: string; mode: Mode;
   image: string; encoder: { ffmpeg: string; args: string[] }; segments: { file: string; first: number; count: number }[];
   audio: string[]; audioStart: string; audioAdvanceSamples: number; sha256: string; file: string; [extra: string]: unknown;
@@ -83,7 +85,7 @@ export interface RenderFilmOptions {
   film: string; audio: string | string[]; out: string; draft?: boolean; scale?: number; fps?: number; chunkFrames?: number;
   concurrency?: number; beats?: Beat[]; words?: Word[] | string; skipSync?: boolean; keepSegments?: boolean;
   lengthBounds?: { min: number; max: number }; mode?: Mode; pageReadyTimeout?: number; frameTimeout?: number;
-  timeCheckFrames?: number; timeCheckRandom?: number; fullTimeCheck?: boolean; log?: ((line: string) => void) | null;
+  timeCheckFrames?: number; timeCheckRandom?: number; log?: ((line: string) => void) | null;
 }
 export function renderFilm(opts: RenderFilmOptions): Promise<{ file: string; record: FilmRecord; segments: string[]; segmentRecords: SegmentRecord[]; sync: SyncResult | null }>;
 

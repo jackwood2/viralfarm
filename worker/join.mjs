@@ -14,7 +14,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { RenderError } from './errors.mjs';
-import { readRecord, recordPath, parseArgs, runCommand, checkedFrames, randomFrames, firstFrameMd5 } from './render.mjs';
+import { readRecord, recordPath, parseArgs, runCommand, checkedFrames, randomFrames, draftMatchFrames, firstFrameMd5 } from './render.mjs';
 import { imageIdentity } from './identity.mjs';
 import { config } from './config.mjs';
 import { run, probe, durationOf, topLevelBoxes, sha256File, decodeProblems, editLists } from './ffmpeg.mjs';
@@ -52,7 +52,11 @@ export async function join({ segments, audio, out, lengthBounds = null, expectFr
     const need = [...checkedFrames(r.first, r.count, plan.sampled, r.gop, r.filmFrames).frames, ...randomFrames(r.first, r.count, r.gop, plan.random, plan.seed || '0')];
     const done = new Map((r.timeCheck || []).map((x) => [x.frame, x.differing]));
     const missing = [...new Set(need)].filter((n) => done.get(n) !== 0);
-    if (missing.length || !r.orderCheck || r.orderCheck.frames !== r.count || r.orderCheck.differing !== 0 || (r.scale < 1 && !r.draftCheck)) {
+    // the order pass at the segment's own size; a draft compared with full size at the frames its seed names
+    const order = r.orderCheck, draft = r.draftCheck;
+    const draftFrames = r.scale < 1 ? draftMatchFrames(r.first, r.count, config().DRAFT_MATCH_FRAMES, plan.seed || '0') : [];
+    const draftOk = r.scale >= 1 || (draft && Array.isArray(draft.frames) && JSON.stringify(draft.frames.map((x) => x.frame)) === JSON.stringify(draftFrames));
+    if (missing.length || !order || order.frames !== r.count || order.differing !== 0 || order.scale !== r.scale || !(order.stride >= 1) || !draftOk) {
       throw new RenderError('join-mismatch', `${path.basename(s.file)}'s record does not show the time checks its plan requires${missing.length ? ` (frames ${missing.join(', ')})` : ''}; render it again`);
     }
   }
@@ -166,7 +170,7 @@ export async function join({ segments, audio, out, lengthBounds = null, expectFr
     fs.renameSync(partial, outAbs);
 
     const rec = {
-      kind: 'film', version: 1, film: first.rec.film, frames, fps, width: first.rec.width, height: first.rec.height,
+      kind: 'film', version: 1, film: first.rec.film, filmHash: first.rec.filmHash, frames, fps, width: first.rec.width, height: first.rec.height,
       seconds, audioSeconds: aSec, videoSeconds: vSec,
       renderer: first.rec.renderer, browser: first.rec.browser, mode: first.rec.mode, image: first.rec.image, encoder: first.rec.encoder,
       segments: segs.map((s) => ({ file: path.basename(s.file), first: s.rec.first, count: s.rec.count })),

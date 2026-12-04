@@ -6,7 +6,7 @@
 //           await renderFilm({ film, audio: 'voice.wav', out: 'draft.mp4', beats, words, draft: true })                // draft
 // Command:  node worker/plan.mjs --film /engine/films/sample/film.js --audio voice.wav --out film.mp4
 //             --beats beats.json --words words.json [--draft] [--scale 1] [--fps 30] [--chunk-frames 60] [--concurrency 2]
-//             [--min-seconds 15] [--max-seconds 90] [--time-check-random 2] [--full-time-check] [--keep-segments] [--skip-sync]
+//             [--min-seconds 15] [--max-seconds 90] [--time-check-random 2] [--keep-segments] [--skip-sync]
 //           node worker/plan.mjs --frames 210 --chunk-frames 60 --fps 30          (prints the plan only)
 //
 // renderFilm: reads the film's length and shots; checks the beats against the word timings before drawing
@@ -18,7 +18,7 @@ import { fileURLToPath } from 'node:url';
 import { config } from './config.mjs';
 import { RenderError } from './errors.mjs';
 import { openFilm } from './page.mjs';
-import { render, parseArgs, runCommand, filmHash } from './render.mjs';
+import { render, parseArgs, runCommand, filmHash, recordPath } from './render.mjs';
 import { join } from './join.mjs';
 import { gopFor } from './ffmpeg.mjs';
 import { checkSync, describeSyncFailures } from './sync.mjs';
@@ -80,7 +80,7 @@ async function pool(tasks, n) {
 export async function renderFilm(opts = {}) {
   const c = config();
   const { film, audio, out, draft = false, beats, words, skipSync = false, keepSegments = false, concurrency = 1, mode,
-    pageReadyTimeout = c.PAGE_READY_TIMEOUT, frameTimeout, timeCheckFrames, timeCheckRandom, fullTimeCheck, log = null } = opts;
+    pageReadyTimeout = c.PAGE_READY_TIMEOUT, frameTimeout, timeCheckFrames, timeCheckRandom, log = null } = opts;
   const fps = opts.fps ?? (draft ? c.DRAFT_FPS : c.FINAL_FPS);
   const scale = opts.scale ?? (draft ? c.DRAFT_SCALE : 1);
   const chunkFrames = opts.chunkFrames ?? 2 * fps;
@@ -124,11 +124,17 @@ export async function renderFilm(opts = {}) {
   try {
     const segmentRecords = await pool(chunks.map((ch, i) => () => {
       if (log) log(`chunk ${i + 1}/${chunks.length}: frames ${ch.first} to ${ch.first + ch.count - 1}`);
-      return render({ film, ...ch, scale, fps, out: segments[i], mode, pageReadyTimeout, frameTimeout, timeCheckFrames, timeCheckRandom, fullTimeCheck, inputs, filmHash: hash });
+      return render({ film, ...ch, scale, fps, out: segments[i], mode, pageReadyTimeout, frameTimeout, timeCheckFrames, timeCheckRandom, inputs, filmHash: hash });
     }), concurrency);
 
     // 3. joined, with the audio
     const record = await join({ segments, audio, out: outAbs, lengthBounds, expectFrames: frames, extra: { draft, scale, sync } });
+    // the film's folder hashed again now every chunk is drawn: a film changed while its chunks were drawn (by
+    // anything else running where they were drawn) gives chunks of two versions under one hash
+    if (filmHash(film, inputs) !== hash) {
+      for (const f of [outAbs, recordPath(outAbs)]) fs.rmSync(f, { force: true });
+      throw new RenderError('bad-input', `the film's files changed while it was being drawn (its hash before the first chunk and after the join differ): the chunks are not of one film`);
+    }
     return { file: outAbs, record, segments: keepSegments ? segments : [], segmentRecords, sync };
   } finally {
     if (!keepSegments) fs.rmSync(parts, { recursive: true, force: true });
@@ -137,7 +143,7 @@ export async function renderFilm(opts = {}) {
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   runCommand(async () => {
-    const a = parseArgs(process.argv.slice(2), ['draft', 'keepSegments', 'skipSync', 'verbose', 'fullTimeCheck']);
+    const a = parseArgs(process.argv.slice(2), ['draft', 'keepSegments', 'skipSync', 'verbose']);
     const num = (v) => (v === undefined ? undefined : Number(v));
     if (!a.film && a.frames) return plan({ frames: num(a.frames), chunkFrames: num(a.chunkFrames), fps: num(a.fps) ?? config().FINAL_FPS });
     const json = (f) => (f === undefined ? undefined : JSON.parse(fs.readFileSync(f, 'utf8')));
@@ -145,7 +151,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       film: a.film, audio: a.audio, out: a.out, draft: !!a.draft, scale: num(a.scale), fps: num(a.fps), chunkFrames: num(a.chunkFrames),
       concurrency: num(a.concurrency) ?? 1, beats: json(a.beats), words: json(a.words), skipSync: !!a.skipSync, keepSegments: !!a.keepSegments,
       pageReadyTimeout: num(a.pageReadyTimeout), frameTimeout: num(a.frameTimeout), timeCheckFrames: num(a.timeCheckFrames),
-      timeCheckRandom: num(a.timeCheckRandom), fullTimeCheck: a.fullTimeCheck ? true : undefined,
+      timeCheckRandom: num(a.timeCheckRandom),
       lengthBounds: a.minSeconds !== undefined || a.maxSeconds !== undefined
         ? { min: Number(a.minSeconds ?? config().MIN_VIDEO_SECONDS), max: Number(a.maxSeconds ?? config().MAX_VIDEO_SECONDS) } : undefined,
       log: a.verbose ? (s) => process.stderr.write(s + '\n') : null,

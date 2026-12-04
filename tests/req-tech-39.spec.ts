@@ -7,7 +7,7 @@
 // the full-size composition. The second half of the row (the check stage, then one final render) belongs to the
 // job pipeline and REQ-PROD-55 and is not tested here.
 import { describe, it, expect, afterAll } from 'vitest';
-import { renderFilm, render, filmInfo, filmFrames, config, blocks, change } from '../worker/index.mjs';
+import { renderFilm, render, filmInfo, filmFrames, config, blocks, change, draftMatchFrames, localChange } from '../worker/index.mjs';
 import { openPage, still, diffPngs } from '../engine/tools/page.mjs';
 import { SAMPLE, SAMPLE_BEATS, sampleWords, tempDir, makeTone, probeJson, fixtureFilm } from './helpers/worker-media';
 
@@ -76,9 +76,42 @@ describe('REQ-TECH-39 the draft render', () => {
   it('a draft records its comparison with the full-size picture, and a film that draws differently at the draft size is refused', async () => {
     const ok = await render({ film: SAMPLE, first: 30, count: 15, scale: 0.5, fps: 30, out: tmp.file('dc.mp4') });
     expect(ok.draftCheck!.change).toBeLessThan(ok.draftCheck!.max);
+    expect(ok.draftCheck!.local).toBeLessThan(ok.draftCheck!.localMax);
+    // DRAFT_MATCH_FRAMES frames, the ones the recorded seed names
+    expect(ok.draftCheck!.frames.map((x) => x.frame)).toEqual(draftMatchFrames(30, 15, config().DRAFT_MATCH_FRAMES, ok.timeCheckPlan.seed));
+    console.log(`REQ-TECH-39 sample draft check: ${JSON.stringify(ok.draftCheck)}`);
     const e: any = await render({ film: fixtureFilm('reads-backing-size'), first: 0, count: 15, scale: 0.5, fps: 30, out: tmp.file('rb.mp4') }).catch((x: any) => x);
     expect(e.code).toBe('draft-mismatch');
     expect(e.message).toMatch(/is not the picture drawn at full size \(mean difference of 54 x 96 blocks [0-9.]+ of 255, more than 3/);
+  });
+
+  it('the compared frames: one in each of DRAFT_MATCH_FRAMES equal parts of the segment, so a difference covering any whole part is always seen', () => {
+    for (const seed of ['00000000', '7f3a9c01', 'ffffffff', 'a1b2c3d4']) {
+      const f = draftMatchFrames(0, 30, 4, seed);
+      expect(f).toHaveLength(4);
+      // parts 0-6, 7-14, 15-21, 22-29
+      expect(f[0]).toBeGreaterThanOrEqual(0); expect(f[0]).toBeLessThanOrEqual(6);
+      expect(f[1]).toBeGreaterThanOrEqual(7); expect(f[1]).toBeLessThanOrEqual(14);
+      expect(f[2]).toBeGreaterThanOrEqual(15); expect(f[2]).toBeLessThanOrEqual(21);
+      expect(f[3]).toBeGreaterThanOrEqual(22); expect(f[3]).toBeLessThanOrEqual(29);
+    }
+    expect(draftMatchFrames(10, 2, 4, '00000000')).toEqual([10, 11]);           // never more frames than the segment has
+    expect(draftMatchFrames(0, 30, 4, 'abc')).toEqual(draftMatchFrames(0, 30, 4, 'abc'));
+  });
+
+  it('the local measure: a difference in a 3 x 3 block patch counts in full there, however small a share of the frame it is', () => {
+    const a = new Array(54 * 96).fill(100), b = [...a];
+    for (const [x, y] of [[10, 20], [11, 20], [10, 21], [11, 21]]) b[y * 54 + x] = 200;   // 40 x 40 px at full size
+    expect(change(a, b)).toBeLessThan(0.1);                                     // the whole-frame mean barely moves
+    const l = localChange(a, b);
+    expect(l.value).toBeCloseTo(400 / 9, 5);
+    expect([10, 11]).toContain(l.at[0]);
+  });
+
+  it('a small subject drawn in one place in the draft and elsewhere at full size is refused (the local measure), every time', async () => {
+    const e: any = await render({ film: '/tests/fixtures/render-verify3/draft-moves-subject/film.js', first: 0, count: 15, fps: 15, scale: 0.5, out: tmp.file('mv.mp4') }).catch((x: any) => x);
+    expect(e.code).toBe('draft-mismatch');
+    expect(e.message).toMatch(/around block \(\d+, \d+\).*mean difference over 3 x 3 blocks [0-9.]+ of 255, more than 30/);
   });
 
   it('DRAFT_SCALE and DRAFT_FPS are read from the environment', () => {

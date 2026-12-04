@@ -13,11 +13,11 @@ const list = scales.length ? scales : [1, config().DRAFT_SCALE];
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vf-draft-bench-'));
 try {
   for (const scale of list) {
-    for (const full of process.env.BENCH_FULL ? [false, true] : [false]) {
+    {
       const t0 = Date.now();
-      const r = await render({ film: '/engine/films/sample/film.js', first, count, scale, fps: 30, out: path.join(dir, `s${scale}.mp4`), fullTimeCheck: full });
+      const r = await render({ film: '/engine/films/sample/film.js', first, count, scale, fps: 30, out: path.join(dir, `s${scale}.mp4`) });
       const perSecond = (ms) => +((ms / 1000) / (count / 30)).toFixed(2);
-      console.log(JSON.stringify({ scale, full, size: `${r.width}x${r.height}`, frames: count, first, drawSecondsPerFrame: +(r.drawMsPerFrame / 1000).toFixed(2),
+      console.log(JSON.stringify({ scale, stride: r.orderCheck.stride, draftFrames: r.draftCheck?.frames.length ?? 0, size: `${r.width}x${r.height}`, frames: count, first, drawSecondsPerFrame: +(r.drawMsPerFrame / 1000).toFixed(2),
         drawingSecondsPerRenderedSecond: perSecond(r.drawMsPerFrame * count), checkSecondsPerRenderedSecond: perSecond(r.checkMs), totalSeconds: +((Date.now() - t0) / 1000).toFixed(1), checkedFrames: r.timeCheck.length, renderer: r.renderer }));
     }
   }

@@ -135,6 +135,8 @@ describe.skipIf(!!skip)('REQ-TECH-60: one job end to end with stand-ins', () => 
     const rec = jsonFile<CheckRecord>(checkFiles, 'check.json', 'check');
     expect(rec.rounds).toEqual([{ round: 0, ok: true, failures: [] }]);
     expect(rec.finalFilm).toBe(rec.passingDraftFilm);                             // REQ-TECH-57: same film files, same renderer
+    expect(rec.passingProbeFilm).toBe(rec.passingDraftFilm);
+    expect(rec.finalChecks).toEqual([]);                                          // REQ-TECH-56: the final checked as the draft was
     expect(rec.finalRenderer).toBe(rec.passingDraftRenderer);
     expect(rec.finalRenderer).toMatch(/SwiftShader/);                             // drawn in the hardened container's browser
     expect(rendersLogged(d.log, 'final')).toBe(1);
@@ -157,8 +159,9 @@ describe.skipIf(!!skip)('REQ-TECH-60: one job end to end with stand-ins', () => 
     expect(caps.manual).toMatchObject({ capCredits: 10_000, spentCredits: spent, reservedCredits: 0, remainingCredits: 10_000 - spent });
     expect(caps.autopilot.spentCredits).toBe(0);
 
-    // the job's containers: one for the render, one for the check, both gone; paid calls made outside them
-    expect(d.host.starts.map((s) => [s.jobId])).toEqual([[job.id], [job.id]]);
+    // the job's containers: one for the render, one for the check (its draft passed at once: no agent container), both
+    // started for the render's limits and both gone; paid calls made outside them
+    expect(d.host.starts.map((s) => [s.jobId, s.stage])).toEqual([[job.id, 'render'], [job.id, 'render']]);
     expect(pipelineContainers()).toEqual([]);
     expect(d.agent.calls.map((x) => x.stage)).toEqual(['screen', 'timeline', 'scene_code']);
     expect(d.voice.calls).toHaveLength(1);

@@ -42,17 +42,22 @@ const DEFAULTS = {
   // a new browser context, and compared pixel for pixel with the run: every keyframe-grid frame and the frame
   // after the segment (always), TIME_CHECK_FRAMES sampled frames (the last, then evenly back), and
   // TIME_CHECK_RANDOM frames picked at random between grid points (the seed, drawn fresh for every render, is
-  // recorded). And every frame of the segment drawn twice more, at TIME_CHECK_ORDER_SCALE, in fresh contexts,
-  // once forwards and once backwards, compared frame by frame. TIME_CHECK_FULL = 1 replaces that low-resolution
-  // pass with one at the segment's own size, backwards, compared with the run's own frames.
+  // recorded). And the order pass: every frame of the segment drawn again at the run's own size, in
+  // TIME_CHECK_STRIDE fresh pages (page r draws the frames r, r + stride, ... of the segment, latest first), and
+  // compared with the run's own frames. A two-sided history reaching fewer than TIME_CHECK_STRIDE frames is
+  // caught every time; one reaching further is caught only by the fresh draws above.
   TIME_CHECK_FRAMES: 1,
   TIME_CHECK_RANDOM: 2,
-  TIME_CHECK_ORDER_SCALE: 0.125,
-  TIME_CHECK_FULL: 0,
-  // REQ-TECH-39: a draft also draws one of its frames (picked at random) at full size in a fresh context and
-  // compares the two at the scale of 54 x 96 blocks: the mean block difference must not exceed DRAFT_MATCH_MAX
-  // (0 to 255). Calibrated on the sample: 0.47 to 0.86; a film that changes its picture with the drawing size: 4+.
+  TIME_CHECK_STRIDE: 4,
+  // REQ-TECH-39: a draft also draws DRAFT_MATCH_FRAMES of its frames (one at random in each of that many equal
+  // parts of the segment) at full size in one fresh context, and compares each with the draft's at the scale of
+  // 54 x 96 blocks: the mean block difference must not exceed DRAFT_MATCH_MAX, and the mean over any 3 x 3 blocks
+  // (60 x 60 px at full size) DRAFT_MATCH_LOCAL_MAX (both 0 to 255, at a scale of 0.5; they grow as 0.5 / scale
+  // below it). Calibrated on the sample: mean 0.47 to 1.4, local up to 9 (0.5); local up to 20 (0.25); a film that
+  // changes its picture with the drawing size: mean 4+; a 0.35 m box moved: local 113.
   DRAFT_MATCH_MAX: 3,
+  DRAFT_MATCH_LOCAL_MAX: 30,
+  DRAFT_MATCH_FRAMES: 4,
   // REQ-TECH-32: the smallest frame a scale may give (its width, pixels); smaller is refused before a browser starts.
   MIN_FRAME_WIDTH: 64,
   // REQ-TECH-40, the cut guard (worker/cuts.mjs). The picture's change into a frame is the mean absolute
@@ -71,6 +76,10 @@ const DEFAULTS = {
 
 /** The config constants, from the environment where set. Throws on a value that is not a number. */
 export function config() {
+  // settings that no longer exist: set, they would be a check someone believes is running
+  for (const gone of ['TIME_CHECK_ORDER_SCALE', 'TIME_CHECK_FULL']) {
+    if ((process.env[gone] || '').trim()) throw new Error(`config: ${gone} is no longer a setting: the order pass is always at the segment's own size (TIME_CHECK_STRIDE; worker/README.md)`);
+  }
   const out = {};
   for (const [name, allowed] of Object.entries(CHOICES)) {
     const raw = (process.env[name] || '').trim();
@@ -86,8 +95,7 @@ export function config() {
   }
   if (!(out.DRAFT_SCALE > 0 && out.DRAFT_SCALE <= 1)) throw new Error(`config: DRAFT_SCALE must be in (0, 1], not ${out.DRAFT_SCALE}`);
   if (!(out.CUT_RATIO >= 1) || !(out.CONTINUOUS_CUT_RATIO >= 1)) throw new Error('config: CUT_RATIO and CONTINUOUS_CUT_RATIO must be at least 1');
-  if (!(out.TIME_CHECK_ORDER_SCALE > 0 && out.TIME_CHECK_ORDER_SCALE <= 1)) throw new Error(`config: TIME_CHECK_ORDER_SCALE must be in (0, 1], not ${out.TIME_CHECK_ORDER_SCALE}`);
-  for (const k of ['DRAFT_FPS', 'FINAL_FPS', 'ENCODE_THREADS', 'TIME_CHECK_FRAMES']) {
+  for (const k of ['DRAFT_FPS', 'FINAL_FPS', 'ENCODE_THREADS', 'TIME_CHECK_FRAMES', 'TIME_CHECK_STRIDE', 'DRAFT_MATCH_FRAMES']) {
     if (!Number.isInteger(out[k]) || out[k] < 1) throw new Error(`config: ${k} must be a whole number of at least 1, not ${out[k]}`);
   }
   if (out.MIN_VIDEO_SECONDS > out.MAX_VIDEO_SECONDS) throw new Error('config: MIN_VIDEO_SECONDS is above MAX_VIDEO_SECONDS');
