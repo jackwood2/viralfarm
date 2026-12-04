@@ -52,12 +52,22 @@ export interface Buckets {
 
 const CHARGES = new Set(['model', 'screening', 'voice', 'renderer']);
 
+/**
+ * SQL for a purchase's expiry instant, given the alias of its row (`p`) and the parameter holding BOUGHT_CREDITS_MONTHS
+ * (`$2`): created_at plus the months recorded on the purchase (the setting, for a purchase that recorded none: one
+ * written around the insert trigger) ON THE UTC CALENDAR, whatever the session's TimeZone (timestamptz plus months is
+ * computed on the session's calendar; RISK of docs/verification/credits-gateway-3-2026-12-04.md). The migration's
+ * insert trigger uses the same expression.
+ */
+export const purchaseExpiresAtSql = (row: string, monthsParam: string) =>
+  `timezone('UTC', timezone('UTC', ${row}.created_at) + make_interval(months => coalesce(${row}.expires_after_months, ${monthsParam}::int)))`;
+
 /** The creator's entries, oldest first by id, with each purchase's expiry time. */
 export async function loadEntries(tx: Tx, creatorId: string, boughtMonths: number): Promise<EntryRow[]> {
   const { rows } = await tx.query(
-    `select id, kind, micro_credits, created_at, billing_month, returns_entry_id, expires_entry_id, rollover_cap_micro_credits,
-            case when kind = 'purchase' then created_at + make_interval(months => $2) end as expires_at
-       from credit_entries where creator_id = $1 order by id`,
+    `select e.id, e.kind, e.micro_credits, e.created_at, e.billing_month, e.returns_entry_id, e.expires_entry_id, e.rollover_cap_micro_credits,
+            case when e.kind = 'purchase' then ${purchaseExpiresAtSql('e', '$2')} end as expires_at
+       from credit_entries e where e.creator_id = $1 order by e.id`,
     [creatorId, boughtMonths],
   );
   return rows.map((r) => ({
@@ -160,4 +170,13 @@ export function derive(rows: EntryRow[]): Buckets {
   const parts = plan + lots.reduce((t, l) => t + l.remaining, 0) - deficit;
   if (sum !== parts) throw new Error(`credits: the derived buckets (${parts}) do not add up to the balance (${sum})`);
   return { plan, deficit, lots };
+}
+
+/**
+ * C3-2: what is left of purchases past their expiry instant at `at` and not yet expired by an entry. Nothing draws on
+ * such a lot after its expiry instant (above), so this is exactly what its purchase_expiry entry will take: the balance
+ * a check uses is the sum of the entries less this, at once, and the entry written later changes nothing.
+ */
+export function dueUnexpired(b: Buckets, at: Date): number {
+  return b.lots.reduce((t, l) => t + (!l.expired && l.expiresAt.getTime() <= at.getTime() ? l.remaining : 0), 0);
 }

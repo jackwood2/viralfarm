@@ -43,12 +43,22 @@ export interface MeasuredCall {
   unpricedReason?: string;
 }
 
+/**
+ * What a run's calls are charged as (item 7 of the third credits-gateway fix): `model`, the agent's calls (the
+ * default), or `screening`, the screener's (REQ-PROD-58, 68). Carried by the run credential
+ * (`issueRunCredential({ kind })`) into `openCall`, so one Charger and one record serve both.
+ */
+export type CallKind = 'model' | 'screening';
+
 /** What the gateway needs from the credit balance. All amounts are millionths of a US dollar. */
 export interface Charger {
   /** False when the balance is zero or below. */
   canSpend(creatorId: string): Promise<boolean>;
-  /** Recorded BEFORE the request is forwarded. `runId` is the run credential's run. */
-  openCall(call: { callId: string; creatorId: string; projectId: string; runId: string; model: string }): Promise<void>;
+  /**
+   * Recorded BEFORE the request is forwarded. `runId` is the run credential's run. `kind` is present only when the run
+   * credential was issued with one (absent: `model`).
+   */
+  openCall(call: { callId: string; creatorId: string; projectId: string; runId: string; model: string; kind?: CallKind }): Promise<void>;
   /**
    * Records the call's measured cost and deducts it (a floor when `confirmed` is false, then also raised to the
    * team). Retried by the gateway when it throws, so it must be idempotent for the same call and figures.
@@ -132,4 +142,35 @@ export interface GatewayOptions {
   clientBufferTotalBytes?: number;
   /** How long close() lets calls in flight finish and be charged before cutting them (default 30,000 ms). */
   closeGraceMs?: number;
+  /**
+   * G3-2: the most held for all the connections of ONE creator together (default the smaller of 64 MiB and
+   * clientBufferTotalBytes). Past it, that creator's connection holding the most is dropped. And when all clients
+   * together pass clientBufferTotalBytes, the connections dropped are those of the creator holding the most, never
+   * those of a creator holding less: one creator's stalled connections cost only that creator its replies.
+   */
+  clientBufferCreatorBytes?: number;
+  /**
+   * G3-2: a client that has bytes waiting and has taken none of them for this long is dropped (its connection closed;
+   * the reply is still read to its end and charged once). Default 120,000 ms: the Agent SDK reads a stream as it
+   * arrives, so two minutes without reading a byte is a client that has stopped.
+   */
+  clientStallMs?: number;
+  /** G3-1: deepest JSON nesting accepted in a /v1/messages body (default 64, ./json.ts); deeper is refused 400. */
+  maxJsonDepth?: number;
+  /** G3-1: most JSON keys and values accepted in a /v1/messages body (default 1,000,000, ./json.ts); more is refused 400. */
+  maxJsonValues?: number;
+  /**
+   * C3-1: a measured settlement the Charger could not take (closeCall and abandonCall each failed every retry: the
+   * database unreachable) is kept in memory and closeCall is tried again with a growing pause (1 s doubling to 60 s)
+   * for this long (default 15 minutes), then given up in memory. Meanwhile it is in the spill file (below), if set.
+   */
+  pendingRetryMs?: number;
+  /**
+   * C3-1: a local append-only file (JSON lines) where each such settlement is written as soon as it is kept in memory,
+   * so a crash or a restart does not lose it. `replaySpill()` (a start-up step) settles every line it holds and keeps
+   * only those still failing. No default: without it a settlement still failing after pendingRetryMs, or when the
+   * process stops, is lost from memory and only the call's open record remains (raised by lib/credits'
+   * raiseOpenModelCalls, settled by hand).
+   */
+  spillFile?: string;
 }

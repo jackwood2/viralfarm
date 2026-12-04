@@ -16,14 +16,15 @@
 // hop-by-hop ones) and body bytes are passed on unchanged, each chunk as it arrives.
 import http from 'node:http';
 import https from 'node:https';
+import fs from 'node:fs';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { AddressInfo, Socket } from 'node:net';
 import { loadPriceTable, type PriceEntry } from '../agent/prices';
 import { ReplyMeter, type Measured } from './meter';
 import { defaultCreditRefusal, gatewayError } from './refusal';
 import { isPricedModel, priceReading, unpriceableRequest, ZERO_USAGE } from './usage';
-import { duplicateKey } from './json';
-import type { Charger, CloseCall, CreditRefusal, GatewayLogEntry, GatewayOptions, MeasuredCall, ReportedUsage } from './types';
+import { MAX_JSON_DEPTH, MAX_JSON_VALUES, scanJson } from './json';
+import type { CallKind, Charger, CloseCall, CreditRefusal, GatewayLogEntry, GatewayOptions, MeasuredCall, ReportedUsage } from './types';
 
 const MESSAGES = '/v1/messages';
 const COUNT_TOKENS = '/v1/messages/count_tokens';
@@ -37,8 +38,33 @@ const MiB = 1024 * 1024;
 /** The SDK's reachability check (docs/research/agent-sdk-gateway-probe-2026-12-04.md, 1a): answered quietly. */
 const HELLO = '/api/hello';
 
-interface Run { creatorId: string; projectId: string; runId: string }
+interface Run { creatorId: string; projectId: string; runId: string; kind?: CallKind }
 interface Call { callId: string; run: Run; model: string; started: number }
+
+/** A client connection the gateway is writing a reply to, and what it holds for it (G3-2). */
+interface Holder {
+  creatorId: string;
+  /** Bytes written to this client and not yet taken by it, as last counted. */
+  held: number;
+  res: http.ServerResponse;
+  /** Drops the connection (the reply is still read to its end and charged). */
+  drop(why: string): void;
+  /** Starts the client's write deadline (clientStallMs), if not running. */
+  arm(): void;
+}
+
+/** A measured settlement the Charger could not take yet (C3-1): kept in memory, retried, and spilled to a file. */
+interface Pending {
+  close: CloseCall;
+  creatorId: string;
+  projectId: string;
+  since: number;
+  tries: number;
+  nextAt: number;
+}
+
+/** One line of the spill file. */
+interface SpillLine { v: 1; at: string; creatorId: string; projectId: string; close: CloseCall }
 
 /**
  * Variables kept from the `base` environment given to agentEnvironment: what a process needs to run, nothing that
@@ -55,6 +81,10 @@ const ENV_FORBIDDEN = [
   /^ANTHROPIC_/i, /^CLAUDE_CODE_USE_/i, /^CLAUDE_CODE_SKIP_.*AUTH/i, /^CLAUDE_CODE_OAUTH/i, /^CLAUDE_CODE_API_KEY/i,
   /^CLAUDE_CODE_CLIENT_(CERT|KEY)/i, /^AWS_/i, /^GOOGLE_/i, /^GCLOUD_/i, /^CLOUDSDK_/i, /^AZURE_/i, /^VERTEX_/i,
   /^(HTTP|HTTPS|ALL|NO|FTP)_PROXY$/i, /^NODE_TLS_/i, /^NODE_EXTRA_CA_CERTS$/i, /^SSL_CERT_/i, /^NODE_OPTIONS$/i,
+  // The third report's RISK: the SDK's binary holds other names that look like routes (CLAUDE_CODE_API_BASE_URL,
+  // CLAUDE_CODE_HTTPS_PROXY, CLAUDE_CODE_PROXY_URL, GLOBAL_AGENT_HTTPS_PROXY, NODE_USE_ENV_PROXY). What each does was not
+  // measured, so any name holding PROXY or ending in a BASE_URL word is refused, whatever its prefix (not DATABASE_URL).
+  /PROXY/i, /(^|_)BASE_URL$/i,
 ];
 const envForbidden = (k: string) => ENV_FORBIDDEN.some((r) => r.test(k));
 /**
@@ -64,6 +94,9 @@ const envForbidden = (k: string) => ENV_FORBIDDEN.some((r) => r.test(k));
 const ENV_SECRET_NAME = /(_KEY|_TOKEN|_SECRET)$|PASSWORD/i;
 /** Set on every agent environment, and not overridable (the probe, section 7 and "What this means"). */
 const ENV_FORCED = { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' } as const;
+
+/** Strict: throws on any byte sequence that is not UTF-8 (an overlong form, a lone continuation byte, a surrogate). */
+const UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 const hashToken = (t: string) => createHash('sha256').update(t).digest('hex');
 const clip = (s: string | undefined | null, n = 200) => (s == null ? null : s.slice(0, n));
@@ -97,9 +130,10 @@ export interface Gateway {
   close(opts?: { graceMs?: number }): Promise<void>;
   /**
    * A fresh, unguessable credential for one run of the agent, tied to its creator and project (REQ-TECH-73). `runId`
-   * names the run in the call records (default: a fresh UUID).
+   * names the run in the call records (default: a fresh UUID). `kind` (`model` or `screening`) is what the run's calls
+   * are charged as; it is passed to the Charger's openCall when given (absent: the Charger's default, `model`).
    */
-  issueRunCredential(run: { creatorId: string; projectId: string; runId?: string }): string;
+  issueRunCredential(run: { creatorId: string; projectId: string; runId?: string; kind?: CallKind }): string;
   /** Revokes a run's credential; later requests with it are refused. Harmless if already ended. */
   endRun(token: string): void;
   /**
@@ -121,7 +155,13 @@ export interface Gateway {
    * What the gateway holds for clients that read slowly (F1): bytes written to clients and not yet taken by them, now
    * and at the most, and how many clients were dropped for reading too slowly.
    */
-  stats(): { clientBufferedBytes: number; peakClientBufferedBytes: number; droppedClients: number };
+  stats(): { clientBufferedBytes: number; peakClientBufferedBytes: number; droppedClients: number; stalledClients: number; pendingSettlements: number; faults: number };
+  /**
+   * C3-1, the start-up step: settles (closeCall) every settlement in the spill file, and keeps in the file only those
+   * that still fail. Safe to run again: closeCall is idempotent for the same settlement. Without a spill file, does
+   * nothing.
+   */
+  replaySpill(): Promise<{ replayed: number; failed: number; dropped: number }>;
   /** The request handler, for mounting in another server. */
   handler: (req: http.IncomingMessage, res: http.ServerResponse) => void;
 }
@@ -146,10 +186,25 @@ class ModelGateway implements Gateway {
   readonly #clientMax: number;
   readonly #clientTotalMax: number;
   readonly #closeGraceMs: number;
+  readonly #creatorMax: number;
+  readonly #clientStallMs: number;
+  readonly #maxDepth: number;
+  readonly #maxValues: number;
+  readonly #pendingRetryMs: number;
+  readonly #spillFile: string | undefined;
   #closing = false;
   #buffered = 0;
   #peakBuffered = 0;
   #dropped = 0;
+  #stalled = 0;
+  #faults = 0;
+  /** G3-2: what each creator's connections hold together, and the connections themselves. */
+  readonly #heldBy = new Map<string, number>();
+  readonly #holders = new Map<string, Set<Holder>>();
+  /** C3-1: settlements the Charger could not take yet, by call id. */
+  readonly #pending = new Map<string, Pending>();
+  #pendingTimer: NodeJS.Timeout | null = null;
+  #pendingRunning: Promise<void> | null = null;
   readonly #runs = new Map<string, Run>();
   /** Every forward still running, by the function that ends it (close() ends them all). */
   readonly #forwards = new Set<(reason: string) => void>();
@@ -185,8 +240,20 @@ class ModelGateway implements Gateway {
     this.#clientMax = ms(o.clientBufferBytes, 8 * MiB, 'clientBufferBytes');
     this.#clientTotalMax = ms(o.clientBufferTotalBytes, 256 * MiB, 'clientBufferTotalBytes');
     this.#closeGraceMs = ms(o.closeGraceMs, 30_000, 'closeGraceMs');
+    this.#creatorMax = ms(o.clientBufferCreatorBytes, Math.min(64 * MiB, this.#clientTotalMax), 'clientBufferCreatorBytes');
+    this.#clientStallMs = ms(o.clientStallMs, 120_000, 'clientStallMs');
+    this.#maxDepth = ms(o.maxJsonDepth, MAX_JSON_DEPTH, 'maxJsonDepth');
+    this.#maxValues = ms(o.maxJsonValues, MAX_JSON_VALUES, 'maxJsonValues');
+    this.#pendingRetryMs = ms(o.pendingRetryMs, 15 * 60_000, 'pendingRetryMs');
+    if (o.spillFile !== undefined && (typeof o.spillFile !== 'string' || o.spillFile === '')) throw new Error('gateway: spillFile must be a path');
+    this.#spillFile = o.spillFile;
     this.#agent = up.protocol === 'https:' ? new https.Agent({ keepAlive: true }) : new http.Agent({ keepAlive: true });
-    this.handler = (req, res) => this.#track(this.#handle(req, res));
+    // The last line of defence (G3-1): nothing one request does may take the process down. Every callback the gateway
+    // registers for a request runs inside #guard, and the handler's promise is caught here: a fault is logged
+    // (gateway.fault), answered 500 if nothing was sent yet, and the request's call is settled by its own paths.
+    this.handler = (req, res) => {
+      try { this.#track(this.#handle(req, res), res); } catch (e) { this.#fault(e, res); }
+    };
   }
 
   handler: (req: http.IncomingMessage, res: http.ServerResponse) => void;
@@ -223,35 +290,63 @@ class ModelGateway implements Gateway {
     clearTimeout(timer);
     if (timedOut) for (const end of [...this.#forwards]) end(`the gateway was shut down before the reply ended (after a grace of ${grace} ms)`);
     await this.settled();
+    // C3-1: settlements still waiting for the Charger get one last try; what still fails stays in the spill file.
+    await this.#flushPending(true);
     for (const sock of this.#sockets) sock.destroy();
     await closed;
     this.#agent.destroy();
   }
 
   stats() {
-    return { clientBufferedBytes: this.#buffered, peakClientBufferedBytes: this.#peakBuffered, droppedClients: this.#dropped };
+    return {
+      clientBufferedBytes: this.#buffered, peakClientBufferedBytes: this.#peakBuffered, droppedClients: this.#dropped,
+      stalledClients: this.#stalled, pendingSettlements: this.#pending.size, faults: this.#faults,
+    };
   }
 
   async settled() {
     while (this.#inflight.size) await Promise.allSettled([...this.#inflight]);
   }
 
-  #track(p: Promise<void>) {
-    const t = p.catch((e: unknown) => this.#log({ level: 'error', event: 'gateway.fault', reason: e instanceof Error ? e.message.slice(0, 200) : 'unknown' }));
+  #track(p: Promise<void>, res?: http.ServerResponse) {
+    const t = p.catch((e: unknown) => this.#fault(e, res));
     this.#inflight.add(t);
     void t.finally(() => this.#inflight.delete(t));
+  }
+
+  /** A fault in handling one request: logged, answered 500 if nothing was sent yet; never thrown on. */
+  #fault(e: unknown, res?: http.ServerResponse) {
+    this.#faults++;
+    this.#log({ level: 'error', event: 'gateway.fault', reason: e instanceof Error ? e.message.slice(0, 200) : 'unknown' });
+    try {
+      if (res && !res.headersSent && !res.destroyed) this.#reply(res, gatewayError(500, 'api_error', 'the gateway failed on this request', null));
+      else if (res && !res.writableFinished) res.destroy();
+    } catch { /* the reply itself failed: nothing more to do for this request */ }
+  }
+
+  /** Runs a callback of one request's handling; a throw is that request's fault, never the process's (G3-1). */
+  #guard<A extends unknown[]>(fn: (...a: A) => void, onFault?: (e: unknown) => void): (...a: A) => void {
+    return (...a: A) => {
+      try { fn(...a); } catch (e) {
+        this.#fault(e);
+        try { onFault?.(e); } catch { /* already a fault */ }
+      }
+    };
   }
 
   // -------------------------------------------------------------------------------------------
   // Run credentials (REQ-TECH-73)
   // -------------------------------------------------------------------------------------------
 
-  issueRunCredential(run: { creatorId: string; projectId: string; runId?: string }): string {
+  issueRunCredential(run: { creatorId: string; projectId: string; runId?: string; kind?: CallKind }): string {
     if (typeof run?.creatorId !== 'string' || run.creatorId === '') throw new Error('gateway: a run needs a creatorId');
     if (typeof run?.projectId !== 'string' || run.projectId === '') throw new Error('gateway: a run needs a projectId');
     if (run.runId !== undefined && (typeof run.runId !== 'string' || run.runId === '' || run.runId.length > 200)) throw new Error('gateway: a runId must be a non-empty string of at most 200 characters');
+    if (run.kind !== undefined && run.kind !== 'model' && run.kind !== 'screening') throw new Error('gateway: a run\'s kind is model or screening');
     const token = TOKEN_PREFIX + randomBytes(32).toString('base64url');
-    this.#runs.set(hashToken(token), { creatorId: run.creatorId, projectId: run.projectId, runId: run.runId ?? randomUUID() });
+    const r: Run = { creatorId: run.creatorId, projectId: run.projectId, runId: run.runId ?? randomUUID() };
+    if (run.kind !== undefined) r.kind = run.kind;
+    this.#runs.set(hashToken(token), r);
     return token;
   }
 
@@ -317,6 +412,9 @@ class ModelGateway implements Gateway {
     // Whether the client has gone: the connection closed before the reply was finished.
     const client = { gone: false };
     res.once('close', () => { if (!res.writableFinished) client.gone = true; });
+    // A write to a connection that has gone is reported here, never thrown at the process.
+    res.on('error', () => { client.gone = true; });
+    req.on('error', () => {});
 
     let pathname: string;
     let search: string;
@@ -363,19 +461,37 @@ class ModelGateway implements Gateway {
 
     if (pathname === COUNT_TOKENS) {
       this.#log({ level: 'info', event: 'count_tokens.forwarded', creatorId: run.creatorId, projectId: run.projectId });
-      return this.#forward(req, res, client, pathname + search, body, null);
+      return this.#forward(req, res, client, pathname + search, body, null, run.creatorId);
     }
 
+    // G3-1: the text is scanned before JSON.parse sees it, in bounded memory and time (./json.ts): too deep or too many
+    // values is refused here, so no body can make the parse (or the scan) exhaust the process.
+    // The third report's RISK: a body that is not valid UTF-8 is refused, since a lenient decoder at the provider could
+    // read another text than the one checked here (an overlong "e" in a key read as "speed").
+    let text: string;
+    try { text = UTF8.decode(body); } catch {
+      return this.#reply(res, gatewayError(400, 'invalid_request_error', 'the request body is not valid UTF-8; nothing was forwarded', false));
+    }
+    const scan = scanJson(text, { maxDepth: this.#maxDepth, maxValues: this.#maxValues });
+    if (!scan.ok && scan.reason !== 'invalid') {
+      this.#log({ level: 'warn', event: 'request.refused', creatorId: run.creatorId, projectId: run.projectId, status: 400, reason: `body ${scan.detail}` });
+      return this.#reply(res, gatewayError(400, 'invalid_request_error', `the request body is ${scan.detail}; nothing was forwarded`, false));
+    }
     let parsed: unknown;
-    const text = body.toString('utf8');
-    try { parsed = JSON.parse(text); } catch { parsed = undefined; }
+    if (scan.ok) { try { parsed = JSON.parse(text); } catch { parsed = undefined; } }
     const model = isObj(parsed) ? parsed.model : undefined;
     if (!isObj(parsed) || typeof model !== 'string' || model === '') {
       return this.#reply(res, gatewayError(400, 'invalid_request_error', 'the request body must be a JSON object with a model', false));
     }
+    // The third report's RISK: every top-level key of a Messages request is printable ASCII; one that is not ("ſpeed",
+    // which full Unicode case folding reads as "speed") is refused rather than judged by what a parser might fold it to.
+    const odd = Object.keys(parsed).find((k) => !/^[\x20-\x7e]+$/.test(k));
+    if (odd !== undefined) {
+      return this.#reply(res, gatewayError(400, 'invalid_request_error', `the request body has a top-level key that is not printable ASCII (${JSON.stringify(odd.slice(0, 40))}); nothing was forwarded`, false));
+    }
     // Risk (a): with no key given twice, the provider reads the same object the check reads (./json.ts), so the raw
     // bytes are forwarded unchanged (REQ-TECH-72).
-    const dup = duplicateKey(text);
+    const dup = scan.ok ? scan.duplicate : null;
     if (dup !== null) {
       this.#log({ level: 'warn', event: 'request.refused', creatorId: run.creatorId, projectId: run.projectId, model: clip(model, 100)!, status: 400, reason: `duplicate key ${dup}` });
       return this.#reply(res, gatewayError(400, 'invalid_request_error', `the request body gives the key ${JSON.stringify(dup.slice(0, 100))} more than once; nothing was forwarded`, false));
@@ -410,7 +526,8 @@ class ModelGateway implements Gateway {
     }
 
     const callId = randomUUID();
-    try { await this.#charger.openCall({ callId, creatorId: run.creatorId, projectId: run.projectId, runId: run.runId, model }); } catch (e) {
+    const open = { callId, creatorId: run.creatorId, projectId: run.projectId, runId: run.runId, model };
+    try { await this.#charger.openCall(run.kind === undefined ? open : { ...open, kind: run.kind }); } catch (e) {
       this.#log({ level: 'error', event: 'call.open_failed', callId, creatorId: run.creatorId, projectId: run.projectId, model, reason: errText(e) });
       return this.#reply(res, gatewayError(503, 'api_error', 'the call could not be recorded', null));
     }
@@ -424,7 +541,7 @@ class ModelGateway implements Gateway {
       clientSessionId: clip(rawGet(req.rawHeaders, 'x-claude-code-session-id')[0]),
       clientAgentId: clip(rawGet(req.rawHeaders, 'x-claude-code-agent-id')[0]),
     });
-    return this.#forward(req, res, client, pathname + search, body, call);
+    return this.#forward(req, res, client, pathname + search, body, call, run.creatorId);
   }
 
   #readBody(req: http.IncomingMessage): Promise<Buffer | 'too-large' | 'aborted'> {
@@ -454,13 +571,12 @@ class ModelGateway implements Gateway {
    * The provider is given up on, and the call abandoned, if it sends nothing for providerStallMs, if the reply has
    * not ended within providerMaxMs, or if the gateway is closed past its grace.
    *
-   * F1: the provider's stream is NEVER paused for a slow client. What the client has not taken yet is held for it, up
-   * to clientBufferBytes for this client and clientBufferTotalBytes for all clients together; past either bound the
-   * client is dropped (its connection closed) and the reply is still read to its end, measured and charged. So the
-   * stall deadline measures only the provider's silence, and the call is settled when the provider's reply ends,
-   * whatever the client does.
+   * F1: the provider's stream is NEVER paused for a slow client. What the client has not taken yet is held for it
+   * (#hold, below), within bounds per connection, per creator and in all; past them a client is dropped (its
+   * connection closed) and the reply is still read to its end, measured and charged. So the stall deadline measures
+   * only the provider's silence, and the call is settled when the provider's reply ends, whatever the client does.
    */
-  #forward(req: http.IncomingMessage, res: http.ServerResponse, client: { gone: boolean }, pathAndQuery: string, body: Buffer, call: Call | null): Promise<void> {
+  #forward(req: http.IncomingMessage, res: http.ServerResponse, client: { gone: boolean }, pathAndQuery: string, body: Buffer, call: Call | null, creatorId: string): Promise<void> {
     const up = this.#upstream;
     const headers = ['Host', up.host, ...filterRaw(req.rawHeaders, DROP_FROM_REQUEST), 'x-api-key', this.#key, 'accept-encoding', 'identity', 'content-length', String(body.length)];
     const basePath = up.pathname.replace(/\/+$/, '');
@@ -475,27 +591,10 @@ class ModelGateway implements Gateway {
       let upEnded = false;
       let stallTimer: NodeJS.Timeout | undefined;
       const clientGone = () => client.gone || res.destroyed;
+      const g = <A extends unknown[]>(fn: (...a: A) => void) => this.#guard(fn, () => cut('the gateway failed while relaying the reply'));
 
-      // What this client has not taken yet, as last counted into this.#buffered (F1).
-      let accounted = 0;
-      const account = () => {
-        const now = res.destroyed ? 0 : res.writableLength;
-        this.#buffered += now - accounted;
-        accounted = now;
-        if (this.#buffered > this.#peakBuffered) this.#peakBuffered = this.#buffered;
-      };
-      const release = () => { this.#buffered -= accounted; accounted = 0; };
-      res.on('drain', account);
-      res.once('close', release);
-      const dropSlowClient = () => {
-        this.#dropped++;
-        this.#log({
-          level: 'warn', event: 'call.client_dropped', callId: call?.callId, creatorId: call?.run.creatorId, projectId: call?.run.projectId,
-          reason: `the client did not take the reply fast enough (${res.writableLength} bytes waiting); dropped, the reply is still read to its end and charged`,
-        });
-        res.destroy();
-        release();
-      };
+      // What this client has not taken yet (F1, G3-2): counted per connection, per creator and in all.
+      const holder = this.#hold(creatorId, res, call);
 
       const stop = (reason: string) => cut(reason);
       const done = () => { clearTimeout(stallTimer); clearTimeout(maxTimer); this.#forwards.delete(stop); };
@@ -505,14 +604,16 @@ class ModelGateway implements Gateway {
         if (ended) return;
         ended = true;
         done();
-        meter?.discard();
+        try { meter?.discard(); } catch { /* the copy is dropped either way */ }
         upReq.destroy();
-        if (!clientGone()) {
-          if (!res.headersSent) this.#reply(res, gatewayError(502, 'api_error', 'the model provider could not be reached', null));
-          else res.destroy();
-        }
+        try {
+          if (!clientGone()) {
+            if (!res.headersSent) this.#reply(res, gatewayError(502, 'api_error', 'the model provider could not be reached', null));
+            else res.destroy();
+          }
+        } catch { res.destroy(); }
         if (!call) return resolve();
-        void this.#abandon(call, reason).finally(resolve);
+        void this.#abandon(call, reason).catch((e) => this.#fault(e)).finally(resolve);
       };
 
       // The reply was read to its end: measure it and settle the call. #settle never rejects (W3).
@@ -522,14 +623,14 @@ class ModelGateway implements Gateway {
         done();
         if (!call || !meter) return resolve();
         const m = meter;
-        void m.finish().then((measured) => this.#settle(call, status, requestId, measured)).finally(resolve);
+        void m.finish().then((measured) => this.#settle(call, status, requestId, measured)).catch((e) => this.#fault(e)).finally(resolve);
       };
 
       const armStall = () => {
         clearTimeout(stallTimer);
-        stallTimer = setTimeout(() => cut(`the provider sent nothing for ${this.#stallMs} ms`), this.#stallMs);
+        stallTimer = setTimeout(g(() => cut(`the provider sent nothing for ${this.#stallMs} ms`)), this.#stallMs);
       };
-      const maxTimer = setTimeout(() => cut(`the reply did not end within ${this.#maxMs} ms`), this.#maxMs);
+      const maxTimer = setTimeout(g(() => cut(`the reply did not end within ${this.#maxMs} ms`)), this.#maxMs);
       this.#forwards.add(stop);
 
       const upReq = mod.request({
@@ -538,8 +639,9 @@ class ModelGateway implements Gateway {
       });
       armStall();
 
-      upReq.on('response', (r) => {
+      upReq.on('response', g((r: http.IncomingMessage) => {
         upRes = r;
+        r.on('error', () => {});
         armStall();
         status = r.statusCode ?? 0;
         requestId = rawGet(r.rawHeaders, 'request-id')[0] ?? null;
@@ -551,39 +653,169 @@ class ModelGateway implements Gateway {
           if (!call) return cut('the client disconnected before the reply was read to its end');
         } else {
           res.sendDate = false;
-          res.writeHead(status, r.statusMessage, filterRaw(r.rawHeaders, DROP_FROM_REPLY));
+          const replyHeaders = filterRaw(r.rawHeaders, DROP_FROM_REPLY);
+          try {
+            res.writeHead(status, r.statusMessage, replyHeaders);
+          } catch {
+            // A status text or header Node will not write (a character it refuses): the status alone, then without the
+            // headers it refuses. Found while adding the guard: before it, such a reply threw out of this listener.
+            // Node keeps the refused text on res.statusMessage, so it is cleared first, or the next try refuses it again.
+            res.statusMessage = '';
+            try { res.writeHead(status, replyHeaders); } catch { res.statusMessage = ''; res.writeHead(status); }
+          }
           res.flushHeaders();
         }
-        r.on('data', (chunk: Buffer) => {
+        r.on('data', g((chunk: Buffer) => {
           if (ended) return;
           armStall();
           meter?.push(chunk);
           if (clientGone()) return;
           res.write(chunk);
-          account();
-          if (accounted > this.#clientMax || this.#buffered > this.#clientTotalMax) dropSlowClient();
-        });
-        r.on('end', () => {
+          this.#account(holder);
+        }));
+        r.on('end', g(() => {
           if (ended) return;
           upEnded = true;
           // Settled now, from the copy: a client that has not taken the end yet does not hold the charge back.
           if (!clientGone()) res.end();
           complete();
-        });
-        r.on('error', () => {});
-        r.on('close', () => { if (!r.complete) cut('the provider connection dropped before the reply ended'); });
-      });
-      upReq.on('error', (e) => cut(upRes ? 'the provider connection failed mid-reply' : `the provider could not be reached (${(e as NodeJS.ErrnoException).code ?? 'error'})`));
-      res.on('close', () => {
+        }));
+        r.on('close', g(() => { if (!r.complete) cut('the provider connection dropped before the reply ended'); }));
+      }));
+      upReq.on('error', g((e: Error) => cut(upRes ? 'the provider connection failed mid-reply' : `the provider could not be reached (${(e as NodeJS.ErrnoException).code ?? 'error'})`)));
+      res.on('close', g(() => {
         if (res.writableFinished || ended) return;
         client.gone = true;
         if (!call) return cut('the client disconnected before the reply was read to its end');
         this.#log({ level: 'info', event: 'call.client_gone', callId: call.callId, creatorId: call.run.creatorId, projectId: call.run.projectId, reason: 'the client disconnected; the reply is read to its end and charged' });
         if (upEnded) complete();
         else upRes?.resume();
-      });
+      }));
       upReq.end(body);
     });
+  }
+
+  // -------------------------------------------------------------------------------------------
+  // What is held for clients that read slowly (F1, G3-2)
+  // -------------------------------------------------------------------------------------------
+
+  /**
+   * Starts counting what `res` holds for its client. The count is released at once when the connection closes, is
+   * dropped, or has handed every byte to the client; a client with bytes waiting that takes none of them for
+   * clientStallMs is dropped.
+   */
+  #hold(creatorId: string, res: http.ServerResponse, call: Call | null): Holder {
+    let stallTimer: NodeJS.Timeout | null = null;
+    let released = false;
+    let sentAtArm = 0;
+    const sent = () => res.socket?.bytesWritten ?? 0;
+    const release = () => {
+      if (released) return;
+      released = true;
+      if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
+      this.#setHeld(h, 0);
+      const set = this.#holders.get(creatorId);
+      set?.delete(h);
+      if (set && set.size === 0) this.#holders.delete(creatorId);
+    };
+    const h: Holder = {
+      creatorId,
+      held: 0,
+      res,
+      arm: () => arm(),
+      drop: (why: string) => {
+        if (released) return;
+        this.#dropped++;
+        this.#log({
+          level: 'warn', event: 'call.client_dropped', callId: call?.callId, creatorId, projectId: call?.run.projectId,
+          reason: `${why} (${res.writableLength} bytes waiting); dropped, the reply is still read to its end and charged`,
+        });
+        release();
+        res.destroy();
+      },
+    };
+    // A client that has bytes waiting and takes none of them for clientStallMs is dropped (G3-2: a write deadline).
+    const check = () => {
+      stallTimer = null;
+      if (released) return;
+      this.#setHeld(h, res.destroyed ? 0 : res.writableLength);
+      if (h.held === 0) return;
+      if (sent() > sentAtArm) return arm();
+      this.#stalled++;
+      h.drop(`the client took nothing for ${this.#clientStallMs} ms`);
+    };
+    const arm = () => {
+      if (released || stallTimer) return;
+      sentAtArm = sent();
+      stallTimer = setTimeout(this.#guard(check), this.#clientStallMs);
+      stallTimer.unref?.();
+    };
+    let set = this.#holders.get(creatorId);
+    if (!set) this.#holders.set(creatorId, (set = new Set()));
+    set.add(h);
+    res.on('drain', this.#guard(() => this.#account(h)));
+    res.once('finish', release);
+    res.once('close', release);
+    return h;
+  }
+
+  #setHeld(h: Holder, now: number) {
+    const delta = now - h.held;
+    if (delta === 0) return;
+    h.held = now;
+    this.#buffered += delta;
+    this.#heldBy.set(h.creatorId, (this.#heldBy.get(h.creatorId) ?? 0) + delta);
+    if (this.#heldBy.get(h.creatorId) === 0) this.#heldBy.delete(h.creatorId);
+    if (this.#buffered > this.#peakBuffered) this.#peakBuffered = this.#buffered;
+  }
+
+  /**
+   * Counts what `h` holds now and enforces the bounds (G3-2): past clientBufferBytes this connection is dropped; past
+   * clientBufferCreatorBytes, this creator's connection holding the most; past clientBufferTotalBytes, the connections
+   * of whichever creator holds the most, one by one, until all are within the bound. A creator holding less than
+   * another never loses a connection to the other's backlog.
+   */
+  #account(h: Holder) {
+    if (h.res.destroyed) return;
+    this.#setHeld(h, h.res.writableLength);
+    if (h.held > 0) h.arm();
+    if (h.held > this.#clientMax) return h.drop('the client did not take the reply fast enough');
+    this.#evict(h.creatorId, this.#creatorMax, 'this creator\'s connections together hold more than clientBufferCreatorBytes');
+    while (this.#buffered > this.#clientTotalMax) {
+      let worst: string | null = null;
+      let most = -1;
+      for (const [c, n] of this.#heldBy) if (n > most) { most = n; worst = c; }
+      if (worst === null || !this.#evict(worst, -1, 'all clients together hold more than clientBufferTotalBytes, and this creator holds the most')) break;
+    }
+  }
+
+  /**
+   * Drops `creatorId`'s connection holding the most while that creator holds more than `bound` (with -1: one
+   * connection). Each connection's count is refreshed before it is chosen, so a client that has caught up is not
+   * dropped for bytes it has taken. Returns whether anything changed.
+   */
+  #evict(creatorId: string, bound: number, why: string): boolean {
+    let changed = false;
+    const refreshed = new Set<Holder>();
+    for (;;) {
+      if (bound >= 0 && (this.#heldBy.get(creatorId) ?? 0) <= bound) return changed;
+      let worst: Holder | null = null;
+      for (const x of this.#holders.get(creatorId) ?? []) if (!worst || x.held > worst.held) worst = x;
+      if (!worst || worst.held === 0) return changed;
+      if (!refreshed.has(worst)) {
+        refreshed.add(worst);
+        const before = worst.held;
+        this.#setHeld(worst, worst.res.destroyed ? 0 : worst.res.writableLength);
+        if (worst.held < before) {
+          changed = true;
+          if (bound < 0) return true; // the caller looks at the total again
+          continue;
+        }
+      }
+      worst.drop(why);
+      if (bound < 0) return true;
+      changed = true;
+    }
   }
 
   /** Settles a call from its measured reply: exactly one of #close or #abandon. Never rejects. */
@@ -644,11 +876,15 @@ class ModelGateway implements Gateway {
     const measured: MeasuredCall = { costUsdMicros: c.costUsdMicros, usage: c.usage, providerRequestId: c.providerRequestId, confirmed: c.confirmed };
     if (!c.confirmed) measured.unpricedReason = c.unpricedReason;
     this.#log({ level: 'error', event: 'call.close_gave_up', ...ids, costUsdMicros: c.costUsdMicros, providerRequestId: c.providerRequestId, reason: `the deduction failed ${tries} times; abandoning with the measured cost` });
-    return this.#abandon(call, `the deduction failed ${tries} times (last: ${last}); the measured cost is in the record, not deducted`, measured);
+    return this.#abandon(call, `the deduction failed ${tries} times (last: ${last}); the measured cost is in the record, not deducted`, measured, c);
   }
 
-  /** abandonCall, retried like closeCall. If every try fails, the call stays open in the Charger's record. */
-  async #abandon(call: Call, reason: string, measured?: MeasuredCall): Promise<void> {
+  /**
+   * abandonCall, retried like closeCall. If every try fails, the call stays open in the Charger's record; and if a
+   * cost was measured, the settlement is kept (C3-1: #keepPending), so the measured cost is never lost to a database
+   * that was unreachable for a while.
+   */
+  async #abandon(call: Call, reason: string, measured?: MeasuredCall, close?: CloseCall): Promise<void> {
     const ids = { callId: call.callId, creatorId: call.run.creatorId, projectId: call.run.projectId };
     let tries = 0;
     for (;;) {
@@ -659,12 +895,142 @@ class ModelGateway implements Gateway {
         return;
       } catch (e) {
         this.#log({ level: 'error', event: 'call.abandon_failed', ...ids, costUsdMicros: measured?.costUsdMicros, reason: `try ${tries}: ${reason}; ${errText(e)}` });
-        if (tries > this.#closeDelays.length) return;
+        if (tries > this.#closeDelays.length) {
+          if (close) await this.#keepPending(close, call.run.creatorId, call.run.projectId);
+          return;
+        }
         await sleep(this.#closeDelays[tries - 1]);
       }
     }
   }
+
+  // -------------------------------------------------------------------------------------------
+  // Settlements the Charger could not take yet (C3-1)
+  // -------------------------------------------------------------------------------------------
+
+  /**
+   * Keeps a measured settlement that neither closeCall nor abandonCall could record: written to the spill file at once
+   * (if set), then closeCall tried again from memory with a growing pause for pendingRetryMs. Never rejects.
+   */
+  async #keepPending(close: CloseCall, creatorId: string, projectId: string): Promise<void> {
+    const now = Date.now();
+    this.#pending.set(close.callId, { close, creatorId, projectId, since: now, tries: 0, nextAt: now + 1000 });
+    this.#log({ level: 'error', event: 'call.settlement_pending', callId: close.callId, creatorId, projectId, costUsdMicros: close.costUsdMicros, providerRequestId: close.providerRequestId, reason: 'the Charger could not record the measured cost; kept, and tried again' });
+    if (this.#spillFile) {
+      try { await this.#appendSpill([{ v: 1, at: new Date(now).toISOString(), creatorId, projectId, close }]); } catch (e) {
+        this.#log({ level: 'error', event: 'call.spill_failed', callId: close.callId, creatorId, projectId, costUsdMicros: close.costUsdMicros, reason: errText(e) });
+      }
+    }
+    this.#schedulePending();
+  }
+
+  #schedulePending() {
+    if (this.#pendingTimer || !this.#pending.size) return;
+    const next = Math.min(...[...this.#pending.values()].map((p) => p.nextAt));
+    this.#pendingTimer = setTimeout(this.#guard(() => {
+      this.#pendingTimer = null;
+      void this.#flushPending(false).catch((e) => this.#fault(e)).finally(() => this.#schedulePending());
+    }), Math.max(10, next - Date.now()));
+    this.#pendingTimer.unref?.();
+  }
+
+  /** Tries each due settlement once (all of them when `final`); what has run out of time, or fails on `final`, is let go. */
+  async #flushPending(final: boolean): Promise<void> {
+    if (this.#pendingRunning) await this.#pendingRunning;
+    if (final && this.#pendingTimer) { clearTimeout(this.#pendingTimer); this.#pendingTimer = null; }
+    const run = (async () => {
+      for (const p of [...this.#pending.values()]) {
+        const now = Date.now();
+        if (!final && p.nextAt > now) continue;
+        p.tries++;
+        const ids = { callId: p.close.callId, creatorId: p.creatorId, projectId: p.projectId, costUsdMicros: p.close.costUsdMicros, providerRequestId: p.close.providerRequestId };
+        try {
+          await this.#charger.closeCall(p.close);
+          this.#pending.delete(p.close.callId);
+          this.#log({ level: 'warn', event: 'call.closed_late', ...ids, reason: `the measured cost was recorded at try ${p.tries} from memory, ${Date.now() - p.since} ms late` });
+          continue;
+        } catch (e) {
+          if (settledElsewhere(e)) {
+            this.#pending.delete(p.close.callId);
+            this.#log({ level: 'warn', event: 'call.pending_dropped', ...ids, reason: `the call is settled already: ${errText(e)}` });
+            continue;
+          }
+          this.#log({ level: 'error', event: 'call.close_failed', ...ids, reason: `from memory, try ${p.tries}: ${errText(e)}` });
+        }
+        const age = Date.now() - p.since;
+        if (final || age >= this.#pendingRetryMs) {
+          this.#pending.delete(p.close.callId);
+          this.#log({
+            level: 'error', event: 'call.pending_given_up', ...ids,
+            reason: this.#spillFile ? 'kept in the spill file for replaySpill()' : 'no spill file: only the open record remains (raiseOpenModelCalls)',
+          });
+          continue;
+        }
+        p.nextAt = Date.now() + Math.min(60_000, 1000 * 2 ** Math.min(p.tries, 6));
+      }
+    })();
+    this.#pendingRunning = run;
+    try { await run; } finally { if (this.#pendingRunning === run) this.#pendingRunning = null; }
+  }
+
+  async #appendSpill(lines: SpillLine[]): Promise<void> {
+    const fh = await fs.promises.open(this.#spillFile!, 'a', 0o600);
+    try {
+      await fh.write(lines.map((l) => JSON.stringify(l) + '\n').join(''));
+      await fh.sync();
+    } finally {
+      await fh.close();
+    }
+  }
+
+  async replaySpill(): Promise<{ replayed: number; failed: number; dropped: number }> {
+    const path = this.#spillFile;
+    if (!path) return { replayed: 0, failed: 0, dropped: 0 };
+    // The file is moved aside first, so lines written meanwhile (a settlement kept now) go to a fresh file and a second
+    // replayer finds nothing to take twice.
+    const taken = `${path}.replaying-${process.pid}-${Date.now()}`;
+    try { await fs.promises.rename(path, taken); } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return { replayed: 0, failed: 0, dropped: 0 };
+      throw e;
+    }
+    const text = await fs.promises.readFile(taken, 'utf8');
+    const keep: SpillLine[] = [];
+    let replayed = 0;
+    let dropped = 0;
+    const seen = new Set<string>();
+    for (const raw of text.split('\n')) {
+      if (!raw.trim()) continue;
+      let line: SpillLine;
+      try { line = JSON.parse(raw) as SpillLine; } catch { dropped++; this.#log({ level: 'error', event: 'spill.unreadable', reason: 'a spill line is not JSON; left out' }); continue; }
+      const c = line?.close;
+      if (!c || typeof c.callId !== 'string' || typeof c.costUsdMicros !== 'number') { dropped++; continue; }
+      if (seen.has(c.callId)) continue;
+      seen.add(c.callId);
+      try {
+        await this.#charger.closeCall(c);
+        replayed++;
+        this.#log({ level: 'warn', event: 'call.closed_from_spill', callId: c.callId, creatorId: line.creatorId, projectId: line.projectId, costUsdMicros: c.costUsdMicros, providerRequestId: c.providerRequestId });
+      } catch (e) {
+        if (settledElsewhere(e)) {
+          dropped++;
+          this.#log({ level: 'warn', event: 'call.pending_dropped', callId: c.callId, creatorId: line.creatorId, costUsdMicros: c.costUsdMicros, reason: `the call is settled already: ${errText(e)}` });
+          continue;
+        }
+        keep.push(line);
+        this.#log({ level: 'error', event: 'call.close_failed', callId: c.callId, creatorId: line.creatorId, costUsdMicros: c.costUsdMicros, reason: `from the spill file: ${errText(e)}` });
+      }
+    }
+    if (keep.length) await this.#appendSpill(keep);
+    await fs.promises.unlink(taken);
+    return { replayed, failed: keep.length, dropped };
+  }
 }
+
+/** A Charger error saying the call is settled already, or unknown: retrying the settlement cannot help. */
+const settledElsewhere = (e: unknown) => {
+  const code = (e as { code?: unknown })?.code;
+  return code === 'already_settled' || code === 'not_found';
+};
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e)).slice(0, 200);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));

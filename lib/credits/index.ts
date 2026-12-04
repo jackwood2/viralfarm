@@ -33,7 +33,7 @@ export {
 } from './credits';
 export { projectReport, creatorReport, COST_KINDS, type CostKind, type CostLine, type CostReport } from './report';
 export {
-  CreditsCharger, modelCall, unsettledModelCalls, raiseOpenModelCalls, settleModelCallByHand,
+  CreditsCharger, modelCall, unsettledModelCalls, raiseOpenModelCalls, settleModelCallByHand, chargePendingCalls, chargePendingModelCalls,
   type CreditsChargerOptions, type ModelCallRecord, type ModelCallOutcome, type OpenCallAlert,
 } from './charger';
 export { derive as deriveBuckets, type Lot as PurchaseLot } from './buckets';

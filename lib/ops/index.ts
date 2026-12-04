@@ -17,6 +17,11 @@ export {
   PLACEHOLDER_PROVIDER_RECONCILE_TOLERANCE_MICROS,
   PLACEHOLDER_PROVIDER_RECONCILE_TOLERANCE_PPM,
   PLACEHOLDER_UNCONFIRMED_CALLS_WARN_SECONDS,
+  PLACEHOLDER_CHARGE_PENDING_INTERVAL_SECONDS,
+  PLACEHOLDER_EXPIRE_PURCHASES_INTERVAL_SECONDS,
+  PLACEHOLDER_RAISE_OPEN_MODEL_CALLS_INTERVAL_SECONDS,
+  loadCreditsTaskConfig,
+  type CreditsTaskConfig,
 } from './config';
 export { createLogger, createEventLog, MESSAGE_MAX, type Log, type LogLevel, type LogFields, type Logger, type LoggerOptions, type Literal, type LogEvent, type EventLog } from './log';
 export { health, type HealthReport, type HealthOptions, type FailureShare, type TaskHealth } from './health';
@@ -28,6 +33,7 @@ export {
   createScheduler,
   runScheduler,
   opsTasks,
+  creditsTasks,
   realClock,
   errorText,
   poolNeeded,

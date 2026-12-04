@@ -24,8 +24,9 @@ import type pg from 'pg';
 import { findSecret } from '../host/secrets';
 import { expireLeases, sweepStaleJobs, loadJobsConfig, type JobsConfig } from '../jobs';
 import { loadLedgerConfig, type LedgerConfig } from '../ledger';
+import { chargePendingModelCalls, expireDuePurchases, raiseOpenModelCalls, type Env as CreditsEnv } from '../credits';
 import { deliverAlerts } from './alerts';
-import { loadOpsConfig, type OpsConfig } from './config';
+import { loadCreditsTaskConfig, loadOpsConfig, type CreditsTaskConfig, type OpsConfig } from './config';
 import type { Log } from './log';
 
 export type TaskSummary = Record<string, number | boolean>;
@@ -309,6 +310,47 @@ export function opsTasks(
         const r = await deliverAlerts(db, { webhookUrl, fetch: options.fetch, config: ops, log: options.log });
         return { ...r };
       },
+    },
+  ];
+}
+
+/**
+ * The credit balance's sweeps (docs/verification/credits-gateway-3-2026-12-04.md: none was scheduled), to run beside
+ * opsTasks: `createScheduler(pool, [...opsTasks(pool), ...creditsTasks(pool)], ...)`. Each is safe to run from two
+ * processes at once and to repeat, on its own as well as under the scheduler's per-task lock:
+ *   charge_pending_model_calls  lib/credits chargePendingModelCalls (C3-1): a model call abandoned with its measured
+ *                               cost has that cost deducted, once (row lock, and the key model_call:<call id>)
+ *   expire_due_purchases        lib/credits expireDuePurchases (C3-2): the expiry entry of each purchase past its expiry
+ *                               (the creator's lock, one entry per purchase); the balance left it out already
+ *   raise_open_model_calls      lib/credits raiseOpenModelCalls (F5): one alert per call open too long (a unique index)
+ * A run that fails some calls throws after the rest are done, so the heartbeat records the failure and the next run
+ * tries them again. Each holds one connection at a time.
+ */
+export function creditsTasks(db: pg.Pool, options: { config?: CreditsTaskConfig; env?: CreditsEnv } = {}): ScheduledTask[] {
+  const intervals = (options.config ?? loadCreditsTaskConfig()).intervals;
+  const env = options.env;
+  return [
+    {
+      name: 'charge_pending_model_calls',
+      intervalSeconds: intervals.charge_pending_model_calls,
+      run: async () => {
+        const r = await chargePendingModelCalls(db, { env });
+        if (r.failed.length) throw new Error(`${r.failed.length} pending model charge(s) could not be taken (${r.charged.length} taken); first: ${r.failed[0].error}`);
+        return { charged: r.charged.length, microUsd: r.charged.reduce((t, c) => t + (c.costUsdMicros ?? 0), 0) };
+      },
+    },
+    {
+      name: 'expire_due_purchases',
+      intervalSeconds: intervals.expire_due_purchases,
+      run: async () => {
+        const r = await expireDuePurchases(db, {}, { env });
+        return { creators: r.creators, expired: r.expired.filter((w) => !w.duplicate).length };
+      },
+    },
+    {
+      name: 'raise_open_model_calls',
+      intervalSeconds: intervals.raise_open_model_calls,
+      run: async () => ({ raised: (await raiseOpenModelCalls(db, { env })).length }),
     },
   ];
 }

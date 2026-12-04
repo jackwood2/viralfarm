@@ -6,7 +6,7 @@
 // Whether the creator has a paid plan is the caller's to say (Stripe is not built here).
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { createLedgerTestDb, allAtOnce, newCreator, project, key, env, CREDIT, entryCount, type LedgerTestDb } from './helpers/credits-db';
-import { balance, charge, grantPlanCredits } from '../lib/credits';
+import { balance, charge, grantPlanCredits, startBillingMonth } from '../lib/credits';
 
 let t: LedgerTestDb;
 beforeAll(async () => (t = await createLedgerTestDb('cmon12')));
@@ -41,9 +41,12 @@ describe('REQ-MON-12 the monthly grant, and CREDITS_PER_USD', () => {
     expect(again.entry.microCredits).toBe(20_000 * CREDIT);
     expect(await balance(t.pool, creatorId)).toBe(20_000 * CREDIT);
 
-    await grantPlanCredits(t.pool, { creatorId, billingMonth: '2027-03', hasPaidPlan: true }, { env: env() });
-    expect(await balance(t.pool, creatorId)).toBe(40_000 * CREDIT);
-    expect(await entryCount(t.pool, creatorId)).toBe(2);
+    // the next month is started with startBillingMonth (a bare grant of 2027-03 before 2027-02 is turned is refused,
+    // out_of_order); its turn trims to the cap first (5,000), then grants 20,000
+    await expect(grantPlanCredits(t.pool, { creatorId, billingMonth: '2027-03', hasPaidPlan: true }, { env: env() })).rejects.toMatchObject({ code: 'out_of_order' });
+    await startBillingMonth(t.pool, { creatorId, billingMonth: '2027-03', hasPaidPlan: true }, { env: env() });
+    expect(await balance(t.pool, creatorId)).toBe(25_000 * CREDIT);
+    expect(await entryCount(t.pool, creatorId)).toBe(3);
   });
 
   it('PLAN_MONTHLY_CREDITS and FREE_TIER_CREDITS have no default: unset, the grant fails loudly and writes nothing', async () => {

@@ -8,6 +8,7 @@
 // that is compressed anyway is passed on as it came and a decoded copy is measured.
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import zlib from 'node:zlib';
+import http from 'node:http';
 import { createGateway, type Gateway } from '../lib/gateway';
 import {
   startUpstream, FakeCharger, send, jsonReply, sseReply, messageJson, wireUsage, sseEvents, chop, rawValues,
@@ -178,4 +179,127 @@ describe('REQ-TECH-72 the gateway is transparent to the client', () => {
     expect(r.body.equals(body)).toBe(true);
     expect(charger.list()[0].state).toBe('abandoned');
   });
+});
+
+
+// ---------------------------------------------------------------------------------------------------------------
+// G3-2 of docs/verification/credits-gateway-3-2026-12-04.md: one creator's stalled connections must not cut another
+// creator's reply. What is held for clients is bounded per connection, per creator and in all; a dropped client's
+// bytes leave the totals at once; a client that takes nothing for clientStallMs is dropped. Whatever happens to the
+// client, the provider's reply is read to its end and charged once.
+// ---------------------------------------------------------------------------------------------------------------
+describe('REQ-TECH-72 (G3-2): what is held for slow clients is bounded per creator; one creator\'s stalled connections never cut another\'s reply', () => {
+  const MiB = 1048576;
+  const ev = (name: string, data: unknown) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
+  const FILLER = ev('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'x'.repeat(16_000) } });
+  /** The upstream streams `metadata.user_id` MiB, with back-pressure, then the usage (3,000 millionths of a dollar). */
+  const bigStreams = () => up.handle(async (req, res) => {
+    const mib = Number(JSON.parse(req.body.toString()).metadata?.user_id ?? '1');
+    const events = sseEvents('claude-sonnet-5-5', wireUsage({ input: 1000, output: 1 }), 100);
+    res.writeHead(200, ['content-type', 'text/event-stream']);
+    res.write(events.slice(0, 2).join(''));
+    const n = Math.round((mib * MiB) / FILLER.length);
+    for (let i = 0; i < n; i++) { if (res.destroyed) return; if (!res.write(FILLER)) await new Promise((r) => res.once('drain', r)); }
+    res.end(events.slice(2).join(''));
+  });
+  const bodyOf = (mib: number) => JSON.stringify({ model: 'claude-sonnet-5-5', max_tokens: 10, stream: true, metadata: { user_id: String(mib) }, messages: [{ role: 'user', content: 'x' }] });
+  const stalled = (gurl: string, tok: string, b: string) => {
+    const u = new URL(gurl);
+    const req = http.request({ host: u.hostname, port: u.port, method: 'POST', path: '/v1/messages', headers: ['Host', u.host, ...ANTHROPIC_HEADERS(tok), 'Content-Length', String(Buffer.byteLength(b))], agent: false }, (res) => { res.pause(); });
+    req.on('error', () => {});
+    req.end(b);
+    return req;
+  };
+  const reader = (gurl: string, tok: string, b: string, pauseMs: number) => new Promise<{ got: number; stop: boolean; cut: boolean }>((resolve) => {
+    const u = new URL(gurl);
+    const req = http.request({ host: u.hostname, port: u.port, method: 'POST', path: '/v1/messages', headers: ['Host', u.host, ...ANTHROPIC_HEADERS(tok), 'Content-Length', String(Buffer.byteLength(b))], agent: false }, (res) => {
+      let got = 0; let tail = ''; let done = false;
+      const fin = (cut: boolean) => { if (!done) { done = true; resolve({ got, stop: tail.includes('message_stop'), cut }); } };
+      res.pause(); setTimeout(() => res.resume(), pauseMs);
+      res.on('data', (d: Buffer) => { got += d.length; tail = (tail + d.toString('latin1')).slice(-300); });
+      res.on('end', () => fin(false)); res.on('error', () => fin(true)); res.on('close', () => fin(!res.complete));
+    });
+    req.on('error', () => resolve({ got: 0, stop: false, cut: true }));
+    req.end(b);
+  });
+  const waitFor = async (f: () => boolean, ms = 30_000) => { const t0 = Date.now(); while (!f() && Date.now() - t0 < ms) await new Promise((r) => setTimeout(r, 50)); };
+
+  it('a creator\'s connections together are held to clientBufferCreatorBytes (the largest dropped first, its bytes released at once); another creator\'s reply passes whole; every call is charged once', async () => {
+    bigStreams();
+    const log: { event: string; creatorId?: string }[] = [];
+    const c = new FakeCharger({ mallory: 1e12, alice: 1e12 });
+    const g = createGateway({ upstreamBaseUrl: up.url, providerApiKey: 'sk-ant-test-72', charger: c, clientBufferBytes: MiB, clientBufferTotalBytes: 4 * MiB, clientBufferCreatorBytes: 2 * MiB, log: (e) => log.push(e) });
+    const gurl = (await g.listen(0, '127.0.0.1')).url;
+    const m = g.issueRunCredential({ creatorId: 'mallory', projectId: 'p' });
+    const a = g.issueRunCredential({ creatorId: 'alice', projectId: 'q' });
+    const reqs = Array.from({ length: 20 }, () => stalled(gurl, m, bodyOf(3)));
+    try {
+      await waitFor(() => c.list().filter((x) => x.state !== 'open').length >= 20);
+      await g.settled();
+      expect(g.stats().clientBufferedBytes).toBeLessThanOrEqual(2 * MiB);
+      expect(g.stats().peakClientBufferedBytes).toBeLessThanOrEqual(2 * MiB + 65536);
+      const r = await reader(gurl, a, bodyOf(3), 200);
+      await g.settled();
+      expect({ stop: r.stop, cut: r.cut }).toEqual({ stop: true, cut: false });
+      expect(log.filter((e) => e.event === 'call.client_dropped').every((e) => e.creatorId === 'mallory')).toBe(true);
+      expect(c.list().map((x) => [x.creatorId, x.state, x.costUsdMicros]).sort()).toEqual([...Array(20).fill(['mallory', 'closed', 3000]), ['alice', 'closed', 3000]].sort());
+    } finally {
+      for (const r of reqs) r.destroy();
+    }
+    await waitFor(() => g.stats().clientBufferedBytes === 0, 2_000);
+    expect(g.stats().clientBufferedBytes).toBe(0);
+    await g.close();
+  }, 60_000);
+
+  it('when all clients together pass clientBufferTotalBytes, the connections dropped are those of the creator holding the most, never the creator being written to who holds less', async () => {
+    bigStreams();
+    const log: { event: string; creatorId?: string }[] = [];
+    const c = new FakeCharger({ mallory: 1e12, alice: 1e12 });
+    // the creator bound equals the total: mallory alone may fill it
+    const g = createGateway({ upstreamBaseUrl: up.url, providerApiKey: 'sk-ant-test-72', charger: c, clientBufferBytes: MiB, clientBufferTotalBytes: 3 * MiB, clientBufferCreatorBytes: 3 * MiB, log: (e) => log.push(e) });
+    const gurl = (await g.listen(0, '127.0.0.1')).url;
+    const m = g.issueRunCredential({ creatorId: 'mallory', projectId: 'p' });
+    const a = g.issueRunCredential({ creatorId: 'alice', projectId: 'q' });
+    const reqs = Array.from({ length: 20 }, () => stalled(gurl, m, bodyOf(3)));
+    try {
+      await waitFor(() => c.list().filter((x) => x.state !== 'open').length >= 20);
+      await g.settled();
+      const before = log.filter((e) => e.event === 'call.client_dropped').length;
+      const rs = await Promise.all([reader(gurl, a, bodyOf(3), 200), reader(gurl, a, bodyOf(2), 100)]);
+      await g.settled();
+      expect(rs.map((r) => ({ stop: r.stop, cut: r.cut }))).toEqual([{ stop: true, cut: false }, { stop: true, cut: false }]);
+      const dropped = log.filter((e) => e.event === 'call.client_dropped').slice(before);
+      expect(dropped.every((e) => e.creatorId === 'mallory')).toBe(true);
+      expect(g.stats().peakClientBufferedBytes).toBeLessThanOrEqual(3 * MiB + 65536);
+      expect(c.list().filter((x) => x.creatorId === 'alice').map((x) => [x.state, x.costUsdMicros])).toEqual([['closed', 3000], ['closed', 3000]]);
+    } finally {
+      for (const r of reqs) r.destroy();
+      await g.close();
+    }
+  }, 60_000);
+
+  it('a client that takes nothing for clientStallMs is dropped, its bytes released, the call charged once; a client that pauses less than that keeps its reply', async () => {
+    bigStreams();
+    const c = new FakeCharger({ mallory: 1e12, alice: 1e12 });
+    const g = createGateway({ upstreamBaseUrl: up.url, providerApiKey: 'sk-ant-test-72', charger: c, clientStallMs: 400 });
+    const gurl = (await g.listen(0, '127.0.0.1')).url;
+    const m = g.issueRunCredential({ creatorId: 'mallory', projectId: 'p' });
+    const a = g.issueRunCredential({ creatorId: 'alice', projectId: 'q' });
+    const s1 = stalled(gurl, m, bodyOf(6));
+    try {
+      await waitFor(() => c.list().length === 1 && c.list()[0].state !== 'open');
+      await g.settled();
+      await waitFor(() => g.stats().stalledClients === 1, 5_000);
+      expect(g.stats().stalledClients).toBe(1);
+      expect(g.stats().clientBufferedBytes).toBe(0);
+      const r = await reader(gurl, a, bodyOf(3), 150);
+      expect({ stop: r.stop, cut: r.cut }).toEqual({ stop: true, cut: false });
+      await g.settled();
+      expect(g.stats().stalledClients).toBe(1);
+      expect(c.list().map((x) => [x.creatorId, x.state, x.costUsdMicros])).toEqual([['mallory', 'closed', 3000], ['alice', 'closed', 3000]]);
+    } finally {
+      s1.destroy();
+      await g.close();
+    }
+  }, 60_000);
 });

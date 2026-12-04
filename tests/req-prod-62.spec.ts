@@ -208,3 +208,56 @@ describe('REQ-PROD-62 work stops at zero; a deficit only from a model call in fl
     }
   });
 });
+
+
+// C3-2 of docs/verification/credits-gateway-3-2026-12-04.md: a purchase past its expiry counts for nothing in the
+// balance every check uses, at once, before any sweep writes its expiry entry.
+describe('REQ-PROD-62 (C3-2): credits past their expiry never start work', () => {
+  /** A purchase bought at `at`: a test fixture written as the owner with the insert trigger skipped (session_replication_role = replica). */
+  async function boughtAt(creatorId: string, microCredits: number, at: Date, months: number | null = 12): Promise<number> {
+    const c = await t.connect();
+    try {
+      await c.query(`set session_replication_role = replica`);
+      const { rows } = await c.query(
+        `insert into credit_entries (creator_id, kind, micro_credits, idempotency_key, created_at, expires_after_months) values ($1, 'purchase', $2, $3, $4, $5) returning id`,
+        [creatorId, microCredits, key('backdated'), at, months],
+      );
+      return Number(rows[0].id);
+    } finally {
+      await c.end();
+    }
+  }
+  const DAY = 86_400_000;
+
+  it('an expired purchase: balance 0 and canSpend false before any sweep; an upfront charge is refused (its expiry entry is written first, taking exactly what balance() already left out); the sweep then changes nothing', async () => {
+    const { creatorId } = await newCreator(t.pool);
+    const id = await boughtAt(creatorId, 100 * CREDIT, new Date(Date.now() - 400 * DAY));
+    expect(await sumOfEntries(t.pool, creatorId)).toBe(100 * CREDIT);
+    expect(await balance(t.pool, creatorId, { env: env() })).toBe(0);
+    expect(await canSpend(t.pool, creatorId, { env: env() })).toBe(false);
+    const r = await chargeUpfront(t.pool, { creatorId, projectId: project(), kind: 'voice', providerCostUsdMicros: 50_000, idempotencyKey: key() }, { env: env() });
+    expect(r).toMatchObject({ ok: false, balanceMicroCredits: 0, priceMicroCredits: 100 * CREDIT });
+    const { rows } = await t.pool.query(`select micro_credits::bigint as m from credit_entries where kind = 'purchase_expiry' and expires_entry_id = $1`, [id]);
+    expect(rows.map((x) => Number(x.m))).toEqual([-100 * CREDIT]);
+    expect(await balance(t.pool, creatorId, { env: env() })).toBe(0);
+  });
+
+  it('part spent, part expired: what is left at the expiry instant is left out; plan credits still count; a model charge after it draws plan credits, then a deficit', async () => {
+    const { creatorId } = await newCreator(t.pool);
+    await boughtAt(creatorId, 100 * CREDIT, new Date(Date.now() - 400 * DAY));
+    await charge(t.pool, { creatorId, projectId: project(), kind: 'model', providerCostUsdMicros: 15_000, idempotencyKey: key() }, { env: env() }); // 30, now: after expiry, so a deficit
+    expect(await balance(t.pool, creatorId, { env: env() })).toBe(-30 * CREDIT);
+    expect(await canSpend(t.pool, creatorId, { env: env() })).toBe(false);
+  });
+
+  it('the database itself refuses an upfront charge written around lib/credits while a purchase is past its expiry and not yet expired', async () => {
+    const { creatorId } = await newCreator(t.pool);
+    await boughtAt(creatorId, 100 * CREDIT, new Date(Date.now() - 400 * DAY));
+    const code = await t.pool.query(
+      `insert into credit_entries (creator_id, project_id, kind, micro_credits, provider_cost_usd_micros, credit_covers_usd_micros, credits_per_usd, idempotency_key)
+       values ($1, $2, 'voice', -1000000, 500, 500, 1000, $3)`,
+      [creatorId, project(), key()],
+    ).then(() => 'ok', (e) => `${e.code}:${e.detail}`);
+    expect(code).toBe('23514:purchase_expiry_due');
+  });
+});

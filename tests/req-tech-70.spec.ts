@@ -9,7 +9,9 @@
 // Prices are lib/agent/prices.ts's (docs/evidence/provider-prices.md, 1.1). Sonnet 5.5 per token, in millionths of
 // a dollar: input 2, output 10, cache read 0.1, 5-minute cache write 2.5, 1-hour cache write 4.
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
+import net from 'node:net';
 import { createGateway, costUsdMicros, type Gateway } from '../lib/gateway';
+import { scanJson, MAX_JSON_DEPTH } from '../lib/gateway/json';
 import { PRICE_TABLE_FROM_EVIDENCE } from '../lib/agent/prices';
 import {
   startUpstream, FakeCharger, send, jsonReply, sseReply, messageJson, wireUsage, sseEvents, chop, sleep,
@@ -664,5 +666,144 @@ describe('REQ-TECH-70, REQ-PROD-58: whatever the client does, the reply is read 
     expect(Date.now() - started).toBeGreaterThanOrEqual(290);
     expect(c2.list().map((x) => x.state)).toEqual(['abandoned']);
     expect(c2.alerts[0].reason).toMatch(/shut down/);
+  });
+});
+
+
+// ---------------------------------------------------------------------------------------------------------------
+// G3-1 of docs/verification/credits-gateway-3-2026-12-04.md: no one request may take the gateway down.
+// ---------------------------------------------------------------------------------------------------------------
+describe('REQ-TECH-70 (G3-1): a request body is bounded before it is parsed; a fault in one request is that request\'s alone', () => {
+  const body = (extra: string) => `{"model":"claude-sonnet-5-5","max_tokens":5,"messages":[{"role":"user","content":"x"}],"a":${extra}}`;
+
+  it('nesting past 64 levels is refused 400 before anything is parsed, recorded or forwarded; 64 levels pass', async () => {
+    const token = gw.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
+    up.handle(jsonReply(messageJson('claude-sonnet-5-5', wireUsage({ input: 1, output: 1 }))));
+    // the top-level object is level 1; 63 arrays inside it make 64
+    const ok = await send(url, { headers: ANTHROPIC_HEADERS(token), body: body('['.repeat(MAX_JSON_DEPTH - 1) + ']'.repeat(MAX_JSON_DEPTH - 1)) });
+    expect(ok.status).toBe(200);
+    const deep = await send(url, { headers: ANTHROPIC_HEADERS(token), body: body('['.repeat(MAX_JSON_DEPTH) + ']'.repeat(MAX_JSON_DEPTH)) });
+    expect(deep.status).toBe(400);
+    expect(JSON.parse(deep.body.toString()).error.message).toMatch(/nested deeper than 64 levels/);
+    expect(deep.headers['x-should-retry']).toBe('false');
+    await gw.settled();
+    expect(up.requests).toHaveLength(1);
+    expect(charger.list()).toHaveLength(1);
+  });
+
+  it('the Verifier\'s 57 MiB body nested 30 million deep is refused in well under a second, in little memory, while another creator\'s stream in flight is charged', async () => {
+    const tA = gw.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
+    const tB = gw.issueRunCredential({ creatorId: 'bob', projectId: 'q' });
+    up.handle(sseReply(sseEvents('claude-sonnet-5-5', wireUsage({ input: 1000, output: 1 }), 100).map((e) => Buffer.from(e)), { gapMs: 30 }));
+    const bob = send(url, { headers: ANTHROPIC_HEADERS(tB), body: requestBody('claude-sonnet-5-5', true) });
+    const depth = 30_000_000;
+    const hostile = body('['.repeat(depth) + ']'.repeat(depth));
+    const heap0 = process.memoryUsage().heapUsed;
+    const t0 = Date.now();
+    const r = await send(url, { headers: ANTHROPIC_HEADERS(tA), body: hostile });
+    const ms = Date.now() - t0;
+    const grew = process.memoryUsage().heapUsed - heap0;
+    expect(r.status).toBe(400);
+    expect(ms).toBeLessThan(3_000);
+    expect(grew).toBeLessThan(400 * 1024 * 1024);
+    expect((await bob).status).toBe(200);
+    await gw.settled();
+    expect(charger.list().map((c) => [c.creatorId, c.state])).toEqual([['bob', 'closed']]);
+  }, 60_000);
+
+  it('more keys and values than maxJsonValues is refused 400 (64 MiB of "{}," would be 21 million objects); the scan counts keys, strings, numbers, literals, objects and arrays', async () => {
+    const g = createGateway({ upstreamBaseUrl: up.url, providerApiKey: KEY, charger, maxJsonValues: 1000 });
+    const gurl = (await g.listen(0, '127.0.0.1')).url;
+    try {
+      const token = g.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
+      const wide = await send(gurl, { headers: ANTHROPIC_HEADERS(token), body: body('[' + Array(1000).fill('{}').join(',') + ']') });
+      expect(wide.status).toBe(400);
+      expect(JSON.parse(wide.body.toString()).error.message).toMatch(/more than 1000 keys and values/);
+      expect(up.requests).toHaveLength(0);
+      expect(charger.list()).toHaveLength(0);
+    } finally {
+      await g.close();
+    }
+    expect(scanJson('{"a":[1,true,null,"s",{"b":-2.5e3}]}', { maxValues: 10 })).toEqual({ ok: true, duplicate: null });
+    expect(scanJson('{"a":[1,true,null,"s",{"b":-2.5e3}]}', { maxValues: 9 })).toMatchObject({ ok: false, reason: 'values' });
+    expect(scanJson('{"a":{"b":1,"c":[{"d":1,"d":2}]}}')).toEqual({ ok: true, duplicate: 'a.c[0].d' });
+    expect(scanJson('{"a":"\\q"}')).toMatchObject({ ok: true });
+    expect(scanJson('{"a\\q":1}')).toMatchObject({ ok: false, reason: 'invalid' });
+  });
+
+  it('the third report\'s RISK: a body that is not valid UTF-8, or whose top-level keys are not printable ASCII (the long s, "ſpeed"), is refused 400: the check and the provider can then only read the same text', async () => {
+    const token = gw.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
+    const M = `"model":"claude-sonnet-5-5","max_tokens":5,"messages":[{"role":"user","content":"x"}]`;
+    const overlong = Buffer.concat([Buffer.from(`{${M},"spe`), Buffer.from([0xc1, 0xa5]), Buffer.from('d":"fast"}')]);
+    const lone = Buffer.concat([Buffer.from(`{${M},"metadata":{"user_id":"`), Buffer.from([0xff]), Buffer.from('"}}')]);
+    for (const b of [overlong, lone, Buffer.from(`{${M},"ſpeed":"fast"}`), Buffer.from(`{${M},"speed\u0000":"fast"}`)]) {
+      const r = await send(url, { headers: ANTHROPIC_HEADERS(token), body: b });
+      expect(r.status, b.toString()).toBe(400);
+    }
+    // non-ASCII text inside values (a prompt in any language) is untouched
+    up.handle(jsonReply(messageJson('claude-sonnet-5-5', wireUsage({ input: 1, output: 1 }))));
+    const ok = Buffer.from(`{"model":"claude-sonnet-5-5","max_tokens":5,"messages":[{"role":"user","content":"ſ é 漢字 🎬"}],"metadata":{"user_id":"ünï"}}`);
+    expect((await send(url, { headers: ANTHROPIC_HEADERS(token), body: ok })).status).toBe(200);
+    await gw.settled();
+    expect(up.requests.map((r) => r.body.equals(ok))).toEqual([true]);
+  });
+
+  it('a fault while relaying one reply (the provider\'s status text holds a character Node will not write: it used to throw out of an event listener and kill the process) is caught: the reply goes on without the text, the call is charged once, the gateway serves the next request', async () => {
+    const raw = net.createServer((sock) => {
+      let got = '';
+      sock.on('data', (d) => {
+        got += d.toString('latin1');
+        const end = got.indexOf('\r\n\r\n');
+        if (end < 0) return;
+        const len = Number(/content-length: (\d+)/i.exec(got)?.[1] ?? 0);
+        if (got.length - end - 4 < len) return;
+        const b = messageJson('claude-sonnet-5-5', wireUsage({ input: 1000, output: 100 }));
+        sock.end(`HTTP/1.1 200 OK\x7fX\r\ncontent-type: application/json\r\ncontent-length: ${Buffer.byteLength(b)}\r\n\r\n${b}`);
+      });
+    });
+    await new Promise<void>((r) => raw.listen(0, '127.0.0.1', r));
+    const g = createGateway({ upstreamBaseUrl: `http://127.0.0.1:${(raw.address() as net.AddressInfo).port}`, providerApiKey: KEY, charger });
+    const gurl = (await g.listen(0, '127.0.0.1')).url;
+    try {
+      const token = g.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
+      const r = await send(gurl, { headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-sonnet-5-5', false) });
+      expect(r.status).toBe(200);
+      expect(JSON.parse(r.body.toString()).usage.input_tokens).toBe(1000);
+      const r2 = await send(gurl, { headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-sonnet-5-5', false) });
+      expect(r2.status).toBe(200);
+      await g.settled();
+      expect(charger.list().map((c) => [c.state, c.costUsdMicros])).toEqual([['closed', 3000], ['closed', 3000]]);
+    } finally {
+      await g.close();
+      await new Promise<void>((r) => raw.close(() => r()));
+    }
+  });
+
+  it('a fault in handling one request (here the price table throws) is answered 500 and counted; nothing is recorded or forwarded for it; the next request is served and charged', async () => {
+    const armed = { on: false };
+    const trap = <T,>(f: () => T): T => { if (armed.on) throw new Error('a fault injected by the test'); return f(); };
+    const table = new Proxy({ ...PRICE_TABLE_FROM_EVIDENCE } as Record<string, unknown>, {
+      get: (o, k, r) => trap(() => Reflect.get(o, k, r)),
+      has: (o, k) => trap(() => Reflect.has(o, k)),
+      getOwnPropertyDescriptor: (o, k) => trap(() => Reflect.getOwnPropertyDescriptor(o, k)),
+    });
+    const g = createGateway({ upstreamBaseUrl: up.url, providerApiKey: KEY, charger, priceTable: table as never });
+    const gurl = (await g.listen(0, '127.0.0.1')).url;
+    try {
+      const token = g.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
+      up.handle(jsonReply(messageJson('claude-sonnet-5-5', wireUsage({ input: 1000, output: 100 }))));
+      armed.on = true;
+      const bad = await send(gurl, { headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-sonnet-5-5', false) });
+      armed.on = false;
+      expect(bad.status).toBe(500);
+      expect(g.stats().faults).toBe(1);
+      expect(up.requests).toHaveLength(0);
+      const good = await send(gurl, { headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-sonnet-5-5', false) });
+      expect(good.status).toBe(200);
+      await g.settled();
+      expect(charger.list().map((c) => [c.state, c.costUsdMicros])).toEqual([['closed', 3000]]);
+    } finally {
+      await g.close();
+    }
   });
 });

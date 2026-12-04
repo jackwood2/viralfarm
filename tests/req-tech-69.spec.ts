@@ -80,6 +80,12 @@ describe('REQ-TECH-69 model requests go through the gateway, which alone holds t
       expect(() => gw.agentEnvironment(token, {}, { [k]: 'x' }), k).toThrow(/looks like a secret/);
     }
     expect(gw.agentEnvironment(token, {}, { CLAUDE_CODE_MAX_OUTPUT_TOKENS: '8000', KEYBOARD_LAYOUT: 'us' })).toMatchObject({ CLAUDE_CODE_MAX_OUTPUT_TOKENS: '8000', KEYBOARD_LAYOUT: 'us' });
+    // the third report's RISK: names in the SDK's binary that look like other routes for its traffic (any *PROXY*, any
+    // *BASE_URL) are refused too, whatever their prefix; what lib/runner passes still is not
+    for (const k of ['CLAUDE_CODE_API_BASE_URL', 'CLAUDE_CODE_HTTPS_PROXY', 'CLAUDE_CODE_PROXY_URL', 'GLOBAL_AGENT_HTTPS_PROXY', 'NODE_USE_ENV_PROXY', 'some_base_url', 'BASE_URL']) {
+      expect(() => gw.agentEnvironment(token, {}, { [k]: 'http://elsewhere.invalid' }), k).toThrow(/another route/);
+    }
+    expect(gw.agentEnvironment(token, {}, { HOME: '/h', CLAUDE_CONFIG_DIR: '/c', ENABLE_TOOL_SEARCH: 'false', CLAUDE_CODE_MAX_OUTPUT_TOKENS: '32000', ENABLE_PROMPT_CACHING_1H: '1', CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK: '1' })).toMatchObject({ CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK: '1' });
     gw.endRun(token);
   });
 

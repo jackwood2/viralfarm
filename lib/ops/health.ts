@@ -20,8 +20,12 @@
 // considered for providerCalls.oldestOpen (jobId, stage and attempt null). providerCalls.modelCalls has them apart;
 // flagged model_calls_open_stale when one is open longer than OPEN_MODEL_CALL_ALERT_MINUTES (lib/credits'
 // raiseOpenModelCalls raises each such call once as an alert; F5 of docs/verification/credits-gateway-2-2026-12-04.md).
+// providerCalls.modelCalls.chargePending: calls abandoned with their measured cost and nothing deducted yet (C3-1 of
+// docs/verification/credits-gateway-3-2026-12-04.md), which the charge_pending_model_calls task deducts; flagged
+// model_calls_charge_pending when one has waited longer than twice that task's interval (the sweep is not running).
 import type pg from 'pg';
 import { readSetting } from '../credits/config';
+import { loadCreditsTaskConfig } from './config';
 import { creditsFromMicros, loadLedgerConfig, type LedgerConfig } from '../ledger';
 import type { JobState } from '../jobs';
 import { loadOpsConfig, type OpsConfig } from './config';
@@ -111,6 +115,8 @@ export interface HealthReport {
       staleOpen: number;
       staleAfterSeconds: number;
       oldestOpen: { callId: string; creatorId: string; projectId: string; model: string; openedAt: Date; ageSeconds: number } | null;
+      /** Abandoned with a measured cost not yet deducted (C3-1); `overdue`: waiting longer than overdueAfterSeconds. */
+      chargePending: { count: number; micros: number; overdue: number; overdueAfterSeconds: number };
     };
   };
   scheduler: TaskHealth[];
@@ -236,6 +242,13 @@ export async function health(db: pg.Pool, options: HealthOptions = {}): Promise<
          from public.credit_model_calls where outcome = 'open'`,
       [now, staleAfterSeconds],
     );
+    const overdueAfterSeconds = 2 * loadCreditsTaskConfig().intervals.charge_pending_model_calls;
+    const cp = await c.query(
+      `select count(*)::int as n, coalesce(sum(cost_usd_micros), 0)::text as micros,
+              count(*) filter (where settled_at < $1::timestamptz - make_interval(secs => $2))::int as overdue
+         from public.credit_model_calls where outcome = 'abandoned' and cost_usd_micros is not null and entry_id is null`,
+      [now, overdueAfterSeconds],
+    );
     const mcOldest = await c.query(
       `select call_id, creator_id, project_id, model, opened_at from public.credit_model_calls
         where outcome = 'open' order by opened_at, call_id limit 1`,
@@ -322,6 +335,7 @@ export async function health(db: pg.Pool, options: HealthOptions = {}): Promise<
                 model: mcOldest.rows[0].model, openedAt: mcOldest.rows[0].opened_at, ageSeconds: ageSeconds(now, mcOldest.rows[0].opened_at),
               }
             : null,
+          chargePending: { count: cp.rows[0].n, micros: n(cp.rows[0].micros), overdue: cp.rows[0].overdue, overdueAfterSeconds },
         },
       },
       scheduler,
@@ -329,6 +343,7 @@ export async function health(db: pg.Pool, options: HealthOptions = {}): Promise<
     const flags = report.flags;
     if (report.providerCalls.recentUnconfirmed.calls) flags.push('provider_calls_unconfirmed');
     if (report.providerCalls.modelCalls.staleOpen) flags.push('model_calls_open_stale');
+    if (report.providerCalls.modelCalls.chargePending.overdue) flags.push('model_calls_charge_pending');
     if (report.expiredLeases.count) flags.push('expired_leases');
     if (report.oldOpenReservations.count) flags.push('old_open_reservations');
     if (report.storedTotalMismatches.length) flags.push('stored_total_mismatch');

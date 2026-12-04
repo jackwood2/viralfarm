@@ -33,6 +33,15 @@
 --                    as amended 2026-12-04); one per purchase (expires_entry_id), of zero when nothing
 --                    is left, so the purchase is marked as expired
 --
+-- A purchase's expiry instant: created_at plus expires_after_months (BOUGHT_CREDITS_MONTHS when it was
+-- bought, recorded on the purchase, so changing the setting later re-dates nothing) ON THE UTC CALENDAR,
+-- whatever the session's TimeZone: timezone('UTC', timezone('UTC', created_at) + months). (Adding months to a
+-- timestamptz uses the session's calendar: from a Pacific/Honolulu session a purchase made 1 March 2027 05:00
+-- UTC would expire a day early; RISK of docs/verification/credits-gateway-3-2026-12-04.md.) lib/credits uses
+-- the same expression. A purchase past its expiry instant counts for nothing in the balance lib/credits
+-- computes, at once, before any entry records its expiry; the purchase_expiry entry written later takes
+-- exactly what was left then, so it changes nothing lib/credits reports (C3-2).
+--
 -- Which credits a balance holds (plan credits, what is left of each purchase, a deficit) is not stored:
 -- lib/credits/buckets.ts derives it from the entries in order. Bought credits are outside the rollover
 -- cap; spending draws on plan credits first, then on the oldest purchase; whatever arrives fills a
@@ -96,6 +105,9 @@ create table public.credit_entries (
   expires_entry_id bigint unique references public.credit_entries (id),
   -- A rollover_expiry records the cap it applied, in millionths of a credit (0 without a paid plan).
   rollover_cap_micro_credits bigint check (rollover_cap_micro_credits >= 0),
+  -- A purchase: the months after which what is left of it expires (BOUGHT_CREDITS_MONTHS when bought). Set
+  -- by the insert trigger to 12 (REQ-MON-14's default) when a writer other than lib/credits leaves it out.
+  expires_after_months integer check (expires_after_months >= 1),
   created_at timestamptz not null default now(),
 
   -- The shape of each kind. Wrapped in coalesce: a CHECK whose expression is null passes, and a
@@ -110,24 +122,24 @@ create table public.credit_entries (
       and -micro_credits = div(provider_cost_usd_micros::numeric * 1000000 + credit_covers_usd_micros - 1,
                                credit_covers_usd_micros)
       and billing_month is null and returns_entry_id is null and refund_by is null and refund_reason is null
-      and expires_entry_id is null and rollover_cap_micro_credits is null
+      and expires_entry_id is null and rollover_cap_micro_credits is null and expires_after_months is null
     when kind = 'voice_return' then
       project_id is not null and micro_credits >= 0 and provider_cost_usd_micros <= 0
       and credit_covers_usd_micros is not null and credits_per_usd is not null
       and returns_entry_id is not null
       and billing_month is null and refund_by is null and refund_reason is null
-      and expires_entry_id is null and rollover_cap_micro_credits is null
+      and expires_entry_id is null and rollover_cap_micro_credits is null and expires_after_months is null
     when kind = 'refund' then
       micro_credits > 0
       and length(btrim(refund_by)) > 0 and length(btrim(refund_reason)) > 0
       and provider_cost_usd_micros is null and credit_covers_usd_micros is null and credits_per_usd is null
       and billing_month is null and returns_entry_id is null
-      and expires_entry_id is null and rollover_cap_micro_credits is null
+      and expires_entry_id is null and rollover_cap_micro_credits is null and expires_after_months is null
     when kind = 'plan_grant' then
       project_id is null and micro_credits >= 0 and billing_month is not null
       and provider_cost_usd_micros is null and credit_covers_usd_micros is null and credits_per_usd is null
       and returns_entry_id is null and refund_by is null and refund_reason is null
-      and expires_entry_id is null and rollover_cap_micro_credits is null
+      and expires_entry_id is null and rollover_cap_micro_credits is null and expires_after_months is null
     when kind = 'purchase' then
       project_id is null and micro_credits > 0 and billing_month is null
       and provider_cost_usd_micros is null and credit_covers_usd_micros is null and credits_per_usd is null
@@ -137,12 +149,12 @@ create table public.credit_entries (
       project_id is null and micro_credits <= 0 and billing_month is not null
       and provider_cost_usd_micros is null and credit_covers_usd_micros is null and credits_per_usd is null
       and returns_entry_id is null and refund_by is null and refund_reason is null
-      and expires_entry_id is null and rollover_cap_micro_credits is not null
+      and expires_entry_id is null and rollover_cap_micro_credits is not null and expires_after_months is null
     when kind = 'purchase_expiry' then
       project_id is null and micro_credits <= 0 and expires_entry_id is not null
       and provider_cost_usd_micros is null and credit_covers_usd_micros is null and credits_per_usd is null
       and billing_month is null and returns_entry_id is null and refund_by is null and refund_reason is null
-      and rollover_cap_micro_credits is null
+      and rollover_cap_micro_credits is null and expires_after_months is null
   end, false))
 );
 
@@ -164,6 +176,9 @@ declare
   bought public.credit_entries%rowtype;
 begin
   new.created_at := now();
+  if new.kind = 'purchase' and new.expires_after_months is null then
+    new.expires_after_months := 12;
+  end if;
 
   insert into public.credit_accounts (creator_id) values (new.creator_id) on conflict do nothing;
   -- The lock, taken by an update (see "Concurrency" at the top): at REPEATABLE READ or SERIALIZABLE this
@@ -174,6 +189,17 @@ begin
   -- just taken. At READ COMMITTED this statement has a new snapshot, so every earlier committed entry of
   -- this creator is counted; at the stricter levels the update above has already refused a stale one.
   if new.kind in ('voice', 'renderer') then
+    -- C3-2: a purchase past its expiry instant counts for nothing; until its purchase_expiry entry is written the
+    -- sum still holds it, so an upfront charge is refused while one is due (lib/credits writes the due expiries
+    -- first, in the same transaction, and never meets this). Purchases with no recorded months were written
+    -- around this trigger (a test fixture) and are left to lib/credits.
+    if exists (select 1 from public.credit_entries p
+                where p.creator_id = new.creator_id and p.kind = 'purchase' and p.expires_after_months is not null
+                  and timezone('UTC', timezone('UTC', p.created_at) + make_interval(months => p.expires_after_months)) <= now()
+                  and not exists (select 1 from public.credit_entries x where x.expires_entry_id = p.id)) then
+      raise exception 'a purchase of this creator is past its expiry and not yet expired; expire it first'
+        using errcode = 'check_violation', detail = 'purchase_expiry_due';
+    end if;
     select coalesce(sum(micro_credits), 0) into bal from public.credit_entries where creator_id = new.creator_id;
     if bal + new.micro_credits < 0 then
       raise exception 'balance of % millionths of a credit does not cover % for %', bal, -new.micro_credits, new.kind
@@ -276,13 +302,23 @@ select creator_id, sum(micro_credits)::bigint as micro_credits
 --   charged_floor  the reply's usage held something the price table does not price exactly; what it
 --                  could price at the standard table was deducted (entry_id), and reason says what was
 --                  left out. Raised to the team (an alerts row, kind model_call_floor)
---   abandoned      no usage could be read (a cut-off stream, the provider unreachable, a deduction that
---                  failed every retry): nothing deducted. Raised to the team (alerts, model_call_abandoned).
---                  cost_usd_micros and usage hold what was measured, if anything was
---   charged_by_hand  a call left open (a crash between the reply and the deduction), settled by the team at
---                  a cost it states (settled_by, reason); cost_usd_micros was deducted (entry_id)
--- Settled rows are never changed again; no row is ever deleted. An entry a settled row names must be this call's
--- own model charge: same creator and project, kind model, key model_call:<call_id>, the same cost (the guard).
+--   abandoned      not deducted when it was settled. Raised to the team (alerts, model_call_abandoned). Two states,
+--                  told apart by cost_usd_micros:
+--                    measured (cost_usd_micros not null): the provider's reply was read and priced, but the
+--                    deduction failed every retry (the database unreachable for a few seconds). The CHARGE IS
+--                    PENDING (C3-1 of docs/verification/credits-gateway-3-2026-12-04.md): lib/credits'
+--                    chargePendingModelCalls (a scheduled sweep) deducts exactly that cost, once, and settles the
+--                    row charged_late; a late closeCall of the same settlement does the same
+--                    nothing measured (cost_usd_micros null): a cut-off stream, the provider unreachable; what
+--                    the provider billed is not known. The team settles it by hand (charged_by_hand)
+--   charged_late   an abandoned call whose measured cost was deducted afterwards (entry_id; cost and usage as
+--                  measured; reason as abandoned)
+--   charged_by_hand  a call left open (a crash between the reply and the deduction) or abandoned, settled by the
+--                  team at a cost it states (settled_by, reason); cost_usd_micros was deducted (entry_id)
+-- A settled row changes again only from abandoned (with nothing deducted) to charged_late (at the measured cost) or
+-- charged_by_hand; then never. No row is ever deleted. An entry a settled row names must be this call's own charge:
+-- same creator and project, the call's kind (model, or screening for a screening run), key model_call:<call_id>, the
+-- same cost (the guard).
 -- A row still open longer than OPEN_MODEL_CALL_ALERT_MINUTES is raised once (alerts, model_call_open) by
 -- lib/credits' raiseOpenModelCalls.
 -- ---------------------------------------------------------------------------------------------
@@ -293,8 +329,11 @@ create table public.credit_model_calls (
   -- The run of the agent the call belongs to (the gateway's run credential's run).
   run_id text not null check (run_id <> '' and length(run_id) <= 200),
   model text not null check (model <> '' and length(model) <= 200),
+  -- What the call is charged as: model (the agent's calls) or screening (the screener's), from the gateway's run
+  -- credential (REQ-PROD-58, 68).
+  kind text not null default 'model' check (kind in ('model', 'screening')),
   opened_at timestamptz not null default now(),
-  outcome text not null default 'open' check (outcome in ('open', 'charged', 'charged_floor', 'abandoned', 'charged_by_hand')),
+  outcome text not null default 'open' check (outcome in ('open', 'charged', 'charged_floor', 'abandoned', 'charged_late', 'charged_by_hand')),
   settled_at timestamptz,
   cost_usd_micros bigint check (cost_usd_micros >= 0),
   -- The deduction, when cost_usd_micros > 0 (key model_call:<call_id>).
@@ -312,12 +351,16 @@ create table public.credit_model_calls (
     when 'charged_floor' then settled_at is not null and cost_usd_micros is not null and usage is not null and reason is not null
                         and (entry_id is not null) = (cost_usd_micros > 0) and settled_by is null
     when 'abandoned' then settled_at is not null and entry_id is null and reason is not null and settled_by is null
+    when 'charged_late' then settled_at is not null and cost_usd_micros is not null and reason is not null
+                        and (entry_id is not null) = (cost_usd_micros > 0) and settled_by is null
     when 'charged_by_hand' then settled_at is not null and cost_usd_micros is not null and reason is not null
                         and settled_by is not null and (entry_id is not null) = (cost_usd_micros > 0)
   end, false))
 );
 
 create index credit_model_calls_open on public.credit_model_calls (opened_at) where outcome = 'open';
+create index credit_model_calls_charge_pending on public.credit_model_calls (settled_at)
+  where outcome = 'abandoned' and cost_usd_micros is not null;
 create index credit_model_calls_by_creator on public.credit_model_calls (creator_id);
 
 create function credits_private.credit_model_calls_guard() returns trigger
@@ -332,15 +375,19 @@ begin
     new.opened_at := now();
     return new;
   end if;
-  -- UPDATE: once, from open to a settled outcome, the call's identity unchanged.
-  if old.outcome = 'open' and new.outcome <> 'open'
-     and row (new.call_id, new.creator_id, new.project_id, new.run_id, new.model, new.opened_at)
-         is not distinct from row (old.call_id, old.creator_id, old.project_id, old.run_id, old.model, old.opened_at) then
-    -- The entry a settlement names must be this call's own model charge, at the settled cost (risk e of
+  -- UPDATE: from open to a settled outcome; or from abandoned (nothing deducted) to charged_late at the measured cost
+  -- (C3-1) or to charged_by_hand; the call's identity unchanged.
+  if row (new.call_id, new.creator_id, new.project_id, new.run_id, new.model, new.kind, new.opened_at)
+       is not distinct from row (old.call_id, old.creator_id, old.project_id, old.run_id, old.model, old.kind, old.opened_at)
+     and ((old.outcome = 'open' and new.outcome not in ('open', 'charged_late'))
+          or (old.outcome = 'abandoned' and old.entry_id is null and new.outcome = 'charged_by_hand')
+          or (old.outcome = 'abandoned' and old.entry_id is null and new.outcome = 'charged_late'
+              and old.cost_usd_micros is not null and new.cost_usd_micros = old.cost_usd_micros)) then
+    -- The entry a settlement names must be this call's own charge, at the settled cost (risk e of
     -- docs/verification/credits-gateway-2-2026-12-04.md). entry_id is unique, so no other call can name it.
     if new.entry_id is not null then
       select * into e from public.credit_entries where id = new.entry_id;
-      if not found or e.kind <> 'model' or e.creator_id <> new.creator_id or e.project_id is distinct from new.project_id
+      if not found or e.kind <> new.kind or e.creator_id <> new.creator_id or e.project_id is distinct from new.project_id
          or e.idempotency_key <> 'model_call:' || new.call_id::text
          or e.provider_cost_usd_micros is distinct from new.cost_usd_micros then
         raise exception 'model call % cannot be settled with entry %: it is not this call''s own model charge at this cost', old.call_id, new.entry_id

@@ -7,7 +7,16 @@
 // deducted the same way and raised to the team. abandonCall settles the row with nothing deducted and raises it.
 // "Raised to the team" is a row of the alerts table (kinds model_call_floor, model_call_abandoned), written in the
 // same transaction as the settlement, the channel REQ-TECH-67's alerts already use.
-import type { Charger, CloseCall, MeasuredCall } from '../gateway/types';
+//
+// C3-1 of docs/verification/credits-gateway-3-2026-12-04.md: a call abandoned WITH its measured cost (the deduction
+// failed every retry: the database unreachable for a few seconds) is a charge pending, not a loss. Its cost and usage
+// are on the row; chargePendingModelCalls (scheduled by lib/ops' creditsTasks) deducts that cost once and settles the
+// row charged_late, as does a late closeCall of the same settlement; settleModelCallByHand accepts an abandoned call.
+// "Abandoned with nothing measured" (cost null) stays for the team to settle by hand.
+//
+// A run credential may carry a kind (lib/gateway issueRunCredential({ kind })): `screening` calls are charged as kind
+// screening, everything else as model, in the same table, under the same key model_call:<call id>.
+import type { CallKind, Charger, CloseCall, MeasuredCall } from '../gateway/types';
 import { atomically as atomicallyAt, int, RC, type Db, type Tx } from './db';
 import { readSetting, type Env } from './config';
 import { CreditsError } from './errors';
@@ -16,7 +25,7 @@ import { canSpend, charge } from './credits';
 /** The charger's writes run in their own READ COMMITTED transaction whatever the session default (F4). */
 const atomically = <T>(db: Db, fn: (tx: Tx) => Promise<T>): Promise<T> => atomicallyAt(db, fn, RC);
 
-export type ModelCallOutcome = 'open' | 'charged' | 'charged_floor' | 'abandoned' | 'charged_by_hand';
+export type ModelCallOutcome = 'open' | 'charged' | 'charged_floor' | 'abandoned' | 'charged_late' | 'charged_by_hand';
 
 export interface ModelCallRecord {
   callId: string;
@@ -24,6 +33,8 @@ export interface ModelCallRecord {
   projectId: string;
   runId: string;
   model: string;
+  /** What the call is charged as (the run credential's kind; model by default). */
+  kind: CallKind;
   openedAt: Date;
   outcome: ModelCallOutcome;
   settledAt: Date | null;
@@ -59,6 +70,7 @@ function toRecord(r: Record<string, unknown>): ModelCallRecord {
     projectId: r.project_id as string,
     runId: r.run_id as string,
     model: r.model as string,
+    kind: ((r.kind as string | undefined) ?? 'model') as CallKind,
     openedAt: r.opened_at as Date,
     outcome: r.outcome as ModelCallOutcome,
     settledAt: (r.settled_at as Date | null) ?? null,
@@ -91,20 +103,22 @@ export class CreditsCharger implements Charger {
     private readonly opts: CreditsChargerOptions = {},
   ) {}
 
-  /** REQ-PROD-62: false when the balance is zero or below. */
+  /** REQ-PROD-62: false when the balance (purchases past their expiry left out) is zero or below. */
   canSpend(creatorId: string): Promise<boolean> {
-    return canSpend(this.db, creatorId);
+    return canSpend(this.db, creatorId, { env: this.opts.env });
   }
 
-  /** Records the call as open, before the gateway forwards it (REQ-TECH-70). */
-  async openCall(c: { callId: string; creatorId: string; projectId: string; runId: string; model: string }): Promise<void> {
+  /** Records the call as open, before the gateway forwards it (REQ-TECH-70). `kind`: model (default) or screening. */
+  async openCall(c: { callId: string; creatorId: string; projectId: string; runId: string; model: string; kind?: CallKind }): Promise<void> {
     const callId = uuid(c.callId, 'callId');
     const creatorId = uuid(c.creatorId, 'creatorId');
     const projectId = uuid(c.projectId, 'projectId (every charge names its project, REQ-TECH-77)');
     const runId = text(c.runId, 'runId', 200);
     const model = text(c.model, 'model', 200);
+    const kind = c.kind ?? 'model';
+    if (kind !== 'model' && kind !== 'screening') throw new CreditsError(`kind must be model or screening; got ${String(kind)}`, 'invalid');
     try {
-      await this.db.query(`insert into credit_model_calls (call_id, creator_id, project_id, run_id, model) values ($1, $2, $3, $4, $5)`, [callId, creatorId, projectId, runId, model]);
+      await this.db.query(`insert into credit_model_calls (call_id, creator_id, project_id, run_id, model, kind) values ($1, $2, $3, $4, $5, $6)`, [callId, creatorId, projectId, runId, model, kind]);
     } catch (err) {
       const code = (err as { code?: string }).code;
       if (code === '23503') throw new CreditsError(`no creator ${creatorId}`, 'not_found');
@@ -128,11 +142,16 @@ export class CreditsCharger implements Charger {
       const call = await lockCall(tx, callId);
       if (call.outcome !== 'open') {
         if (call.outcome === outcome && call.costUsdMicros === cost) return; // the same settlement, replayed
+        // C3-1: the gateway abandoned it with this measured cost (the deduction kept failing) and now settles it late,
+        // from memory or its spill file: the pending charge is taken now, once.
+        if ((call.outcome === 'abandoned' && call.entryId === null) || call.outcome === 'charged_late') {
+          if (call.costUsdMicros === cost) { await takePending(tx, call, this.opts.env); return; }
+        }
         throw new CreditsError(`model call ${callId} is already settled (${call.outcome})`, 'already_settled');
       }
       let entryId: number | null = null;
       if (cost > 0) {
-        const w = await charge(tx, { creatorId: call.creatorId, projectId: call.projectId, kind: 'model', providerCostUsdMicros: cost, idempotencyKey: `model_call:${callId}` }, { env: this.opts.env });
+        const w = await charge(tx, { creatorId: call.creatorId, projectId: call.projectId, kind: call.kind, providerCostUsdMicros: cost, idempotencyKey: `model_call:${callId}` }, { env: this.opts.env });
         entryId = w.entry.id;
       }
       await tx.query(
@@ -230,10 +249,12 @@ export async function raiseOpenModelCalls(db: Db, opts: { now?: Date; env?: Env 
 }
 
 /**
- * The team settles by hand a model call left open (a crash between the reply and the deduction): `costUsdMicros`
- * (the provider's cost, from its console or logs; 0 if it billed nothing) is deducted as the call's model charge (key
- * model_call:<call id>) and the call is settled charged_by_hand, recording who and why, in one transaction. A replay
- * with the same cost returns the record; a call already settled otherwise throws `already_settled`.
+ * The team settles by hand a model call left open (a crash between the reply and the deduction) or abandoned with
+ * nothing deducted (C3-1): `costUsdMicros` (the provider's cost, from its console or logs, or the measured cost on the
+ * record; 0 if it billed nothing) is deducted as the call's charge (key model_call:<call id>, the call's kind) and the
+ * call is settled charged_by_hand, recording who and why, in one transaction. A replay with the same cost returns the
+ * record (also when the charge-pending sweep took that cost first); a call already settled otherwise throws
+ * `already_settled`.
  */
 export async function settleModelCallByHand(
   db: Db,
@@ -247,13 +268,15 @@ export async function settleModelCallByHand(
   const reason = text(typeof input.reason === 'string' ? input.reason.trim() : input.reason, 'reason', 4000);
   return atomically(db, async (tx) => {
     const call = await lockCall(tx, callId);
-    if (call.outcome !== 'open') {
+    if (call.outcome !== 'open' && !(call.outcome === 'abandoned' && call.entryId === null)) {
       if (call.outcome === 'charged_by_hand' && call.costUsdMicros === cost) return call;
+      // The sweep took the measured cost first: the same cost stated by hand changes nothing.
+      if (call.outcome === 'charged_late' && call.costUsdMicros === cost) return call;
       throw new CreditsError(`model call ${callId} is already settled (${call.outcome})`, 'already_settled');
     }
     let entryId: number | null = null;
     if (cost > 0) {
-      const w = await charge(tx, { creatorId: call.creatorId, projectId: call.projectId, kind: 'model', providerCostUsdMicros: cost, idempotencyKey: `model_call:${callId}` }, { env: opts.env });
+      const w = await charge(tx, { creatorId: call.creatorId, projectId: call.projectId, kind: call.kind, providerCostUsdMicros: cost, idempotencyKey: `model_call:${callId}` }, { env: opts.env });
       entryId = w.entry.id;
     }
     const { rows } = await tx.query(
@@ -262,4 +285,57 @@ export async function settleModelCallByHand(
     );
     return toRecord(rows[0]);
   });
+}
+
+/** Takes the pending charge of a call abandoned with its measured cost (C3-1), under the call's row lock. Idempotent. */
+async function takePending(tx: Tx, call: ModelCallRecord, env: Env | undefined): Promise<ModelCallRecord> {
+  if (call.outcome === 'charged_late') return call;
+  const cost = call.costUsdMicros as number;
+  let entryId: number | null = null;
+  if (cost > 0) {
+    const w = await charge(tx, { creatorId: call.creatorId, projectId: call.projectId, kind: call.kind, providerCostUsdMicros: cost, idempotencyKey: `model_call:${call.callId}` }, { env });
+    entryId = w.entry.id;
+  }
+  const { rows } = await tx.query(`update credit_model_calls set outcome = 'charged_late', entry_id = $2 where call_id = $1 returning *`, [call.callId, entryId]);
+  return toRecord(rows[0]);
+}
+
+/**
+ * Calls whose charge is pending (C3-1): abandoned with a measured cost and nothing deducted, oldest first. What
+ * chargePendingModelCalls will take.
+ */
+export async function chargePendingCalls(db: Db, opts: { limit?: number } = {}): Promise<ModelCallRecord[]> {
+  const { rows } = await db.query(
+    `select * from credit_model_calls where outcome = 'abandoned' and cost_usd_micros is not null and entry_id is null
+      order by settled_at, call_id limit $1`,
+    [opts.limit ?? 1000],
+  );
+  return rows.map(toRecord);
+}
+
+/**
+ * C3-1, the sweep (scheduled by lib/ops' creditsTasks; safe from two processes at once and to repeat): every call
+ * abandoned with its measured cost and nothing deducted has that cost deducted now, as the call's own charge (key
+ * model_call:<call id>, so at most once whoever runs it), and is settled charged_late, each call in its own
+ * transaction under its row lock. A call the team settled meanwhile is left as it is. Returns what it took.
+ */
+export async function chargePendingModelCalls(
+  db: Db,
+  opts: { env?: Env; limit?: number } = {},
+): Promise<{ charged: ModelCallRecord[]; failed: { callId: string; error: string }[] }> {
+  const charged: ModelCallRecord[] = [];
+  const failed: { callId: string; error: string }[] = [];
+  for (const c of await chargePendingCalls(db, { limit: opts.limit ?? 500 })) {
+    try {
+      const r = await atomically(db, async (tx) => {
+        const call = await lockCall(tx, c.callId);
+        if (call.outcome !== 'abandoned' || call.entryId !== null || call.costUsdMicros === null) return null; // settled meanwhile
+        return takePending(tx, call, opts.env);
+      });
+      if (r) charged.push(r);
+    } catch (e) {
+      failed.push({ callId: c.callId, error: (e instanceof Error ? e.message : String(e)).slice(0, 300) });
+    }
+  }
+  return { charged, failed };
 }

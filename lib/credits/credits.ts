@@ -2,7 +2,7 @@
 // (supabase/migrations/20261204060000_credits.sql). See README.md in this folder for what each function
 // guarantees. Every amount is a whole number: millionths of a credit, or millionths of a dollar.
 import { atomically as atomicallyAt, int, RC, type Db, type Tx } from './db';
-import { derive, loadEntries, type Lot } from './buckets';
+import { derive, dueUnexpired, loadEntries, purchaseExpiresAtSql, type Lot } from './buckets';
 import { readSetting, type Env } from './config';
 import { CreditsError } from './errors';
 import { creditsForCost, microCreditsOf } from './money';
@@ -47,6 +47,8 @@ export interface CreditEntry {
   expiresEntryId: number | null;
   /** A rollover_expiry: the cap it applied, in millionths of a credit (0 without a paid plan). */
   rolloverCapMicroCredits: number | null;
+  /** A purchase: the months after which what is left of it expires (BOUGHT_CREDITS_MONTHS when bought). */
+  expiresAfterMonths: number | null;
   createdAt: Date;
 }
 
@@ -86,6 +88,7 @@ function toEntry(r: Record<string, unknown>): CreditEntry {
     refundReason: (r.refund_reason as string | null) ?? null,
     expiresEntryId: nullableInt(r.expires_entry_id),
     rolloverCapMicroCredits: nullableInt(r.rollover_cap_micro_credits),
+    expiresAfterMonths: nullableInt(r.expires_after_months),
     createdAt: r.created_at as Date,
   };
 }
@@ -128,10 +131,11 @@ type NewEntry = {
   refundReason?: string | null;
   expiresEntryId?: number | null;
   rolloverCapMicroCredits?: number | null;
+  expiresAfterMonths?: number | null;
 };
 
 const COLUMNS =
-  'creator_id, project_id, kind, micro_credits, provider_cost_usd_micros, credit_covers_usd_micros, credits_per_usd, idempotency_key, billing_month, returns_entry_id, refund_by, refund_reason, expires_entry_id, rollover_cap_micro_credits';
+  'creator_id, project_id, kind, micro_credits, provider_cost_usd_micros, credit_covers_usd_micros, credits_per_usd, idempotency_key, billing_month, returns_entry_id, refund_by, refund_reason, expires_entry_id, rollover_cap_micro_credits, expires_after_months';
 
 function values(e: NewEntry): unknown[] {
   return [
@@ -149,6 +153,7 @@ function values(e: NewEntry): unknown[] {
     e.refundReason ?? null,
     e.expiresEntryId ?? null,
     e.rolloverCapMicroCredits ?? null,
+    e.expiresAfterMonths ?? null,
   ];
 }
 
@@ -172,7 +177,7 @@ function sameOrRefuse(existing: CreditEntry, e: NewEntry, same: (x: CreditEntry)
 async function insertOnce(tx: Tx, e: NewEntry, same: (x: CreditEntry) => boolean): Promise<Written> {
   try {
     const ins = await tx.query(
-      `insert into credit_entries (${COLUMNS}) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+      `insert into credit_entries (${COLUMNS}) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
        on conflict (idempotency_key) do nothing returning *`,
       values(e),
     );
@@ -201,16 +206,38 @@ async function lockCreator(tx: Tx, creatorId: string): Promise<void> {
 // Reading the balance
 // ----------------------------------------------------------------------------------------------
 
-/** REQ-PROD-57: the creator's balance, in millionths of a credit: the sum of their entries. */
-export async function balance(db: Db, creatorId: string): Promise<number> {
+/**
+ * SQL: does creator $1 hold a purchase past its expiry instant (judged at $3, default the database's clock; months
+ * fallback $2) that no purchase_expiry entry has closed yet?
+ */
+const DUE_PURCHASE_SQL = `exists (select 1 from credit_entries p
+   where p.creator_id = $1 and p.kind = 'purchase'
+     and ${purchaseExpiresAtSql('p', '$2')} <= coalesce($3::timestamptz, now())
+     and not exists (select 1 from credit_entries x where x.expires_entry_id = p.id))`;
+
+/**
+ * REQ-PROD-57: the creator's balance, in millionths of a credit: the sum of their entries, LESS what is left of any
+ * purchase already past its expiry instant (C3-2 of docs/verification/credits-gateway-3-2026-12-04.md): computed at the
+ * moment of the check, not left until the sweep (expireDuePurchases) writes the expiry entry; that entry then takes
+ * exactly that amount, so it changes nothing this function returns. The expiry instant is on the UTC calendar.
+ * Fast when nothing is due (one sum, one indexed lookup); otherwise the creator's entries are read once.
+ */
+export async function balance(db: Db, creatorId: string, opts: Options = {}): Promise<number> {
   uuid(creatorId, 'creatorId');
-  const { rows } = await db.query(`select coalesce(sum(micro_credits), 0)::bigint as b from credit_entries where creator_id = $1`, [creatorId]);
-  return int(rows[0].b);
+  const months = readSetting('BOUGHT_CREDITS_MONTHS', opts.env ?? process.env);
+  const { rows } = await db.query(
+    `select coalesce((select sum(micro_credits) from credit_entries where creator_id = $1), 0)::bigint as b,
+            ${DUE_PURCHASE_SQL} as due, now() as now`,
+    [creatorId, months, null],
+  );
+  if (!rows[0].due) return int(rows[0].b);
+  const b = derive(await loadEntries(db as Tx, creatorId, months));
+  return b.plan + b.lots.reduce((t, l) => t + l.remaining, 0) - b.deficit - dueUnexpired(b, rows[0].now as Date);
 }
 
-/** REQ-PROD-62: may a model call be sent for this creator? Only while the balance is above zero. */
-export async function canSpend(db: Db, creatorId: string): Promise<boolean> {
-  return (await balance(db, creatorId)) > 0;
+/** REQ-PROD-62: may a model call be sent for this creator? Only while the balance (above) is above zero. */
+export async function canSpend(db: Db, creatorId: string, opts: Options = {}): Promise<boolean> {
+  return (await balance(db, creatorId, opts)) > 0;
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -280,8 +307,10 @@ export type UpfrontResult =
  * cannot both pass. A key already charged returns its entry, whatever the balance is now.
  */
 export async function chargeUpfront(db: Db, input: UpfrontInput, opts: Options = {}): Promise<UpfrontResult> {
-  const e = chargeEntry(input, ['voice', 'renderer'], opts.env ?? process.env);
+  const env = opts.env ?? process.env;
+  const e = chargeEntry(input, ['voice', 'renderer'], env);
   const price = negate(e.microCredits);
+  readSetting('BOUGHT_CREDITS_MONTHS', env);
   try {
     return await atomically(db, async (tx): Promise<UpfrontResult> => {
       // Lock only if the creator has a lock row: a creator without one has no entries, a balance of zero,
@@ -289,14 +318,18 @@ export async function chargeUpfront(db: Db, input: UpfrontInput, opts: Options =
       await tx.query(`select 1 from credit_accounts where creator_id = $1 for update`, [e.creatorId]);
       const existing = await byKey(tx, e.idempotencyKey);
       if (existing) return { ok: true, ...sameOrRefuse(existing, e, sameCost(e)) };
-      const bal = await balance(tx, e.creatorId);
+      // C3-2: purchases already past their expiry are expired first, under the lock, so the sum the check (and the
+      // insert trigger's own check) reads holds nothing expired. Each expiry entry takes what balance() already left out.
+      await expirePurchasesTx(tx, e.creatorId, null, env);
+      const bal = await balance(tx, e.creatorId, opts);
       if (bal < price) return refusal(bal, price);
       return { ok: true, ...(await insertOnce(tx, e, sameCost(e))) };
     });
   } catch (err) {
     // The trigger's own check refused it (the balance moved between this call's read and its insert,
     // which the lock prevents unless the lock row was created meanwhile). Nothing was written.
-    if ((err as { detail?: string }).detail === 'balance_does_not_cover') return refusal(await balance(db, e.creatorId), price);
+    const detail = (err as { detail?: string }).detail;
+    if (detail === 'balance_does_not_cover' || detail === 'purchase_expiry_due') return refusal(await balance(db, e.creatorId, opts), price);
     throw err;
   }
 }
@@ -350,7 +383,19 @@ export async function grantPlanCredits(
   const creatorId = uuid(input.creatorId, 'creatorId');
   const m = month(input.billingMonth);
   const e = grantEntry(creatorId, m, input.hasPaidPlan, opts.env ?? process.env);
-  return atomically(db, (tx) => insertOnce(tx, e, () => true));
+  return atomically(db, async (tx) => {
+    await lockCreator(tx, creatorId);
+    const existing = await byKey(tx, e.idempotencyKey);
+    if (existing) return sameOrRefuse(existing, e, () => true);
+    // Item 6 (the RISK of docs/verification/credits-gateway-3-2026-12-04.md): a month whose predecessor was granted
+    // and not turned is started by startBillingMonth, which turns it first; granted here, the turn would come after
+    // and trim this grant too (or never come, and the excess carry over untrimmed).
+    const prev = prevMonth(m);
+    if ((await byKey(tx, `plan_grant:${creatorId}:${prev}`)) && !(await byKey(tx, `rollover:${creatorId}:${prev}`))) {
+      throw new CreditsError(`${prev} was granted and not turned: start ${m} with startBillingMonth, which turns ${prev} first`, 'out_of_order');
+    }
+    return insertOnce(tx, e, () => true);
+  });
 }
 
 function grantEntry(creatorId: string, m: string, hasPaidPlan: boolean, env: Env): NewEntry {
@@ -369,13 +414,17 @@ export type PurchaseResult = ({ ok: true } & Written) | { ok: false; reason: 'no
 export async function purchaseCredits(
   db: Db,
   input: { creatorId: string; microCredits: number; hasPaidPlan: boolean; verified: true; idempotencyKey: string },
+  opts: Options = {},
 ): Promise<PurchaseResult> {
   const creatorId = uuid(input.creatorId, 'creatorId');
   if (input.verified !== true) throw new CreditsError('a purchase is recorded only once the caller has verified the payment', 'invalid');
   const amount = wholeAtLeast(input.microCredits, 1, 'microCredits');
   const key = idemKey(input.idempotencyKey);
+  // The months after which it expires are recorded on the purchase: changing BOUGHT_CREDITS_MONTHS later re-dates
+  // nothing already bought (RISK of docs/verification/credits-gateway-3-2026-12-04.md).
+  const months = readSetting('BOUGHT_CREDITS_MONTHS', opts.env ?? process.env);
   if (!input.hasPaidPlan) return { ok: false, reason: 'no_paid_plan' };
-  const e: NewEntry = { creatorId, projectId: null, kind: 'purchase', microCredits: amount, idempotencyKey: key };
+  const e: NewEntry = { creatorId, projectId: null, kind: 'purchase', microCredits: amount, idempotencyKey: key, expiresAfterMonths: months };
   return { ok: true, ...(await atomically(db, (tx) => insertOnce(tx, e, (x) => x.microCredits === amount))) };
 }
 
@@ -445,14 +494,26 @@ export async function rollover(
   const cap = capOf(input.hasPaidPlan, input.capCredits, env);
   return atomically(db, async (tx) => {
     await lockCreator(tx, creatorId);
+    const existing = await byKey(tx, `rollover:${creatorId}:${m}`);
+    if (!existing) {
+      // Item 6: the old order (next month's grant, then this turn) would trim the new grant as it stands. Refused:
+      // startBillingMonth turns first, then grants.
+      const { rows } = await tx.query(
+        `select billing_month from credit_entries where creator_id = $1 and kind = 'plan_grant' and billing_month > $2 order by billing_month limit 1`,
+        [creatorId, m],
+      );
+      if (rows.length) {
+        throw new CreditsError(`${rows[0].billing_month as string} is granted already: turning ${m} now would trim that grant; months are started with startBillingMonth`, 'out_of_order');
+      }
+    }
     return turnTx(tx, creatorId, m, cap, env);
   });
 }
 
-const prevMonth = (m: string): string => {
+function prevMonth(m: string): string {
   const [y, mo] = m.split('-').map(Number);
   return mo === 1 ? `${y - 1}-12` : `${y}-${String(mo - 1).padStart(2, '0')}`;
-};
+}
 
 export interface BillingMonthResult {
   /** The month's grant (the existing one when `duplicate`). */
@@ -496,7 +557,10 @@ export async function startBillingMonth(
 /** Writes a purchase_expiry for every purchase of the creator due by `now` (null: the database's clock) and not expired. */
 async function expirePurchasesTx(tx: Tx, creatorId: string, now: Date | null, env: Env): Promise<Written[]> {
   const months = readSetting('BOUGHT_CREDITS_MONTHS', env);
-  const at: Date = now ?? (await tx.query(`select now() as now`)).rows[0].now;
+  // Fast when nothing is due (the usual case): the entries are read only when a purchase is.
+  const q = (await tx.query(`select ${DUE_PURCHASE_SQL} as due, coalesce($3::timestamptz, now()) as now`, [creatorId, months, now])).rows[0];
+  if (!q.due) return [];
+  const at: Date = q.now;
   const { lots } = derive(await loadEntries(tx, creatorId, months));
   const out: Written[] = [];
   for (const lot of lots) {
@@ -533,7 +597,7 @@ export async function expireDuePurchases(db: Db, input: { now?: Date } = {}, opt
   const months = readSetting('BOUGHT_CREDITS_MONTHS', env);
   const { rows } = await db.query(
     `select distinct p.creator_id from credit_entries p
-      where p.kind = 'purchase' and p.created_at + make_interval(months => $1) <= coalesce($2::timestamptz, now())
+      where p.kind = 'purchase' and ${purchaseExpiresAtSql('p', '$1')} <= coalesce($2::timestamptz, now())
         and not exists (select 1 from credit_entries x where x.expires_entry_id = p.id)`,
     [months, input.now ?? null],
   );
@@ -543,11 +607,11 @@ export async function expireDuePurchases(db: Db, input: { now?: Date } = {}, opt
 }
 
 export interface BalanceParts {
-  /** The balance, the one number the creator sees: the sum of the entries. */
+  /** The balance, the one number the creator sees (balance()): the sum of the entries less what has expired. */
   balanceMicroCredits: number;
   /** Plan credits held (grants, refunds; what the month's turn caps). */
   planMicroCredits: number;
-  /** What is left of purchases not yet expired by an entry. */
+  /** What is left of purchases not past their expiry instant. */
   boughtMicroCredits: number;
   /** The deficit (0 or more): filled first by whatever arrives. */
   deficitMicroCredits: number;
@@ -562,7 +626,9 @@ export interface BalanceParts {
 export async function balanceParts(db: Db, creatorId: string, opts: Options = {}): Promise<BalanceParts> {
   uuid(creatorId, 'creatorId');
   const rows = await loadEntries(db as Tx, creatorId, readSetting('BOUGHT_CREDITS_MONTHS', opts.env ?? process.env));
+  const at: Date = (await db.query(`select now() as now`)).rows[0].now;
   const d = derive(rows);
-  const bought = d.lots.reduce((t, l) => t + l.remaining, 0);
+  // C3-2: a purchase past its expiry instant counts for nothing, before its expiry entry is written.
+  const bought = d.lots.reduce((t, l) => t + l.remaining, 0) - dueUnexpired(d, at);
   return { balanceMicroCredits: d.plan + bought - d.deficit, planMicroCredits: d.plan, boughtMicroCredits: bought, deficitMicroCredits: d.deficit, purchases: d.lots };
 }

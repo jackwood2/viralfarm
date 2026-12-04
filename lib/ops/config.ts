@@ -101,3 +101,30 @@ export function loadOpsConfig(env: Record<string, string | undefined> = process.
     unconfirmedCallsWarnSeconds: wholeNumber(env, 'UNCONFIRMED_CALLS_WARN_SECONDS', 1) ?? PLACEHOLDER_UNCONFIRMED_CALLS_WARN_SECONDS,
   };
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// The credit balance's sweeps (lib/credits; creditsTasks in ./scheduler.ts), scheduled beside the tasks above. Kept
+// apart from OpsConfig.intervals so the three existing tasks, the health report's default task list and the
+// scheduler's pool check are unchanged. PLACEHOLDERS, not decisions.
+// ---------------------------------------------------------------------------------------------------------------
+
+/** A minute: a measured model charge the database could not take is taken within about a minute of it answering. */
+export const PLACEHOLDER_CHARGE_PENDING_INTERVAL_SECONDS = 60;
+/** Five minutes: a purchase's expiry is already left out of every balance check; the entry only records it. */
+export const PLACEHOLDER_EXPIRE_PURCHASES_INTERVAL_SECONDS = 5 * 60;
+/** Five minutes, against OPEN_MODEL_CALL_ALERT_MINUTES' 90: an open call is raised within minutes of going stale. */
+export const PLACEHOLDER_RAISE_OPEN_MODEL_CALLS_INTERVAL_SECONDS = 5 * 60;
+
+export interface CreditsTaskConfig {
+  intervals: { charge_pending_model_calls: number; expire_due_purchases: number; raise_open_model_calls: number };
+}
+
+export function loadCreditsTaskConfig(env: Record<string, string | undefined> = process.env): CreditsTaskConfig {
+  return {
+    intervals: {
+      charge_pending_model_calls: wholeNumber(env, 'CHARGE_PENDING_INTERVAL_SECONDS', 1) ?? PLACEHOLDER_CHARGE_PENDING_INTERVAL_SECONDS,
+      expire_due_purchases: wholeNumber(env, 'EXPIRE_PURCHASES_INTERVAL_SECONDS', 1) ?? PLACEHOLDER_EXPIRE_PURCHASES_INTERVAL_SECONDS,
+      raise_open_model_calls: wholeNumber(env, 'RAISE_OPEN_MODEL_CALLS_INTERVAL_SECONDS', 1) ?? PLACEHOLDER_RAISE_OPEN_MODEL_CALLS_INTERVAL_SECONDS,
+    },
+  };
+}

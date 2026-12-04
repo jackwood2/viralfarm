@@ -9,10 +9,13 @@
 // rollover is idempotent per creator and month.
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { createLedgerTestDb, allAtOnce, newCreator, project, key, env, CREDIT, entryCount, type LedgerTestDb } from './helpers/credits-db';
+import pg from 'pg';
 import {
   balance, balanceParts, charge, chargeUpfront, expireDuePurchases, expirePurchases, grantPlanCredits, purchaseCredits, refund, returnCharge,
   rollover, startBillingMonth,
 } from '../lib/credits';
+import { createScheduler, creditsTasks, loadCreditsTaskConfig } from '../lib/ops';
+import { taskRuns, VirtualClock } from './helpers/ops-db';
 
 let t: LedgerTestDb;
 beforeAll(async () => (t = await createLedgerTestDb('cmon14')));
@@ -105,7 +108,8 @@ describe('REQ-MON-14 rollover at the month\'s turn', () => {
   it('the owner\'s rule: a turn removes the plan credits above the cap as the balance stands WHEN IT RUNS; run late, or for several missed months, it removes the excess once and the next finds nothing more', async () => {
     const { creatorId } = await newCreator(t.pool);
     await grantPlanCredits(t.pool, { creatorId, billingMonth: '2026-10', hasPaidPlan: true }, { env: env() });
-    await grantPlanCredits(t.pool, { creatorId, billingMonth: '2026-11', hasPaidPlan: true }, { env: env() });
+    // November's grant before October's turn is now refused (out_of_order, below); a team credit stands in for it
+    await give(creatorId, 20_000 * CREDIT);
     await charge(t.pool, { creatorId, projectId: project(), kind: 'model', providerCostUsdMicros: 1_000_000, idempotencyKey: key() }, { env: env() }); // 2,000
     const oct = await rollover(t.pool, { creatorId, billingMonth: '2026-10', hasPaidPlan: true }, { env: env() });
     expect(oct.expiredMicroCredits).toBe(33_000 * CREDIT); // 38,000 now, 5,000 kept
@@ -191,9 +195,9 @@ describe('REQ-MON-14 (amended 2026-12-04): bought credits are outside the cap an
     expect(w[0].entry).toMatchObject({ kind: 'purchase_expiry', microCredits: -800 * CREDIT, expiresEntryId: bought.entry.id, projectId: null });
     expect(await expirePurchases(t.pool, { creatorId, now: at }, { env: e })).toEqual([]); // expired already: nothing more
     expect(await balance(t.pool, creatorId)).toBe(0);
-    // the setting is read: with 1 month the purchase is due after 31 days
+    // the setting is read when the purchase is made, and recorded on it: with 1 month the purchase is due after 31 days
     const other = await newCreator(t.pool);
-    await buy(other.creatorId, 5 * CREDIT);
+    await purchaseCredits(t.pool, { creatorId: other.creatorId, microCredits: 5 * CREDIT, hasPaidPlan: true, verified: true, idempotencyKey: key() }, { env: env({ BOUGHT_CREDITS_MONTHS: '1' }) });
     expect(await expirePurchases(t.pool, { creatorId: other.creatorId, now: new Date(Date.now() + MONTH) }, { env: env({ BOUGHT_CREDITS_MONTHS: '1' }) })).toHaveLength(1);
     expect(await balance(t.pool, other.creatorId)).toBe(0);
   });
@@ -280,5 +284,130 @@ describe('REQ-MON-12, 14: startBillingMonth, the one operation a plan payment ca
     const { creatorId } = await newCreator(t.pool);
     await expect(startBillingMonth(t.pool, { creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env({ PLAN_MONTHLY_CREDITS: undefined }) })).rejects.toThrow(/PLAN_MONTHLY_CREDITS/);
     expect(await entryCount(t.pool, creatorId)).toBe(0);
+  });
+});
+
+
+// ---------------------------------------------------------------------------------------------------------------
+// C3-2 and the RISKs of docs/verification/credits-gateway-3-2026-12-04.md: a purchase's expiry is computed (not left to
+// the sweep), on the UTC calendar, from the months recorded on the purchase; the sweep is scheduled.
+// ---------------------------------------------------------------------------------------------------------------
+describe('REQ-MON-14 (C3-2): each purchase expires at its instant, in every balance, whatever the session or a later setting', () => {
+  const DAY = 86_400_000;
+  const parts = (creatorId: string) => balanceParts(t.pool, creatorId, { env: env() });
+  async function boughtAt(creatorId: string, microCredits: number, at: Date, months: number | null): Promise<number> {
+    const c = await t.connect();
+    try {
+      await c.query(`set session_replication_role = replica`);
+      const { rows } = await c.query(
+        `insert into credit_entries (creator_id, kind, micro_credits, idempotency_key, created_at, expires_after_months) values ($1, 'purchase', $2, $3, $4, $5) returning id`,
+        [creatorId, microCredits, key('backdated'), at, months],
+      );
+      return Number(rows[0].id);
+    } finally {
+      await c.end();
+    }
+  }
+
+  it('the expiry instant is on the UTC calendar from any session time zone (Pacific/Honolulu, America/New_York): a purchase made 1 March 2027 05:00 UTC expires 1 March 2028 05:00 UTC, not a day early', async () => {
+    const A = await newCreator(t.pool);
+    await boughtAt(A.creatorId, 10 * CREDIT, new Date('2027-03-01T05:00:00Z'), 12);
+    const B = await newCreator(t.pool);
+    await boughtAt(B.creatorId, 10 * CREDIT, new Date('2027-03-13T12:00:00Z'), 12);
+    for (const tz of ['UTC', 'Pacific/Honolulu', 'America/New_York', 'Asia/Kolkata']) {
+      const c = await t.connect({ timezone: tz });
+      try {
+        expect((await balanceParts(c, A.creatorId, { env: env() })).purchases[0].expiresAt.toISOString(), tz).toBe('2028-03-01T05:00:00.000Z');
+        expect((await balanceParts(c, B.creatorId, { env: env() })).purchases[0].expiresAt.toISOString(), tz).toBe('2028-03-13T12:00:00.000Z');
+        expect(await expirePurchases(c, { creatorId: A.creatorId, now: new Date('2028-03-01T04:59:59.999Z') }, { env: env() }), tz).toEqual([]);
+        const due = (await expireDuePurchases(c, { now: new Date('2028-02-29T23:00:00Z') }, { env: env() })).expired.filter((w) => w.entry.creatorId === A.creatorId);
+        expect(due, tz).toEqual([]);
+      } finally {
+        await c.end();
+      }
+    }
+    expect(await expirePurchases(t.pool, { creatorId: A.creatorId, now: new Date('2028-03-01T05:00:00Z') }, { env: env() })).toHaveLength(1);
+  });
+
+  it('the months are recorded on each purchase when it is bought: changing BOUGHT_CREDITS_MONTHS later re-dates nothing already bought', async () => {
+    const { creatorId } = await newCreator(t.pool);
+    const p = await purchaseCredits(t.pool, { creatorId, microCredits: 30 * CREDIT, hasPaidPlan: true, verified: true, idempotencyKey: key() }, { env: env({ BOUGHT_CREDITS_MONTHS: '12' }) });
+    if (!p.ok) throw new Error('unreachable');
+    expect(p.entry.expiresAfterMonths).toBe(12);
+    const in7 = new Date(Date.now() + 214 * DAY);
+    expect(await expirePurchases(t.pool, { creatorId, now: in7 }, { env: env({ BOUGHT_CREDITS_MONTHS: '6' }) })).toEqual([]);
+    expect(await balance(t.pool, creatorId, { env: env({ BOUGHT_CREDITS_MONTHS: '1' }) })).toBe(30 * CREDIT);
+    const q = await purchaseCredits(t.pool, { creatorId, microCredits: 5 * CREDIT, hasPaidPlan: true, verified: true, idempotencyKey: key() }, { env: env({ BOUGHT_CREDITS_MONTHS: '6' }) });
+    if (!q.ok) throw new Error('unreachable');
+    expect(q.entry.expiresAfterMonths).toBe(6);
+    expect((await expirePurchases(t.pool, { creatorId, now: in7 }, { env: env() })).map((w) => w.entry.expiresEntryId)).toEqual([q.entry.id]);
+    // a purchase written around lib/credits gets the row's default, 12
+    const { rows } = await t.pool.query(`insert into credit_entries (creator_id, kind, micro_credits, idempotency_key) values ($1, 'purchase', 1, $2) returning expires_after_months`, [creatorId, key()]);
+    expect(rows[0].expires_after_months).toBe(12);
+  });
+
+  it('balance() and balanceParts() leave an expired purchase out at once; the sweep\'s expiry entry then changes neither', async () => {
+    const { creatorId } = await newCreator(t.pool);
+    await give(creatorId, 7 * CREDIT);
+    await boughtAt(creatorId, 40 * CREDIT, new Date(Date.now() - 370 * DAY), 12);
+    const before = { balance: await balance(t.pool, creatorId, { env: env() }), parts: await parts(creatorId) };
+    expect(before.balance).toBe(7 * CREDIT);
+    expect(before.parts).toMatchObject({ balanceMicroCredits: 7 * CREDIT, planMicroCredits: 7 * CREDIT, boughtMicroCredits: 0, deficitMicroCredits: 0 });
+    const r = await expireDuePurchases(t.pool, {}, { env: env() });
+    expect(r.expired.filter((w) => w.entry.creatorId === creatorId).map((w) => w.entry.microCredits)).toEqual([-40 * CREDIT]);
+    expect(await balance(t.pool, creatorId, { env: env() })).toBe(before.balance);
+    expect(await parts(creatorId)).toMatchObject({ balanceMicroCredits: 7 * CREDIT, planMicroCredits: 7 * CREDIT, boughtMicroCredits: 0, deficitMicroCredits: 0 });
+  });
+
+  it('expire_due_purchases runs on lib/ops\' scheduler: two schedulers at once write each expiry once; run again, nothing more', async () => {
+    const pool = new pg.Pool({ connectionString: t.url, max: 20 });
+    try {
+      const { creatorId } = await newCreator(t.pool);
+      const id = await boughtAt(creatorId, 25 * CREDIT, new Date(Date.now() - 400 * DAY), 12);
+      const tasks = creditsTasks(pool, { env: env(), config: loadCreditsTaskConfig({}) }).filter((x) => x.name === 'expire_due_purchases');
+      const clock = new VirtualClock(new Date());
+      const ac = new AbortController();
+      const s1 = createScheduler(pool, tasks, { clock, signal: ac.signal, timeoutSeconds: 30, schedulerId: 'expiry-a' });
+      const s2 = createScheduler(pool, tasks, { clock, signal: ac.signal, timeoutSeconds: 30, schedulerId: 'expiry-b' });
+      const outcomes = (await Promise.all([s1.tick(), s2.tick()])).flat().map((o) => o.outcome);
+      expect(outcomes).toContain('ok');
+      expect(outcomes.every((o) => o === 'ok' || o === 'busy')).toBe(true);
+      clock.advance(3600);
+      await Promise.all([s1.tick(), s2.tick()]);
+      const { rows } = await t.pool.query(`select micro_credits::bigint as m from credit_entries where expires_entry_id = $1`, [id]);
+      expect(rows.map((x) => Number(x.m))).toEqual([-25 * CREDIT]);
+      expect((await taskRuns(pool)).filter((r) => r.task === 'expire_due_purchases' && r.ok).length).toBeGreaterThanOrEqual(2);
+      ac.abort();
+    } finally {
+      await pool.end();
+    }
+  });
+});
+
+// Item 6 (the RISK of docs/verification/credits-gateway-3-2026-12-04.md): startBillingMonth is the only way to start a
+// month. The separate exports are kept (tests call them) but refuse the order that trims a new month's grant.
+describe('REQ-MON-12, 14: the old order (next month\'s grant, then the turn) is refused', () => {
+  it('rollover of a month after a later month was granted is refused (out_of_order), writing nothing; grantPlanCredits of a month whose predecessor was granted and not turned is refused; startBillingMonth does both in order', async () => {
+    const { creatorId } = await newCreator(t.pool);
+    await grantPlanCredits(t.pool, { creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env() });
+    await expect(grantPlanCredits(t.pool, { creatorId, billingMonth: '2027-01', hasPaidPlan: true }, { env: env() })).rejects.toMatchObject({ code: 'out_of_order' });
+    const n = await entryCount(t.pool, creatorId);
+    // a grant of a later month written around the check (as before this change) makes the turn refuse
+    const other = await newCreator(t.pool);
+    await grantPlanCredits(t.pool, { creatorId: other.creatorId, billingMonth: '2027-02', hasPaidPlan: true }, { env: env() });
+    await expect(rollover(t.pool, { creatorId: other.creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env() })).rejects.toMatchObject({ code: 'out_of_order' });
+    expect(await balance(t.pool, other.creatorId)).toBe(20_000 * CREDIT);
+    // the turn of the month itself, then the next grant: allowed (what startBillingMonth does)
+    await rollover(t.pool, { creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env() });
+    await grantPlanCredits(t.pool, { creatorId, billingMonth: '2027-01', hasPaidPlan: true }, { env: env() });
+    expect(await balance(t.pool, creatorId)).toBe(25_000 * CREDIT);
+    expect(await entryCount(t.pool, creatorId)).toBe(n + 2);
+    // replays still answer
+    expect((await rollover(t.pool, { creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env() })).duplicate).toBe(true);
+    expect((await grantPlanCredits(t.pool, { creatorId, billingMonth: '2027-01', hasPaidPlan: true }, { env: env() })).duplicate).toBe(true);
+    const s = await newCreator(t.pool);
+    await startBillingMonth(t.pool, { creatorId: s.creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env() });
+    await startBillingMonth(t.pool, { creatorId: s.creatorId, billingMonth: '2027-01', hasPaidPlan: true }, { env: env() });
+    expect(await balance(t.pool, s.creatorId)).toBe(25_000 * CREDIT);
   });
 });

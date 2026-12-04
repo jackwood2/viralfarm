@@ -18,8 +18,12 @@ const gateway = createGateway({
   // priceTable: defaults to lib/agent/prices.ts loadPriceTable()
   // creditRefusal: defaults to defaultCreditRefusal() (see below)
   // providerStallMs: 600000, providerMaxMs: 3600000, closeRetryDelaysMs: [100, 500, 2000] (see below)
-  // clientBufferBytes: 8 MiB, clientBufferTotalBytes: 256 MiB, closeGraceMs: 30000 (see below)
+  // clientBufferBytes: 8 MiB, clientBufferTotalBytes: 256 MiB, clientBufferCreatorBytes: 64 MiB,
+  // clientStallMs: 120000, closeGraceMs: 30000 (see below)
+  // maxJsonDepth: 64, maxJsonValues: 1000000 (see below)
+  // pendingRetryMs: 900000, spillFile: a path on local disk, no default (see below)
 });
+await gateway.replaySpill();             // at start-up, before serving: settlements a previous process could not write
 const { url } = await gateway.listen(8787, '127.0.0.1');
 ```
 
@@ -34,6 +38,7 @@ gateway accepts either).
 
 ```ts
 const token = gateway.issueRunCredential({ creatorId, projectId, runId });   // runId optional (a UUID otherwise)
+// kind optional: 'model' (default) or 'screening'; the call is recorded and charged as that kind
 try {
   query({ prompt, options: { title, env: gateway.agentEnvironment(token, process.env, { CLAUDE_CONFIG_DIR }), /* ... */ } });
 } finally {
@@ -54,7 +59,10 @@ section 4):
   `ANTHROPIC_CUSTOM_HEADERS`, `ANTHROPIC_BEDROCK_*`, `ANTHROPIC_VERTEX_*`), `CLAUDE_CODE_USE_*`,
   `CLAUDE_CODE_SKIP_*AUTH*`, `CLAUDE_CODE_OAUTH*`, `CLAUDE_CODE_API_KEY*`, `CLAUDE_CODE_CLIENT_CERT/KEY`,
   `AWS_*`, `GOOGLE_*`, `GCLOUD_*`, `CLOUDSDK_*`, `AZURE_*`, `VERTEX_*`, `HTTP(S)_PROXY`, `ALL_PROXY`,
-  `NO_PROXY`, `FTP_PROXY` (any case), `NODE_TLS_*`, `NODE_EXTRA_CA_CERTS`, `SSL_CERT_*`, `NODE_OPTIONS`;
+  `NO_PROXY`, `FTP_PROXY` (any case), `NODE_TLS_*`, `NODE_EXTRA_CA_CERTS`, `SSL_CERT_*`, `NODE_OPTIONS`, and
+  **any name holding `PROXY` or ending in the word `BASE_URL`** (`DATABASE_URL` is not one) (the SDK's binary holds `CLAUDE_CODE_API_BASE_URL`,
+  `CLAUDE_CODE_HTTPS_PROXY`, `CLAUDE_CODE_PROXY_URL`, `GLOBAL_AGENT_HTTPS_PROXY`, `NODE_USE_ENV_PROXY`; what each
+  does was not measured);
   so does a name that looks like a secret (`*_KEY`, `*_TOKEN`, `*_SECRET`, anything with `PASSWORD`, any
   case), and a value holding the provider's key. **Anything else in `extra` is the caller's
   responsibility**: a database address, or the key encoded, is passed if the caller passes it;
@@ -71,7 +79,7 @@ If the gateway is reached at a different address than the one it bound (a contai
 
 | Request | What happens |
 |---|---|
-| `POST /v1/messages` (any query string) | credential checked → no key given twice in any object, model must be in the price table, and nothing asked for that has no price (else 400) → `canSpend` (else the credit refusal) → `openCall` → forwarded → reply passed on as it arrives → measured → `closeCall` (exact or floor) or `abandonCall` |
+| `POST /v1/messages` (any query string) | credential checked → body valid UTF-8, nested at most `maxJsonDepth` (64) and at most `maxJsonValues` keys and values, top-level keys printable ASCII (else 400, before parsing) → no key given twice in any object, model must be in the price table, and nothing asked for that has no price (else 400) → `canSpend` (else the credit refusal) → `openCall` → forwarded → reply passed on as it arrives → measured → `closeCall` (exact or floor) or `abandonCall` |
 | `POST /v1/messages/count_tokens` | credential checked → forwarded; no balance check, not recorded, not charged |
 | `HEAD` or `GET /api/hello` | the SDK's reachability check (it carries no credential): 200, empty, not logged, nothing forwarded |
 | anything else | 404; nothing forwarded |
@@ -149,9 +157,16 @@ No credential, an unknown one, an ended run's, or two that disagree: 401, nothin
   (REQ-PROD-58).
 - **The provider's stream is never paused for a slow client** (F1 of
   `docs/verification/credits-gateway-2-2026-12-04.md`). What a client has not taken yet is held for it, up
-  to `clientBufferBytes` (default 8 MiB) for that client and `clientBufferTotalBytes` (default 256 MiB) for
-  all clients together; past either, that client is dropped (connection closed, logged
-  `call.client_dropped`) and the reply is still read to its end, measured and charged. So
+  to `clientBufferBytes` (default 8 MiB) for that client, `clientBufferCreatorBytes` (default 64 MiB) for
+  all of one creator's clients, and `clientBufferTotalBytes` (default 256 MiB) for all clients together
+  (G3-2 of the third report). Past the first, that client is dropped; past the second, that creator's
+  largest connections are dropped until it is under; past the third, connections of **the creator holding
+  the most** are dropped, so one creator's stalled connections never cut another creator who holds less. A
+  client that takes no byte for `clientStallMs` (default 2 minutes, measured by its socket's progress, not by
+  a single write) is dropped too (`stats().stalledClients`). A dropped client's bytes leave every total at
+  once, and a connection's count is released when its reply has been taken or the connection closes. In
+  every case the connection is closed, logged `call.client_dropped`, and the reply is still read to its
+  end, measured and charged once. So
   `providerStallMs` measures only the provider's silence, and **the call is settled when the provider's
   reply ends**, not when the client has taken it. Memory held for slow clients: at most
   `clientBufferTotalBytes` plus one provider chunk (≤ 64 KiB) per call; `stats()` reports it
@@ -169,6 +184,31 @@ No credential, an unknown one, an ended run's, or two that disagree: 401, nothin
   so the cost is on the Charger's record, not only in a log line. `abandonCall` is retried the same way;
   if it too fails every time, the call stays open in the Charger's record (`lib/credits`'
   `unsettledModelCalls` finds it).
+- **A settlement the database cannot take is never dropped** (C3-1 of
+  `docs/verification/credits-gateway-3-2026-12-04.md`). When `closeCall` fails every try, the call is
+  abandoned with the measured cost: lib/credits keeps that row as a charge pending and charges it on its own
+  sweep. When `abandonCall` fails too (the database unreachable), the settlement is kept **in memory** and
+  `closeCall` retried with backoff (1 s doubling to 60 s) for up to `pendingRetryMs` (15 minutes), and, if
+  `spillFile` is set, appended at once (fsync'd, mode 600, no key or credential in it) to that **append-only
+  file** as the last resort. `close()` makes one last try. **`replaySpill()`**, run at start-up, settles each
+  line once (by call id; a call already settled is skipped) and keeps only lines that still fail. Every path
+  lands on `closeCall` for that call id, which lib/credits makes idempotent, so a line replayed twice, or
+  after the sweep, deducts nothing more. `stats().pendingSettlements` counts what is held in memory. Without
+  a `spillFile`, a settlement held when the process dies is lost from memory, but the call stays open in the
+  database and `raiseOpenModelCalls` raises it.
+- **No one request can take the process down** (G3-1). The body is scanned before `JSON.parse` sees it, in
+  one iterative pass (`json.ts`): past 64 levels of nesting or 1,000,000 keys and values it is refused 400.
+  The Agent SDK's bodies nest about a dozen levels; a conversation filling the 1M-token window is far under
+  the value bound; so `JSON.parse` only ever builds a bounded object. The body limit stays at 64 MiB: with
+  depth and value count bounded, its size costs only its bytes, and no provider request-size limit is in
+  `docs/evidence` to set a tighter one against. Every request handler and every callback of a forwarded
+  call runs under a guard: an error thrown in one request is caught, logged (`gateway.fault`, counted in
+  `stats().faults`), answered 500 if nothing was sent yet (else the connection is closed), and that call is
+  abandoned (raised); other requests go on. A reply whose status text Node refuses to write (found this way:
+  it used to throw out of an event listener and kill the process) is passed on with the status alone. If the
+  process is killed anyway, every request already forwarded is an `open` call in lib/credits naming its
+  creator, project and run (`tests/req-prod-58.spec.ts`, a child process SIGKILLed with three requests in
+  flight).
 - Every path after `openCall` ends in exactly one of `closeCall` or `abandonCall`; measuring never
   throws and leaves no unhandled rejection.
 - An error reply (status outside 2xx) with no usage is closed at cost 0.
@@ -203,5 +243,9 @@ measured; any other encoding leaves the call unconfirmed.
   in evidence: both are refused rather than guessed. What the SDK's real `context_management` holds was not
   recorded by the probe (only the field's name).
 - Run credentials live in memory: a restarted gateway forgets them (runs must be re-issued).
+- A client reading steadily but slower than the provider is still dropped once `clientBufferBytes` waits for
+  it (real replies are a few MB against 8 MiB); the call is charged once.
+- A request still at its balance check when `close()` starts can be forwarded after the grace has run out;
+  `close()` then waits for it until a provider deadline (the third report's RISK, not changed).
 - Balance checks are per request; concurrent calls for one creator can each pass at a small positive
   balance, so the deficit is bounded only by the calls in flight (`REQ-PROD-62` allows this).
