@@ -128,8 +128,8 @@ let result: RunTurnResult | null = null;
 try {
   result = await runner.runTurn({
     projectId: 'smoke-project', creatorId: 'smoke-creator', turnId: 'smoke-turn-1', sessionId: null,
-    input: { kind: 'idea', text: IDEA }, workspaceDir: workspace, references: [], signal: turnAbort.signal,
-  }, { onSavePoint: async (l) => log(`  [save] ${l}`) });
+    input: { kind: 'idea', text: IDEA, wants: 'video' }, recap: null, marked: null, workspaceDir: workspace, references: [], signal: turnAbort.signal,
+  }, { onSavePoint: async (l) => log(`  [save] ${l}`), onToolOutput: async (o) => log(`  [made] ${o.kind} ${o.path}`) });
 } finally {
   await gateway.settled();
   await gateway.close();

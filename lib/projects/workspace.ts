@@ -3,9 +3,11 @@
 // its workspace, and this code decides what of them is kept:
 //   - the video's code: text files of the allowed kinds under `film/`, each within CODE_MAX_FILE_BYTES; a
 //     version within CODE_MAX_FILES and CODE_MAX_TOTAL_BYTES, or none at all;
-//   - the voice audio: audio files under `voice/`, within VOICE_MAX_FILES and VOICE_MAX_FILE_BYTES;
-//   - a video: only the file the turn's outcome names (the render tool's), checked to be an mp4 inside the
-//     workspace, within VIDEO_MAX_BYTES.
+//   - the voice: audio files and their word timings (`<name>.words.json`) under `voice/`, within VOICE_MAX_FILES
+//     and VOICE_MAX_FILE_BYTES, and only those whose bytes the voice tool reported (or that were restored from
+//     the last version): the agent cannot slip a file in among them;
+//   - a video: only the file the turn's outcome names, checked to be an mp4 inside the workspace, within
+//     VIDEO_MAX_BYTES, and hashing to a video the render tool reported in this turn.
 // Everything else (a video left among the code, a stray file anywhere else, a link) is not kept, and is
 // discarded with the workspace when the turn ends.
 import fs from 'node:fs';
@@ -22,6 +24,8 @@ import { WORKSPACE } from './types';
 export const CODE_EXTENSIONS = ['.js', '.mjs', '.json', '.glsl', '.vert', '.frag', '.css', '.html', '.md', '.txt', '.svg'];
 /** File kinds kept as voice audio. */
 export const VOICE_EXTENSIONS = ['.mp3', '.wav', '.m4a', '.aac', '.ogg', '.opus', '.flac'];
+/** The voice tool's word timings, kept beside the audio. */
+export const VOICE_WORDS_SUFFIX = '.words.json';
 
 const NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0;
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -48,11 +52,18 @@ export interface CopyOut {
 
 export const sha256 = (b: Buffer) => createHash('sha256').update(b).digest('hex');
 
-/** Reads what is to be kept from the workspace. Never follows a link; never reads a file over its limit. */
-export function copyOut(workspaceDir: string, limits: CopyOutLimits): CopyOut {
+/**
+ * Reads what is to be kept from the workspace. Never follows a link; never reads a file over its limit. A file under
+ * voice/ is kept only if `voiceMadeByTool` says its hash is one the voice tool made (default: none is).
+ */
+export function copyOut(workspaceDir: string, limits: CopyOutLimits, voiceMadeByTool: (sha256: string) => boolean = () => false): CopyOut {
   const skipped: { path: string; why: string }[] = [];
   const code = collect(workspaceDir, WORKSPACE.code, CODE_EXTENSIONS, limits.codeMaxFileBytes, 'code', skipped);
-  const voice = collect(workspaceDir, WORKSPACE.voice, VOICE_EXTENSIONS, limits.voiceMaxFileBytes, 'voice', skipped);
+  const voice = collect(workspaceDir, WORKSPACE.voice, [...VOICE_EXTENSIONS, VOICE_WORDS_SUFFIX], limits.voiceMaxFileBytes, 'voice', skipped).filter((f) => {
+    if (voiceMadeByTool(f.sha256)) return true;
+    skipped.push({ path: `${WORKSPACE.voice}/${f.path}`, why: 'not made by the voice tool' });
+    return false;
+  });
   const codeBytes = code.reduce((s, f) => s + f.bytes, 0);
   let refused: string | null = null;
   if (code.length > limits.codeMaxFiles) refused = `the code has ${code.length} files, more than CODE_MAX_FILES (${limits.codeMaxFiles})`;
@@ -90,7 +101,8 @@ function collect(
         continue;
       }
       if (!s.isFile()) { skipped.push({ path: shown, why: 'not a regular file' }); continue; }
-      if (!extensions.includes(path.extname(ent.name).toLowerCase())) { skipped.push({ path: shown, why: `not a ${role} file` }); continue; }
+      const lower = ent.name.toLowerCase();
+      if (!extensions.some((x) => (x.startsWith('.') && x.split('.').length > 2 ? lower.endsWith(x) : path.extname(lower) === x))) { skipped.push({ path: shown, why: `not a ${role} file` }); continue; }
       if (s.size > maxFileBytes) { skipped.push({ path: shown, why: `${s.size} bytes, over the limit of ${maxFileBytes}` }); continue; }
       const data = readNoFollow(path.join(root, name), maxFileBytes);
       if (data === null) { skipped.push({ path: shown, why: `over the limit of ${maxFileBytes} bytes, or changed while read` }); continue; }

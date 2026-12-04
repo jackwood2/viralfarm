@@ -9,7 +9,7 @@ import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import { createGateway, type Gateway } from '../../lib/gateway';
 import {
   createSdkRunner, MemorySessionRecordStore, StandInRenderer, StandInViewer, StandInVoice,
-  type CreatorInput, type RunTurnResult, type Runner, type RunnerLogEntry,
+  type CreatorInput, type MarkedVideo, type ToolOutput, type RunTurnResult, type Runner, type RunnerLogEntry,
 } from '../../lib/runner';
 import { FakeCharger, startUpstream, type Upstream } from './gateway';
 import { scriptModel, type ScriptedModel, type Step } from './runner-upstream';
@@ -110,18 +110,19 @@ export async function startHarness(o: { balance?: number; settings?: Record<stri
 }
 
 /** `ms`: how long runTurn took (before waiting for the gateway to settle its calls). */
-export interface TurnRun extends RunTurnResult { saves: string[]; ms: number }
+export interface TurnRun extends RunTurnResult { saves: string[]; outputs: ToolOutput[]; ms: number }
 
-export async function turn(h: Harness, input: CreatorInput, o: { sessionId?: string | null; workspace?: string; signal?: AbortSignal; references?: { id: string; path: string }[]; turnId?: string } = {}): Promise<TurnRun> {
+export async function turn(h: Harness, input: CreatorInput, o: { sessionId?: string | null; workspace?: string; signal?: AbortSignal; references?: { id: string; path: string }[]; turnId?: string; recap?: string | null; marked?: MarkedVideo | null } = {}): Promise<TurnRun> {
   const saves: string[] = [];
+  const outputs: ToolOutput[] = [];
   const t0 = Date.now();
   const r = await h.runner.runTurn({
     projectId: PROJECT, creatorId: CREATOR, turnId: o.turnId ?? `turn-${Date.now()}`,
-    sessionId: o.sessionId ?? null, input, workspaceDir: o.workspace ?? h.workspace,
+    sessionId: o.sessionId ?? null, input, recap: o.recap ?? null, marked: o.marked ?? null, workspaceDir: o.workspace ?? h.workspace,
     references: o.references ?? [], signal: o.signal ?? new AbortController().signal,
-  }, { onSavePoint: async (l) => { saves.push(l); } });
+  }, { onSavePoint: async (l) => { saves.push(l); }, onToolOutput: async (x) => { outputs.push(x); } });
   const ms = Date.now() - t0;
   await h.gw.settled();
   if (h.model.errors.length) { const e = h.model.errors[0]; h.model.errors.length = 0; throw e; }
-  return { ...r, saves, ms };
+  return { ...r, saves, outputs, ms };
 }

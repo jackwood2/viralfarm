@@ -21,7 +21,7 @@ import { fileURLToPath } from 'node:url';
 import { query, type SDKMessage, type SDKUserMessage, type SessionStore, type SessionStoreEntry } from '@anthropic-ai/claude-agent-sdk';
 import type { Gateway } from '../gateway';
 import { isCreditRefusal } from '../gateway/refusal';
-import type { CreatorInput, RunTurnInput, RunTurnResult, Runner, SessionRecordStore, TurnOutcome } from './contract';
+import type { CreatorInput, RunTurnInput, RunTurnResult, Runner, SessionRecordStore, TurnHooks, TurnOutcome } from './contract';
 import { readRunnerConfig, type RunnerConfig } from './config';
 import { CHOOSE_PROMPT, userContent, type ContentBlock } from './message';
 import { SERVER_NAME, newTurnState, turnServer, type RunnerTools, type TurnState } from './tools';
@@ -102,7 +102,11 @@ function checkInput(i: RunTurnInput): string | null {
   if (!inp || !['idea', 'answer', 'notes', 'resume'].includes(inp.kind)) return 'input.kind must be idea, answer, notes or resume';
   if (inp.kind !== 'resume' && typeof inp.text !== 'string') return 'input.text must be text';
   if ((inp.kind === 'idea' || inp.kind === 'answer') && inp.text.trim() === '') return `an ${inp.kind} needs text`;
-  if (inp.kind === 'resume' && i.sessionId === null) return 'a resume needs the session to resume';
+  if (inp.kind !== 'resume' && inp.wants !== 'video' && inp.wants !== 'intermediate') return 'input.wants must be video or intermediate';
+  if (i.recap !== null && i.recap !== undefined && !nonEmpty(i.recap)) return 'recap must be null or text';
+  if (nonEmpty(i.recap) && i.sessionId !== null) return 'a recap is for a new conversation: sessionId must be null';
+  if (inp.kind === 'resume' && i.sessionId === null && !nonEmpty(i.recap)) return 'a resume needs the session to resume (or a recap for a new conversation)';
+  if (i.marked !== null && i.marked !== undefined && (typeof i.marked !== 'object' || !Array.isArray(i.marked.frames))) return 'marked must be null or a marked video with its frames';
   if (!(i.signal instanceof AbortSignal)) return 'signal must be an AbortSignal';
   return null;
 }
@@ -111,7 +115,7 @@ export function createSdkRunner(o: SdkRunnerOptions): Runner {
   let prompt: string | null = o.systemPrompt ?? null;
   const log = (e: RunnerLogEntry) => { try { o.log?.(e); } catch { /* a logger's fault is not the turn's */ } };
   return {
-    async runTurn(input: RunTurnInput, hooks: { onSavePoint(label: string): Promise<void> }): Promise<RunTurnResult> {
+    async runTurn(input: RunTurnInput, hooks: TurnHooks): Promise<RunTurnResult> {
       const fail = (reason: string, sessionId = input?.sessionId ?? ''): RunTurnResult => ({ sessionId: sessionId ?? '', outcome: { kind: 'failed', reason, ours: true }, savePoints: 0 });
       const bad = checkInput(input);
       if (bad) return fail(`invalid turn: ${bad}`);
@@ -123,7 +127,7 @@ export function createSdkRunner(o: SdkRunnerOptions): Runner {
     },
   };
 
-  async function runOne(input: RunTurnInput, hooks: { onSavePoint(label: string): Promise<void> }, cfg: RunnerConfig, systemPrompt: string): Promise<RunTurnResult> {
+  async function runOne(input: RunTurnInput, hooks: TurnHooks, cfg: RunnerConfig, systemPrompt: string): Promise<RunTurnResult> {
     const state: TurnState = newTurnState();
     const tag = { projectId: input.projectId, turnId: input.turnId };
     const scratch = fs.mkdtempSync(path.join(o.scratchDir ?? os.tmpdir(), 'viralfarm-turn-'));
@@ -154,11 +158,12 @@ export function createSdkRunner(o: SdkRunnerOptions): Runner {
         projectId: input.projectId, creatorId: input.creatorId, turnId: input.turnId, workspaceDir: input.workspaceDir,
         signal: ac.signal, tools: o.tools, lowCreditsThresholdMicroCredits: cfg.lowCreditsThresholdMicroCredits,
         onSavePoint: (label: string) => hooks.onSavePoint(label),
+        onToolOutput: (out: Parameters<TurnHooks['onToolOutput']>[0]) => (hooks.onToolOutput ? hooks.onToolOutput(out) : Promise.reject(new Error('the host takes no tool outputs'))),
         log: (e: { level: 'info' | 'warn' | 'error'; event: string; detail?: string }) => log({ ...e, ...tag }),
       };
       let balance: number | null = null;
       try { balance = await o.tools.balanceOf(input.creatorId); } catch { balance = null; }
-      inbox.push(await userContent({ input: input.input, references: input.references ?? [], workspaceDir: input.workspaceDir, viewer: o.tools.viewer, signal: ac.signal, balanceMicroCredits: balance, lowCreditsThresholdMicroCredits: cfg.lowCreditsThresholdMicroCredits }));
+      inbox.push(await userContent({ input: input.input, recap: input.recap ?? null, marked: input.marked ?? null, references: input.references ?? [], balanceMicroCredits: balance, lowCreditsThresholdMicroCredits: cfg.lowCreditsThresholdMicroCredits }));
 
       const sessionStore: SessionStore = {
         async append(key, entries) {
@@ -167,8 +172,9 @@ export function createSdkRunner(o: SdkRunnerOptions): Runner {
         },
         async load(key) {
           if (key.subpath) return null;
-          const r = await o.sessions.load(input.projectId, key.sessionId);
-          if (r === null) recordMissing = true;
+          let r: unknown[] | null;
+          try { r = await o.sessions.load(input.projectId, key.sessionId); } catch (e) { recordMissing = true; throw e; }
+          if (r === null || r.length === 0) recordMissing = true;
           return r as SessionStoreEntry[] | null;
         },
       };
@@ -238,7 +244,7 @@ export function createSdkRunner(o: SdkRunnerOptions): Runner {
       if (state.outcome) return state.outcome;
       if (isCreditResult(lastResult) || (threw !== null && isCreditRefusal(threw) && !lastResult)) return { kind: 'out_of_credits' };
       if (state.creditRefused && !(lastResult?.is_error)) return { kind: 'out_of_credits' };
-      if (recordMissing) return { kind: 'failed', reason: 'session_not_found: the conversation\'s record could not be loaded', ours: true };
+      if (recordMissing && input.sessionId) return { kind: 'resume_failed', reason: 'session_not_found: the conversation\'s record could not be loaded' };
       if (lastResult?.subtype === 'error_max_turns') return { kind: 'failed', reason: `max_turns: the agent took ${cfg.maxTurns} model round trips without ending the turn`, ours: true };
       if (lastResult?.is_error) {
         const status = lastResult.api_error_status;

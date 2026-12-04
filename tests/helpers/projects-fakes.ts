@@ -12,14 +12,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import type pg from 'pg';
 import { charge, purchaseCredits } from '../../lib/credits';
 import type {
   Runner,
-  RunTurnInputWithExtras,
+  RunTurnInput,
   RunTurnResult,
+  TurnHooks,
   Screener,
   ScreeningRequest,
   SessionRecordStore,
@@ -68,13 +69,13 @@ export function tempDir(label: string): string {
 // ---------------------------------------------------------------------------------------------------
 export class StandInScreener implements Screener {
   calls: ScreeningRequest[] = [];
-  constructor(readonly costUsdMicros = 120) {}
+  /** `pool`: where its call is charged (kind screening, key screening:<inputId>), as the real screener's is. */
+  constructor(readonly pool: pg.Pool | null = null, readonly costUsdMicros = 120, readonly env: Record<string, string> = PROJECT_ENV) {}
   async screen(req: ScreeningRequest) {
     this.calls.push(structuredClone(req));
+    if (this.pool) await charge(this.pool, { creatorId: req.creatorId, projectId: req.projectId, kind: 'screening', providerCostUsdMicros: this.costUsdMicros, idempotencyKey: `screening:${req.inputId}` }, { env: this.env });
     const bad = req.texts.find((t) => t.includes('HARMFUL'));
-    return bad
-      ? { allowed: false as const, reason: 'This asks for content that could hurt someone.', providerCostUsdMicros: this.costUsdMicros }
-      : { allowed: true as const, providerCostUsdMicros: this.costUsdMicros };
+    return bad ? { allowed: false as const, reason: 'This asks for content that could hurt someone.' } : { allowed: true as const };
   }
 }
 
@@ -82,13 +83,17 @@ export class StandInScreener implements Screener {
 // The runner stand-in
 // ---------------------------------------------------------------------------------------------------
 export interface TurnContext {
-  input: RunTurnInputWithExtras;
+  input: RunTurnInput;
   /** The session this turn works in: the one given, or a new id. */
   sessionId: string;
   /** What the conversation's record held when the turn began (empty for a new conversation). */
   history: unknown[];
   save(label: string): Promise<void>;
   write(rel: string, content: string | Buffer): void;
+  /** As the render tool would: writes a video and reports it (hash and length) to the control plane. */
+  render(rel: string, content: Buffer): Promise<void>;
+  /** As the voice tool would: writes a voice file and reports it to the control plane. */
+  voice(rel: string, content: string | Buffer, kind?: 'voice_audio' | 'voice_words'): Promise<void>;
   /** Appends to the conversation's record, as the SDK's session store mirror would. Failures are ignored, as the SDK does. */
   record(entry: Record<string, unknown>): Promise<void>;
   /** A model call through the gateway: deducted as the gateway's Charger would. */
@@ -96,7 +101,7 @@ export interface TurnContext {
 }
 
 export interface SeenTurn {
-  input: RunTurnInputWithExtras;
+  input: RunTurnInput;
   history: unknown[];
   /** The workspace's files when the turn began, by relative path. */
   files: Record<string, string>;
@@ -120,7 +125,7 @@ export class ScriptedRunner implements Runner {
     return this;
   }
 
-  async runTurn(input: RunTurnInputWithExtras, hooks: { onSavePoint(label: string): Promise<void> }): Promise<RunTurnResult> {
+  async runTurn(input: RunTurnInput, hooks: TurnHooks): Promise<RunTurnResult> {
     const script = this.scripts.shift();
     if (!script) throw new Error('ScriptedRunner: no script queued for this turn');
     const history = input.sessionId ? (await this.sessions.load(input.projectId, input.sessionId)) ?? [] : [];
@@ -140,6 +145,15 @@ export class ScriptedRunner implements Runner {
         fs.mkdirSync(path.dirname(p), { recursive: true });
         fs.writeFileSync(p, content);
       },
+      render: async (rel, content) => {
+        ctx.write(rel, content);
+        await hooks.onToolOutput({ kind: 'video', path: rel, sha256: createHash('sha256').update(content).digest('hex'), bytes: content.length });
+      },
+      voice: async (rel, content, kind = 'voice_audio') => {
+        const b = Buffer.isBuffer(content) ? content : Buffer.from(content);
+        ctx.write(rel, b);
+        await hooks.onToolOutput({ kind, path: rel, sha256: createHash('sha256').update(b).digest('hex'), bytes: b.length });
+      },
       record: async (entry) => {
         try {
           await this.sessions.append(input.projectId, sessionId, [{ uuid: randomUUID(), ...entry }]);
@@ -158,7 +172,7 @@ export class ScriptedRunner implements Runner {
   }
 }
 
-function snapshotInput(i: RunTurnInputWithExtras): RunTurnInputWithExtras {
+function snapshotInput(i: RunTurnInput): RunTurnInput {
   const { signal, ...rest } = i;
   return { ...structuredClone(rest), signal };
 }
@@ -290,7 +304,7 @@ export async function projectWorld(label: string): Promise<ProjectWorld> {
   const root = tempDir(label);
   const store = new LocalDirProjectStore(path.join(root, 'store'));
   const sessions = new PostgresSessionRecordStore(t.pool);
-  const screener = new StandInScreener();
+  const screener = new StandInScreener(t.pool);
   const runner = new ScriptedRunner(t.pool, sessions);
   return {
     t, root, store, sessions, screener, runner,

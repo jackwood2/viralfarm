@@ -3,8 +3,10 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { describe, it, expect, afterAll } from 'vitest';
-import { createSdkRunner, readRunnerConfig, imageMime, regionWords, userContent, MemorySessionRecordStore, StandInRenderer, StandInViewer, StandInVoice, TINY_PNG, defaultSystemPrompt } from '../lib/runner';
+import { createSdkRunner, readRunnerConfig, imageMime, regionWords, userContent, MemorySessionRecordStore, StandInRenderer, StandInViewer, StandInVoice, TINY_PNG, defaultSystemPrompt, placeholderMp4, type RunTurnInput } from '../lib/runner';
+import { looksLikeMp4 } from '../lib/projects/media';
 import { listFiles, readText, writeText, resolveInside } from '../lib/runner/workspace';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vf-runner-units-'));
@@ -26,14 +28,17 @@ describe('lib/runner settings', () => {
     const tools = { renderer: new StandInRenderer(), voice: new StandInVoice(), viewer: new StandInViewer(), balanceOf: async () => 1 };
     const issued: string[] = [];
     const gateway = { issueRunCredential: () => { issued.push('x'); return 'x'; }, endRun: () => {}, agentEnvironment: () => ({}) };
-    const base = { projectId: 'p', creatorId: 'c', turnId: 't', sessionId: null, input: { kind: 'idea' as const, text: 'hi' }, workspaceDir: root, references: [], signal: new AbortController().signal };
-    const hooks = { onSavePoint: async () => {} };
+    const base: RunTurnInput = { projectId: 'p', creatorId: 'c', turnId: 't', sessionId: null, input: { kind: 'idea', text: 'hi', wants: 'video' }, recap: null, marked: null, workspaceDir: root, references: [], signal: new AbortController().signal };
+    const hooks = { onSavePoint: async () => {}, onToolOutput: async () => {} };
     const noModel = createSdkRunner({ gateway, sessions: store, tools, settings: { LOW_CREDITS_THRESHOLD: '1' } });
     expect((await noModel.runTurn(base, hooks)).outcome).toMatchObject({ kind: 'failed', ours: true, reason: expect.stringMatching(/^configuration: AGENT_MODEL/) });
     const ok = createSdkRunner({ gateway, sessions: store, tools, settings: { AGENT_MODEL: 'claude-haiku-5-5', LOW_CREDITS_THRESHOLD: '1' } });
     expect((await ok.runTurn({ ...base, workspaceDir: 'relative/dir' }, hooks)).outcome).toMatchObject({ kind: 'failed', reason: expect.stringMatching(/workspaceDir/) });
     expect((await ok.runTurn({ ...base, input: { kind: 'resume' } }, hooks)).outcome).toMatchObject({ kind: 'failed', reason: expect.stringMatching(/resume needs the session/) });
-    expect((await ok.runTurn({ ...base, input: { kind: 'idea', text: '  ' } }, hooks)).outcome).toMatchObject({ kind: 'failed', reason: expect.stringMatching(/needs text/) });
+    expect((await ok.runTurn({ ...base, input: { kind: 'idea', text: '  ', wants: 'video' } }, hooks)).outcome).toMatchObject({ kind: 'failed', reason: expect.stringMatching(/needs text/) });
+    expect((await ok.runTurn({ ...base, input: { kind: 'idea', text: 'x' } as never }, hooks)).outcome).toMatchObject({ kind: 'failed', reason: expect.stringMatching(/wants must be video or intermediate/) });
+    expect((await ok.runTurn({ ...base, sessionId: 's1', recap: 'before' }, hooks)).outcome).toMatchObject({ kind: 'failed', reason: expect.stringMatching(/recap is for a new conversation/) });
+    expect((await ok.runTurn({ ...base, recap: '  ' }, hooks)).outcome).toMatchObject({ kind: 'failed', reason: expect.stringMatching(/recap must be null or text/) });
     const ac = new AbortController(); ac.abort();
     expect((await ok.runTurn({ ...base, signal: ac.signal }, hooks)).outcome).toEqual({ kind: 'failed', reason: 'aborted', ours: true });
     expect(issued).toEqual([]);
@@ -66,28 +71,58 @@ describe('lib/runner workspace paths', () => {
 });
 
 describe('lib/runner the creator\'s message', () => {
-  it('pictures are recognised by their bytes; regions read as fractions or pixels', () => {
+  it('pictures are recognised by their bytes; regions are fractions of the picture, told also in pixels', () => {
     expect(imageMime(TINY_PNG)).toBe('image/png');
     expect(imageMime(Buffer.from([0xff, 0xd8, 0xff, 0xe0]))).toBe('image/jpeg');
     expect(imageMime(Buffer.from('GIF89a......'))).toBe('image/gif');
     expect(imageMime(Buffer.from('not a picture'))).toBeNull();
-    expect(regionWords({ x: 0, y: 0, w: 0.5, h: 0.25 })).toBe('the region x 0 to 540 px, y 0 to 480 px of the 1080 x 1920 frame');
-    expect(regionWords({ x: 100, y: 200, w: 300, h: 400 })).toBe('the region x 100 to 400 px, y 200 to 600 px of the 1080 x 1920 frame');
+    expect(regionWords({ x: 0, y: 0, w: 0.5, h: 0.25 })).toBe('the region from 0% to 50% across and 0% to 25% down (x 0 to 540 px, y 0 to 480 px of the 1080 x 1920 frame)');
+    expect(regionWords({ x: 100, y: 200, w: 300, h: 400 })).toBe('a region that does not lie within the picture (ignore it)');
+    expect(regionWords({ x: 0.8, y: 0, w: 0.5, h: 0.1 })).toBe('a region that does not lie within the picture (ignore it)');
   });
 
-  it('marks with no video in the folder are still given in words', async () => {
-    const ws2 = path.join(root, 'ws2');
-    fs.mkdirSync(ws2);
+  it('marks whose frames could not be taken are still given in words; the recap comes first, on its own', async () => {
     const blocks = await userContent({
-      input: { kind: 'notes', text: '', frameMarks: [{ seconds: 3, verdict: 'bad', note: 'too dark' }] },
-      references: [], workspaceDir: ws2, viewer: new StandInViewer(), signal: new AbortController().signal,
-      balanceMicroCredits: 12_500_000, lowCreditsThresholdMicroCredits: 10_000_000,
+      input: { kind: 'notes', text: '', frameMarks: [{ seconds: 3, verdict: 'bad', note: 'too dark' }], wants: 'intermediate' },
+      recap: 'What happened before, in order:\n1. The creator asked for a dark city.',
+      marked: { fileId: 'v', codeVersion: null, frames: [] },
+      references: [], balanceMicroCredits: 12_500_000, lowCreditsThresholdMicroCredits: 10_000_000,
     });
     expect(blocks).toHaveLength(1);
     const t = (blocks[0] as { text: string }).text;
-    expect(t).toContain('1. At 3.00 s: BAD (change this): "too dark"');
-    expect(t).toContain('There is no video in the project folder');
+    expect(t.startsWith("This project's earlier conversation could not be restored; this is a new conversation. What happened before (from ViralFarm's records, not from the creator):\nWhat happened before, in order:\n1. The creator asked for a dark city.\n\nThe creator's notes on the video:\n(no text)")).toBe(true);
+    expect(t).toContain('Marks on frames of the latest video:\n1. At 3.00 s: BAD (change this): "too dark"');
+    expect(t).toContain('(The marked frames could not be attached.)');
+    expect(t).toContain('The creator wants back: an intermediate result first');
     expect(t).toContain('Balance: 12 credits.');
     expect(t).not.toContain('LOW CREDITS');
+  });
+
+  it('a resume says what to do; with a recap, to carry on from the saved files', async () => {
+    const plain = await userContent({ input: { kind: 'resume' }, recap: null, marked: null, references: [], balanceMicroCredits: null, lowCreditsThresholdMicroCredits: 0 });
+    expect((plain[0] as { text: string }).text).toBe('Credits were added (or the work was interrupted). Go on from where you stopped; your files are as you left them.');
+    const fresh = await userContent({ input: { kind: 'resume' }, recap: 'R', marked: null, references: [], balanceMicroCredits: null, lowCreditsThresholdMicroCredits: 0 });
+    expect((fresh[0] as { text: string }).text).toMatch(/^This project's earlier conversation could not be restored.*\nR\n\nCarry on with the work from the saved files in the project folder\.$/s);
+  });
+});
+
+describe('lib/runner stand-ins', () => {
+  it('the stand-in renderer writes under renders/ a file the control plane takes for an mp4, and reports its hash', async () => {
+    const ws = fs.mkdtempSync(path.join(root, 'r-'));
+    const r = await new StandInRenderer().render({ kind: 'final', projectId: 'p', creatorId: 'c', turnId: 't', workspaceDir: ws, film: 'film/film.js', audio: 'voice/n.wav', words: 'voice/n.words.json', beats: [{ shot: 'a', word: 0 }], signal: new AbortController().signal });
+    expect(r).toMatchObject({ ok: true, mp4Path: 'renders/final.mp4' });
+    const b = fs.readFileSync(path.join(ws, 'renders/final.mp4'));
+    const isMp4 = (file: string) => { const fd = fs.openSync(file, 'r'); try { return looksLikeMp4(fd); } finally { fs.closeSync(fd); } };
+    expect(isMp4(path.join(ws, 'renders/final.mp4'))).toBe(true);
+    fs.writeFileSync(path.join(ws, 'p.mp4'), placeholderMp4('x'));
+    expect(isMp4(path.join(ws, 'p.mp4'))).toBe(true);
+    expect((r as { sha256: string }).sha256).toBe(createHash('sha256').update(b).digest('hex'));
+  });
+
+  it('the stand-in voice writes voice/<name>.wav and voice/<name>.words.json in the engine\'s format', async () => {
+    const ws = fs.mkdtempSync(path.join(root, 'v-'));
+    const r = await new StandInVoice().speak({ projectId: 'p', creatorId: 'c', turnId: 't', workspaceDir: ws, text: 'one two', name: 'intro', signal: new AbortController().signal });
+    expect(r).toMatchObject({ ok: true, audio: { path: 'voice/intro.wav' }, words: { path: 'voice/intro.words.json' } });
+    expect(JSON.parse(fs.readFileSync(path.join(ws, 'voice/intro.words.json'), 'utf8')).map((x: { w: string }) => x.w)).toEqual(['one', 'two']);
   });
 });

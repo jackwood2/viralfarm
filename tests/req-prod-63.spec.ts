@@ -58,8 +58,8 @@ describe('REQ-PROD-63 out of credits is a pause', () => {
     s = await projectState(w.t.pool, { projectId, creatorId });
     expect(s.mayDo).toEqual(['add_credits', 'resume']);
     expect(await w.send(projectId, creatorId, { kind: 'resume' })).toMatchObject({ ok: true, status: 'queued' });
-    w.runner.then((c) => {
-      c.write('out.mp4', fakeMp4('finished'));
+    w.runner.then(async (c) => {
+      await c.render('out.mp4', fakeMp4('finished'));
       return { kind: 'video', mp4Path: 'out.mp4', summary: 'finished after the pause' };
     });
     expect(await worker.runOnce()).toMatchObject({ outcome: 'video' });
@@ -97,7 +97,7 @@ describe('REQ-PROD-63 out of credits is a pause', () => {
     await w.send(projectId, creatorId, { kind: 'resume' });
     w.runner.then(() => ({ kind: 'question', text: 'q' }));
     await w.worker().runOnce();
-    expect(w.runner.seen.at(-1)!.input.input).toEqual({ kind: 'idea', text: 'x' });
+    expect(w.runner.seen.at(-1)!.input.input).toEqual({ kind: 'idea', text: 'x', wants: 'video' });
     expect(w.runner.seen.at(-1)!.input.sessionId).toBeNull();
   });
 });

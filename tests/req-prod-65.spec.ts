@@ -22,8 +22,8 @@ describe('REQ-PROD-65 a project is one loop: send, work, show', () => {
     w.runner.then(
       async (c) => { await c.modelCall(300); return { kind: 'question', text: 'Day or night?' }; },
       async (c) => { await c.modelCall(300); c.write('film/film.js', 'plan only'); await c.save('plan'); return { kind: 'intermediate', title: 'Plan', markdown: '1. cat\n2. moon' }; },
-      async (c) => { c.write('film/film.js', 'v1'); await c.save('scenes'); c.write('renders/out.mp4', fakeMp4('one')); return { kind: 'video', mp4Path: 'renders/out.mp4', summary: 'first cut' }; },
-      async (c) => { c.write('film/film.js', 'v2'); c.write('renders/out.mp4', fakeMp4('two')); return { kind: 'video', mp4Path: 'renders/out.mp4', summary: 'second cut' }; },
+      async (c) => { c.write('film/film.js', 'v1'); await c.save('scenes'); await c.render('renders/out.mp4', fakeMp4('one')); return { kind: 'video', mp4Path: 'renders/out.mp4', summary: 'first cut' }; },
+      async (c) => { c.write('film/film.js', 'v2'); await c.render('renders/out.mp4', fakeMp4('two')); return { kind: 'video', mp4Path: 'renders/out.mp4', summary: 'second cut' }; },
     );
 
     const steps: { send: Parameters<ProjectWorld['send']>[2]; shows: string }[] = [
@@ -61,7 +61,7 @@ describe('REQ-PROD-65 a project is one loop: send, work, show', () => {
     const { projectId } = await createProject(w.t.pool, { creatorId });
     const worker = w.worker();
     w.runner.then(
-      (c) => { c.write('film/film.js', 'x'); c.write('out.mp4', fakeMp4('direct')); return { kind: 'video', mp4Path: 'out.mp4', summary: 'straight away' }; },
+      async (c) => { c.write('film/film.js', 'x'); await c.render('out.mp4', fakeMp4('direct')); return { kind: 'video', mp4Path: 'out.mp4', summary: 'straight away' }; },
       () => ({ kind: 'intermediate', title: 't', markdown: 'm' }),
       () => ({ kind: 'question', text: 'q' }),
     );

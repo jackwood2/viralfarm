@@ -28,12 +28,12 @@ describe('REQ-PROD-69 what is kept for a project', () => {
     const { projectId } = await createProject(w.t.pool, { creatorId });
     const worker = w.worker();
     const ref = await addReference({ db: w.t.pool, store: w.store, shrinker: standInShrinker, env: PROJECT_ENV }, { projectId, creatorId, bytes: solidPng(50, 50) });
-    const version = (n: number) => (c: Parameters<Parameters<typeof w.runner.then>[0]>[0]) => {
+    const version = (n: number) => async (c: Parameters<Parameters<typeof w.runner.then>[0]>[0]) => {
       c.write('film/film.js', `export const version = ${n};`);
       c.write('film/words.json', JSON.stringify({ n }));
-      c.write('voice/line.mp3', Buffer.from(`ID3 voice take ${n === 1 ? 1 : 2}`));
-      c.write('render/final.mp4', fakeMp4(`render ${n}`));
-      return { kind: 'video' as const, mp4Path: 'render/final.mp4', summary: `v${n}` };
+      await c.voice('voice/line.mp3', Buffer.from(`ID3 voice take ${n === 1 ? 1 : 2}`));
+      await c.render('renders/final.mp4', fakeMp4(`render ${n}`));
+      return { kind: 'video' as const, mp4Path: 'renders/final.mp4', summary: `v${n}` };
     };
     w.runner.then(version(1), version(2), version(3));
     await w.send(projectId, creatorId, { kind: 'idea', text: 'go', wants: 'video', referenceIds: [ref.referenceId] });
@@ -73,8 +73,8 @@ describe('REQ-PROD-69 what is kept for a project', () => {
     const { projectId } = await createProject(w.t.pool, { creatorId });
     const worker = w.worker();
     w.runner.then(
-      (c) => { c.write('film/film.js', 'first'); c.write('film/scenes/a.js', 'scene a'); c.write('voice/v.wav', Buffer.from('RIFF take one')); c.write('o.mp4', fakeMp4('1')); return { kind: 'video', mp4Path: 'o.mp4', summary: '1' }; },
-      (c) => { c.write('film/film.js', 'second'); fs.rmSync(path.join(c.input.workspaceDir, 'film/scenes'), { recursive: true }); c.write('o.mp4', fakeMp4('2')); return { kind: 'video', mp4Path: 'o.mp4', summary: '2' }; },
+      async (c) => { c.write('film/film.js', 'first'); c.write('film/scenes/a.js', 'scene a'); await c.voice('voice/v.wav', Buffer.from('RIFF take one')); await c.render('o.mp4', fakeMp4('1')); return { kind: 'video', mp4Path: 'o.mp4', summary: '1' }; },
+      async (c) => { c.write('film/film.js', 'second'); fs.rmSync(path.join(c.input.workspaceDir, 'film/scenes'), { recursive: true }); await c.render('o.mp4', fakeMp4('2')); return { kind: 'video', mp4Path: 'o.mp4', summary: '2' }; },
     );
     await w.send(projectId, creatorId, { kind: 'idea', text: 'x', wants: 'video' });
     await worker.runOnce();

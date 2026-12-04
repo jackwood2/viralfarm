@@ -6,9 +6,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type pg from 'pg';
-import { balance, charge, refund, type Written } from '../credits';
+import { balance, refund, type Written } from '../credits';
 import { readProjectSetting, type Env } from './config';
-import { atomically, int, isUuid, type Db, type Tx } from './db';
+import { atomically, int, isUuid, raiseAlert, type Db, type Tx } from './db';
 import { ProjectsError } from './errors';
 import { fitWithin, imageInfo, type ImageShrinker } from './media';
 import { keys, type ProjectStore } from './store';
@@ -29,13 +29,25 @@ export interface ScreeningRequest {
   images: { id: string; path: string }[];
 }
 
+/** What screening decided. `reason` is one line, shown to the creator. */
+export type ScreeningVerdict = { allowed: true; reason?: string } | { allowed: false; reason: string };
+
+/**
+ * Screening could not decide: the provider failed or its answer could not be read (twice), or the creator's balance
+ * ran out under it. NOT a refusal: the input waits, and (unless `no_credits`) the team is alerted.
+ */
+export class ScreeningUnavailable extends Error {
+  constructor(message: string, readonly code: 'failed' | 'no_credits' = 'failed') { super(message); this.name = 'ScreeningUnavailable'; }
+}
+
 /**
  * One cheap model call that refuses harmful content only; brands, films and other named things are allowed.
- * The real one is not built here. It reports what the provider was paid for the call, and the control plane
- * charges that to the creator as a `screening` entry naming the project, whether the input is allowed or not.
+ * The real one is lib/screening's GatewayScreener. Its call is charged to the creator as a `screening` entry naming
+ * the project, whatever it decides: that is the screener's own business (lib/screening charges through the gateway's
+ * charger), not the control plane's. Throws (ScreeningUnavailable, or anything) when it cannot decide.
  */
 export interface Screener {
-  screen(req: ScreeningRequest): Promise<{ allowed: true; providerCostUsdMicros: number } | { allowed: false; reason: string; providerCostUsdMicros: number }>;
+  screen(req: ScreeningRequest): Promise<ScreeningVerdict>;
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -162,7 +174,7 @@ export interface SendDeps {
   db: pg.Pool;
   store: ProjectStore;
   screener: Screener;
-  /** lib/credits' settings (CREDIT_COVERS_USD_MICROS, CREDITS_PER_USD), for the screening charge. */
+  /** Settings (REFERENCE_* for references). Screening charges itself. */
   env?: Env;
   scratchDir?: string;
 }
@@ -182,7 +194,6 @@ export type SendResult =
  * after a pause for credits or a failed turn. Never while a turn is queued or running.
  */
 export async function sendInput(deps: SendDeps, input: { projectId: string; creatorId: string; input: SendInput }): Promise<SendResult> {
-  const env = deps.env ?? process.env;
   const send = normalise(input.input);
   const { projectId, creatorId } = input;
   const inputId = randomUUID();
@@ -217,7 +228,7 @@ export async function sendInput(deps: SendDeps, input: { projectId: string; crea
     });
   }
 
-  // 3. Screening: one model call, charged whatever it decides (REQ-PROD-58, 68).
+  // 3. Screening: one model call, charged whatever it decides (REQ-PROD-58, 68), by the screener.
   const dir = fs.mkdtempSync(path.join(deps.scratchDir ?? os.tmpdir(), 'vf-screen-'));
   let verdict: Awaited<ReturnType<Screener['screen']>>;
   try {
@@ -230,14 +241,16 @@ export async function sendInput(deps: SendDeps, input: { projectId: string; crea
     const texts = [send.text, ...(send.kind === 'notes' ? (send.frameMarks ?? []).map((m) => m.note ?? '').filter(Boolean) : [])];
     try {
       verdict = await deps.screener.screen({ projectId, creatorId, inputId, texts, images });
-    } catch {
+    } catch (e) {
+      // Not a refusal: the input waits (stored, not queued); the creator may send it again.
+      if (e instanceof ScreeningUnavailable && e.code === 'no_credits') return { ok: false, reason: 'no_credits' };
       await recordInput(deps.db, { inputId, projectId, creatorId, send, screening: 'failed', refusal: null, marksVideoId: pre.marksVideoId });
+      await raiseAlert(deps.db, 'screening_failed', { projectId, creatorId, inputId, why: String((e as Error)?.message ?? e).slice(0, 500) });
       return { ok: false, reason: 'screening_failed', inputId };
     }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
-  await charge(deps.db, { creatorId, projectId, kind: 'screening', providerCostUsdMicros: verdict.providerCostUsdMicros, idempotencyKey: `screening:${inputId}` }, { env });
 
   if (!verdict.allowed) {
     const message = String(verdict.reason || 'refused').slice(0, 2000);

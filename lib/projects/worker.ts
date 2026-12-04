@@ -29,11 +29,13 @@ import {
   WORKSPACE,
   type CreatorInput,
   type FrameMark,
-  type ProposedTurnExtras,
+  type MarkedVideo,
   type Runner,
-  type RunTurnInputWithExtras,
+  type RunTurnInput,
   type RunTurnResult,
   type SessionRecordStore,
+  type ToolOutput,
+  type TurnHooks,
   type TurnOutcome,
   type Wants,
 } from './types';
@@ -71,10 +73,18 @@ interface Claim {
   turnId: string;
   fence: number;
   token: string;
-  workInput: { id: string; kind: CreatorInput['kind']; wants: Wants | null; payload: CreatorInput & Record<string, unknown>; marksVideoId: string | null };
+  workInput: { id: string; kind: CreatorInput['kind']; wants: Wants | null; payload: Record<string, unknown>; marksVideoId: string | null };
   sessionId: string | null;
   runnerInput: CreatorInput;
+  /** REQ-TECH-75: set when a new conversation replaces one that could not be resumed. */
+  recap: string | null;
   freshAfterLoss: boolean;
+}
+
+/** What one turn's tools reported making (REQ-TECH-74), and the voice files the turn started with. */
+interface Provenance {
+  videos: Set<string>;
+  voice: Set<string>;
 }
 
 export class ProjectWorker {
@@ -166,6 +176,7 @@ export class ProjectWorker {
       let sessionId: string | null = null;
       let freshAfterLoss = false;
       let runnerInput: CreatorInput;
+      let recapText: string | null = null;
       if (candidate) {
         const r = await sessionResumable(this.o.pool, this.o.sessions, p.id, candidate);
         if (r.resumable) sessionId = candidate;
@@ -175,9 +186,13 @@ export class ProjectWorker {
           this.log({ event: 'session.unresumable', projectId: p.id, sessionId: candidate, why: r.why });
         }
       }
-      if (sessionId) runnerInput = wi.delivered ? { kind: 'resume' } : contractInput(workInput.payload);
-      else if (freshAfterLoss) runnerInput = withRecap(contractInput(workInput.payload), await recap(tx, p.id, wi.id));
-      else runnerInput = contractInput(workInput.payload);
+      if (sessionId) runnerInput = wi.delivered ? { kind: 'resume' } : contractInput(workInput);
+      else {
+        // A new conversation: given the input itself (the old one may have seen it, the new one has not), and,
+        // after a lost one, a recap of what happened before.
+        runnerInput = contractInput(workInput);
+        if (freshAfterLoss) recapText = await recap(tx, p.id, wi.id);
+      }
 
       const fence = int(p.fence) + 1;
       const token = randomUUID();
@@ -195,7 +210,7 @@ export class ProjectWorker {
       );
       this.log({ event: 'turn.claimed', projectId: p.id, turnId, fence, sessionId, input: runnerInput.kind, freshAfterLoss });
       return {
-        claim: { projectId: p.id, creatorId: p.creator_id, turnId, fence, token, workInput, sessionId, runnerInput, freshAfterLoss },
+        claim: { projectId: p.id, creatorId: p.creator_id, turnId, fence, token, workInput, sessionId, runnerInput, recap: recapText, freshAfterLoss },
         crashed,
       };
     });
@@ -266,39 +281,64 @@ export class ProjectWorker {
     const timer = setInterval(() => void renew(), Math.max(10, Math.floor(this.leaseMs / 3)));
 
     try {
-      let prepared: { references: { id: string; path: string }[]; frames: ProposedTurnExtras['frames'] };
+      let prepared: { references: { id: string; path: string }[]; marked: MarkedVideo | null; restoredVoice: Set<string> };
       try {
         prepared = await this.prepare(c, ws, scratch);
       } catch (e) {
-        return await this.finish(c, ws, scratch, null, { kind: 'failed', reason: `the workspace could not be prepared: ${errText(e)}`, ours: true }, () => lost);
+        return await this.finish(c, ws, scratch, null, { kind: 'failed', reason: `the workspace could not be prepared: ${errText(e)}`, ours: true }, () => lost, { videos: new Set(), voice: new Set() });
       }
-      const input: RunTurnInputWithExtras = {
-        projectId: c.projectId,
-        creatorId: c.creatorId,
-        turnId: c.turnId,
-        sessionId: c.sessionId,
-        input: c.runnerInput,
-        workspaceDir: ws,
-        references: prepared.references,
-        signal: abort.signal,
-        extras: { wants: c.runnerInput.kind === 'resume' ? null : c.workInput.wants, frames: prepared.frames, freshConversationAfterLoss: c.freshAfterLoss },
-      };
-      const hooks = {
+      // REQ-TECH-74: what the turn's tools made. Voice restored from the last version counts as the tool's.
+      const made: Provenance = { videos: new Set(), voice: new Set(prepared.restoredVoice) };
+      const hooks: TurnHooks = {
         onSavePoint: async (label: string) => {
           if (lost) throw new ProjectsError('the worker lost the project\'s lease; nothing was saved', 'lease_lost');
-          await this.save(c, ws, label);
+          await this.save(c, ws, label, made);
         },
+        onToolOutput: async (o: ToolOutput) => {
+          if (lost) throw new ProjectsError('the worker lost the project\'s lease', 'lease_lost');
+          if (!o || !/^[0-9a-f]{64}$/.test(o.sha256)) throw new ProjectsError('a tool output needs its sha256', 'invalid');
+          if (o.kind === 'video') made.videos.add(o.sha256);
+          else if (o.kind === 'voice_audio' || o.kind === 'voice_words') made.voice.add(o.sha256);
+          else throw new ProjectsError(`unknown tool output kind ${String((o as { kind?: unknown }).kind)}`, 'invalid');
+          this.log({ event: 'tool_output', projectId: c.projectId, turnId: c.turnId, kind: o.kind, path: o.path, bytes: o.bytes });
+        },
+      };
+      const run = (sessionId: string | null, recapText: string | null, input: CreatorInput): Promise<RunTurnResult> => {
+        const turnInput: RunTurnInput = {
+          projectId: c.projectId,
+          creatorId: c.creatorId,
+          turnId: c.turnId,
+          sessionId,
+          input,
+          recap: recapText,
+          marked: input.kind === 'notes' ? prepared.marked : null,
+          workspaceDir: ws,
+          references: prepared.references,
+          signal: abort.signal,
+        };
+        return this.o.runner.runTurn(turnInput, hooks);
       };
       let result: RunTurnResult | null = null;
       let outcome: TurnOutcome;
       try {
-        result = await this.o.runner.runTurn(input, hooks);
+        result = await run(c.sessionId, c.recap, c.runnerInput);
         outcome = result.outcome;
+        if (outcome.kind === 'resume_failed' && c.sessionId && !lost) {
+          // REQ-TECH-75: the runner could not resume the conversation; a new one starts at once, from the saved
+          // files, told what was being done.
+          await raiseAlert(this.o.pool, 'session_record_unresumable', { projectId: c.projectId, sessionId: c.sessionId, turnId: c.turnId, why: outcome.reason.slice(0, 500), seenBy: 'runner' });
+          this.log({ event: 'session.unresumable', projectId: c.projectId, sessionId: c.sessionId, why: outcome.reason, seenBy: 'runner' });
+          const recapText = await recap(this.o.pool, c.projectId, c.workInput.id);
+          await this.o.pool.query(`update public.project_turns set fresh_after_loss = true where id = $1 and ended_at is null`, [c.turnId]);
+          result = await run(null, recapText, contractInput(c.workInput));
+          outcome = result.outcome;
+        }
+        if (outcome.kind === 'resume_failed') outcome = { kind: 'failed', reason: `resume_failed: ${outcome.reason}`, ours: true };
       } catch (e) {
         outcome = { kind: 'failed', reason: `the runner threw: ${errText(e)}`, ours: true };
       }
       if (lost) return 'lease_lost';
-      return await this.finish(c, ws, scratch, result, outcome, () => lost);
+      return await this.finish(c, ws, scratch, result, outcome, () => lost, made);
     } finally {
       clearInterval(timer);
       fs.rmSync(dir, { recursive: true, force: true });
@@ -312,6 +352,7 @@ export class ProjectWorker {
       [c.projectId],
     )).rows[0];
     if (v) await restoreVersion(this.o.store, c.projectId, v.manifest as ManifestEntry[], ws);
+    const restoredVoice = new Set<string>(v ? (v.manifest as ManifestEntry[]).filter((f) => f.role === 'voice').map((f) => f.sha256) : []);
 
     const payload = c.workInput.payload as { referenceIds?: string[]; frameMarks?: FrameMark[] };
     const ids = new Set<string>([...(payload.referenceIds ?? []), ...(payload.frameMarks ?? []).flatMap((m) => (m.referenceId ? [m.referenceId] : []))]);
@@ -329,30 +370,32 @@ export class ProjectWorker {
       }
     }
 
-    const frames: ProposedTurnExtras['frames'] = [];
+    let marked: MarkedVideo | null = null;
     const marks = payload.frameMarks ?? [];
     if (marks.length && c.workInput.marksVideoId) {
-      const video = (await this.o.pool.query(`select storage_key from public.project_files where id = $1`, [c.workInput.marksVideoId])).rows[0];
+      const video = (await this.o.pool.query(`select storage_key, code_version from public.project_files where id = $1`, [c.workInput.marksVideoId])).rows[0];
       if (!video) throw new ProjectsError('the video the marks were made on is not recorded', 'not_found');
       const local = path.join(scratch, 'marked.mp4');
       await this.o.store.getToFile(video.storage_key, local);
       fs.mkdirSync(path.join(ws, WORKSPACE.frames), { recursive: true });
+      const frames: MarkedVideo['frames'] = [];
       for (let i = 0; i < marks.length; i++) {
         const out = path.join(ws, WORKSPACE.frames, `mark-${i}.png`);
         await this.o.frames.frameAt(local, marks[i].seconds, out);
         frames.push({ markIndex: i, seconds: marks[i].seconds, path: out });
       }
       fs.rmSync(local, { force: true });
+      marked = { fileId: c.workInput.marksVideoId, codeVersion: video.code_version ?? null, frames };
     }
-    return { references, frames };
+    return { references, marked, restoredVoice };
   }
 
   /**
    * A save: the workspace's code and voice audio copied out, a new version recorded if anything changed.
    * Fenced: refused (lease_lost) if the project is no longer this claim's.
    */
-  private async save(c: Claim, ws: string, label: string): Promise<{ version: number | null; skipped: { path: string; why: string }[]; refused: string | null }> {
-    const out = copyOut(ws, copyOutLimits(this.env));
+  private async save(c: Claim, ws: string, label: string, made: Provenance): Promise<{ version: number | null; skipped: { path: string; why: string }[]; refused: string | null }> {
+    const out = copyOut(ws, copyOutLimits(this.env), (sha) => made.voice.has(sha));
     if (out.skipped.length || out.refused) this.log({ event: 'save.skipped', projectId: c.projectId, turnId: c.turnId, label, skipped: out.skipped, refused: out.refused });
     // Objects first (content-addressed, so a repeat is harmless), then the record, under the claim.
     for (const f of out.files) {
@@ -410,12 +453,13 @@ export class ProjectWorker {
     result: RunTurnResult | null,
     outcome: TurnOutcome,
     isLost: () => boolean,
+    made: Provenance,
   ): Promise<TurnOutcome['kind'] | 'lease_lost'> {
     try {
       if (isLost()) return 'lease_lost';
       let version: number | null = null;
       try {
-        version = (await this.save(c, ws, 'stop')).version;
+        version = (await this.save(c, ws, 'stop', made)).version;
       } catch (e) {
         if ((e as ProjectsError).code === 'lease_lost') throw e;
         this.log({ event: 'save.failed', projectId: c.projectId, turnId: c.turnId, error: errText(e) });
@@ -425,6 +469,12 @@ export class ProjectWorker {
       if (outcome.kind === 'video') {
         try {
           video = takeVideo(ws, outcome.mp4Path, copyOutLimits(this.env).videoMaxBytes, scratch);
+          if (!made.videos.has(video.sha256)) {
+            // REQ-TECH-74: a video comes only from ViralFarm's render tool.
+            fs.rmSync(video.file, { force: true });
+            video = null;
+            throw new ProjectsError('the video the outcome names is not one the render tool reported making in this turn', 'refused_file');
+          }
         } catch (e) {
           outcome = { kind: 'failed', reason: `the video could not be kept: ${errText(e)}`, ours: true };
         }
@@ -519,21 +569,17 @@ function shownToCreator(o: TurnOutcome): Record<string, unknown> {
     case 'video': return { summary: o.summary };
     case 'out_of_credits': return {};
     case 'failed': return { message: o.ours ? 'Something went wrong on our side. You can try again.' : o.reason };
+    case 'resume_failed': return { message: 'Something went wrong on our side. You can try again.' };
   }
 }
 
-/** The contract's input from a stored one (the marks as the creator made them, their pictures included). */
-function contractInput(payload: CreatorInput & Record<string, unknown>): CreatorInput {
-  return payload;
+/** The contract's input from a stored one: the payload as the creator made it, with what they want back. */
+function contractInput(wi: Claim['workInput']): CreatorInput {
+  if (wi.kind === 'resume') return { kind: 'resume' };
+  return { ...(wi.payload as object), kind: wi.kind, wants: wi.wants ?? 'video' } as CreatorInput;
 }
 
-/** REQ-TECH-75: a new conversation is told what was being done, inside the text the contract carries. */
-function withRecap(input: CreatorInput, recapText: string): CreatorInput {
-  if (input.kind === 'resume') return { kind: 'notes', text: recapText };
-  return { ...input, text: `${recapText}\n\nThe creator's message to act on now:\n${input.text}` };
-}
-
-async function recap(tx: Tx, projectId: string, currentInputId: string): Promise<string> {
+async function recap(tx: Tx | pg.Pool, projectId: string, currentInputId: string): Promise<string> {
   const inputs = (await tx.query(
     `select id, kind, payload, created_at from public.project_inputs where project_id = $1 and screening = 'allowed' order by created_at`,
     [projectId],
@@ -550,9 +596,9 @@ async function recap(tx: Tx, projectId: string, currentInputId: string): Promise
     })),
   ].sort((a, b) => a.at.getTime() - b.at.getTime());
   return [
-    'This project\'s earlier conversation could not be restored, so this is a new conversation. What happened before, in order:',
-    ...events.map((e, i) => `${i + 1}. ${e.line}`),
-    `The project's saved files (the video's code in ${WORKSPACE.code}/ and the voice audio in ${WORKSPACE.voice}/) are in your workspace as last saved; carry on from them.`,
+    'What happened before, in order:',
+    ...(events.length ? events.map((e, i) => `${i + 1}. ${e.line}`) : ['(nothing was shown to the creator yet)']),
+    `The project's saved files (the video's code in ${WORKSPACE.code}/ and the voice in ${WORKSPACE.voice}/) are in your workspace as last saved; carry on from them.`,
   ].join('\n');
 }
 

@@ -11,7 +11,8 @@ import type { Upstream, RecordedRequest } from './gateway';
 
 export const MCP_PREFIX = 'mcp__viralfarm__';
 
-export interface ToolCall { name: string; input: Record<string, unknown>; id?: string }
+/** `raw`: the name is sent as given (a tool of a plain Messages API request, not one of the agent's MCP tools). */
+export interface ToolCall { name: string; input: Record<string, unknown>; id?: string; raw?: boolean }
 
 export type ReplyStep =
   | { kind?: 'reply'; text?: string; tools?: ToolCall[]; usage?: { input?: number; output?: number; cacheRead?: number; cache5m?: number }; delayMs?: number }
@@ -142,7 +143,7 @@ export function scriptModel(up: Upstream, model: string, steps: Step[] = []): Sc
     };
     const content: Record<string, unknown>[] = [];
     if (step.text) content.push({ type: 'text', text: step.text });
-    for (const t of step.tools ?? []) content.push({ type: 'tool_use', id: t.id ?? toolId(), name: t.name.startsWith('mcp__') ? t.name : MCP_PREFIX + t.name, input: t.input });
+    for (const t of step.tools ?? []) content.push({ type: 'tool_use', id: t.id ?? toolId(), name: t.raw || t.name.startsWith('mcp__') ? t.name : MCP_PREFIX + t.name, input: t.input });
     const stopReason = (step.tools ?? []).length ? 'tool_use' : 'end_turn';
     const outputTokens = u.output ?? 60;
     const id = msgId();

@@ -163,8 +163,8 @@ describe('REQ-TECH-71 a request at zero balance is refused and not forwarded', (
   it('the runner: a refusal mid-turn ends the turn as out_of_credits (a pause, not failed) and a resume after credits are added goes on (REQ-PROD-63; the host\'s paused state itself is lib/projects\')', async () => {
     const hz = await startHarness();
     try {
-      hz.model.push(() => { hz.setBalance(0); return { tools: [{ name: 'write_file', input: { path: 'film.js', content: '// saved before the pause' } }] }; });
-      const paused = await turn(hz, { kind: 'idea', text: 'A train that flies.' });
+      hz.model.push(() => { hz.setBalance(0); return { tools: [{ name: 'write_file', input: { path: 'film/film.js', content: '// saved before the pause' } }] }; });
+      const paused = await turn(hz, { kind: 'idea', text: 'A train that flies.', wants: 'intermediate' });
       expect(paused.outcome).toEqual({ kind: 'out_of_credits' });
       expect(hz.model.requests).toHaveLength(1);
       expect(hz.charger.canSpendAsked.length).toBe(2);         // the refused request was checked once, not retried

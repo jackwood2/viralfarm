@@ -1,70 +1,131 @@
 // lib/projects: the control plane for a video project (REQ-PROD-63 to 69, REQ-TECH-74 to 77).
 //
-// The first block below is THE CONTRACT WITH THE AGENT RUNNER, agreed with the Implementer of lib/runner.
-// It is copied exactly; do not change it here alone. What the rows need that it cannot carry is in
-// `ProposedTurnExtras` further down, passed alongside it (a runner built to the contract alone ignores it),
-// and described in README.md ("What the runner contract lacks").
+// The first block below is THE CONTRACT WITH THE AGENT RUNNER: the one source of these types. lib/runner imports
+// them from here (lib/runner/contract.ts re-exports this file); do not declare them anywhere else.
 
 // ---------------------------------------------------------------------------------------------------
-// The contract (exact)
+// The contract with the runner
 // ---------------------------------------------------------------------------------------------------
+
+/** What the creator wants back from a send (REQ-PROD-66): the full video, or an intermediate result first. */
+export type Wants = 'video' | 'intermediate';
+
+/** One mark on a frame of the project's latest video, as the creator made it (REQ-PROD-67). */
+export interface FrameMark {
+  /** The time in the video, in seconds. */
+  seconds: number;
+  verdict: 'good' | 'bad';
+  note?: string;
+  /**
+   * A region drawn on the picture, in FRACTIONS of it (0 to 1): x and w across from the left edge, y and h down
+   * from the top edge, with x + w <= 1 and y + h <= 1. Never pixels.
+   */
+  region?: { x: number; y: number; w: number; h: number };
+  /** One of the project's reference pictures, given with this mark; it is in RunTurnInput.references. */
+  referenceId?: string;
+}
+
+/** What the creator sent. Every send but a resume says what is wanted back. */
 export type CreatorInput =
-  | { kind: 'idea'; text: string; referenceIds?: string[] }
-  | { kind: 'answer'; text: string }
-  | { kind: 'notes'; text: string; frameMarks?: { seconds: number; verdict: 'good' | 'bad'; note?: string; region?: { x: number; y: number; w: number; h: number } }[]; referenceIds?: string[] }
-  | { kind: 'resume' }; // credits arrived; carry on where the work stopped
+  | { kind: 'idea'; text: string; referenceIds?: string[]; wants: Wants }
+  | { kind: 'answer'; text: string; wants: Wants }
+  | { kind: 'notes'; text: string; frameMarks?: FrameMark[]; referenceIds?: string[]; wants: Wants }
+  | { kind: 'resume' }; // credits arrived, or the work was interrupted: carry on where it stopped
+
+/** REQ-PROD-67: the video a notes input's marks were made on, and the frame at each mark. */
+export interface MarkedVideo {
+  /** The stored video the marks refer to: the project's latest video when the notes were sent. */
+  fileId: string;
+  /** The code version that video was rendered from, when recorded. */
+  codeVersion: number | null;
+  /**
+   * The picture shown at each mark's time, taken out of that video by the control plane and put in the
+   * workspace's `frames/` folder before the turn (`path` is absolute). `markIndex` is the mark's index in
+   * `input.frameMarks`.
+   */
+  frames: { markIndex: number; seconds: number; path: string }[];
+}
 
 export type TurnOutcome =
   | { kind: 'question'; text: string }
   | { kind: 'intermediate'; title: string; markdown: string }
-  | { kind: 'video'; mp4Path: string; summary: string }   // a path inside the turn's workspace
-  | { kind: 'out_of_credits' }                              // the gateway or a tool refused for lack of credits
-  | { kind: 'failed'; reason: string; ours: boolean };      // ours: our fault or the provider's, not the creator's
+  | { kind: 'video'; mp4Path: string; summary: string } // a path inside the turn's workspace (absolute, or relative to it)
+  | { kind: 'out_of_credits' } // the gateway or a tool refused for lack of credits
+  | { kind: 'failed'; reason: string; ours: boolean } // ours: our fault or the provider's, not the creator's
+  /**
+   * REQ-TECH-75: the conversation named by `sessionId` could not be resumed (its record could not be loaded). Nothing
+   * was done. The control plane starts a new conversation at once, with a recap.
+   */
+  | { kind: 'resume_failed'; reason: string };
 
-export interface SessionRecordStore {                       // backs the SDK's SessionStore; yours implements it on Postgres
+/**
+ * A file one of ViralFarm's own tools made during the turn, reported by that tool when it made it (REQ-TECH-74). The
+ * control plane keeps a video, and voice audio and timings, only if their bytes hash to one of these (or, for voice,
+ * to a file of the version restored before the turn).
+ */
+export interface ToolOutput {
+  kind: 'video' | 'voice_audio' | 'voice_words';
+  /** Relative to the workspace, with forward slashes. */
+  path: string;
+  /** sha256 of the bytes, lower-case hex. */
+  sha256: string;
+  bytes: number;
+}
+
+export interface SessionRecordStore { // backs the SDK's SessionStore; lib/projects implements it on Postgres
   append(projectId: string, sessionId: string, entries: unknown[]): Promise<void>;
   load(projectId: string, sessionId: string): Promise<unknown[] | null>;
 }
 
 export interface RunTurnInput {
   projectId: string; creatorId: string; turnId: string;
-  sessionId: string | null;            // null on the project's first turn
+  /** null on the project's first turn, and for a new conversation after one that could not be resumed. */
+  sessionId: string | null;
   input: CreatorInput;
-  workspaceDir: string;                // the project's working files, restored by the control plane before the turn
+  /**
+   * REQ-TECH-75: set only when a NEW conversation (sessionId null) replaces one whose record could not be resumed:
+   * what happened in the project so far, written by the control plane. Given to the agent before the creator's
+   * input, never folded into the creator's text. With a recap, `input` may be `{ kind: 'resume' }`.
+   */
+  recap: string | null;
+  /** REQ-PROD-67: set when `input` is notes with frame marks. */
+  marked: MarkedVideo | null;
+  /** The project's working files, restored by the control plane before the turn (layout: WORKSPACE below). */
+  workspaceDir: string;
+  /** The reference pictures the input cites (its own and its marks'), in the workspace's `references/` folder. */
   references: { id: string; path: string }[];
-  signal: AbortSignal;                 // aborted when the worker loses its lease
+  signal: AbortSignal; // aborted when the worker loses its lease
 }
+
+export interface TurnHooks {
+  /** A save point: the control plane copies the workspace's code and voice out (REQ-TECH-74, 75). */
+  onSavePoint(label: string): Promise<void>;
+  /** A tool made a file (REQ-TECH-74). Called as soon as it is made, before the save point that follows it. */
+  onToolOutput(output: ToolOutput): Promise<void>;
+}
+
 export interface RunTurnResult { sessionId: string; outcome: TurnOutcome; savePoints: number }
 export interface Runner {
-  runTurn(input: RunTurnInput, hooks: { onSavePoint(label: string): Promise<void> }): Promise<RunTurnResult>;
+  runTurn(input: RunTurnInput, hooks: TurnHooks): Promise<RunTurnResult>;
 }
 
+/** The workspace's layout, which the runner, its tools and the control plane agree on (README.md). */
+export const WORKSPACE = {
+  /** The video's code: written by the agent; copied out at every save as a new version (REQ-TECH-74). */
+  code: 'film',
+  /** Voice audio and its word timings, written only by ViralFarm's voice tool: copied out with the code. */
+  voice: 'voice',
+  /** Renders, written only by ViralFarm's render tool. Never copied out; the delivered video is taken from here. */
+  renders: 'renders',
+  /** The creator's reference pictures, put here before the turn; never copied out. */
+  references: 'references',
+  /** The frames at the creator's marks, put here before the turn; never copied out. */
+  frames: 'frames',
+} as const;
+
 // ---------------------------------------------------------------------------------------------------
-// Beyond the contract
+// The control plane's own types
 // ---------------------------------------------------------------------------------------------------
-
-/** One mark on a frame, as the creator made it (REQ-PROD-67). The contract's mark plus a reference picture. */
-export type FrameMark = NonNullable<Extract<CreatorInput, { kind: 'notes' }>['frameMarks']>[number] & { referenceId?: string };
-
-/** What the creator wants back from a send (REQ-PROD-66). */
-export type Wants = 'video' | 'intermediate';
-
-/**
- * PROPOSED addition to the contract: what REQ-PROD-66 and 67 need and RunTurnInput cannot carry. The
- * worker passes it to `runTurn` as a second property of the input object (`input.extras`); a runner built
- * to the contract alone ignores it. Until lib/runner reads it, `wants` and the frames reach the agent only
- * as the workspace files described in README.md.
- */
-export interface ProposedTurnExtras {
-  /** REQ-PROD-66: what the creator asked for with this send; null for a resume of work already under way. */
-  wants: Wants | null;
-  /** REQ-PROD-67: the frame of the latest video at each marked time, extracted by the control plane. */
-  frames: { markIndex: number; seconds: number; path: string }[];
-  /** REQ-TECH-75: true when the conversation could not be resumed and a new one is started from the saved files. */
-  freshConversationAfterLoss: boolean;
-}
-
-export type RunTurnInputWithExtras = RunTurnInput & { extras: ProposedTurnExtras };
 
 /** The project's state in the loop. */
 export type ProjectStatus =
@@ -74,21 +135,5 @@ export type ProjectStatus =
   | 'paused_no_credits' // REQ-PROD-63: the balance ran out; saved; the creator is asked to add credits
   | 'failed'; // the last turn failed; the creator may try again (resume) or send something new
 
-/** The input a creator sends, as the public API takes it: the contract's input, the marks with their pictures, and what they want back. */
-export type SendInput =
-  | { kind: 'idea'; text: string; referenceIds?: string[]; wants: Wants }
-  | { kind: 'answer'; text: string; wants: Wants }
-  | { kind: 'notes'; text: string; frameMarks?: FrameMark[]; referenceIds?: string[]; wants: Wants }
-  | { kind: 'resume' };
-
-/** The workspace's layout, which the runner and its tools must agree with (README.md). */
-export const WORKSPACE = {
-  /** The video's code: copied out at every save as a new version (REQ-TECH-74). */
-  code: 'film',
-  /** Voice audio, written by ViralFarm's voice tool: copied out with the code. */
-  voice: 'voice',
-  /** The creator's reference pictures, put here before the turn; never copied out. */
-  references: 'references',
-  /** The frames at the creator's marks, put here before the turn; never copied out. */
-  frames: 'frames',
-} as const;
+/** The input a creator sends, as the public API takes it: the contract's input. */
+export type SendInput = CreatorInput;

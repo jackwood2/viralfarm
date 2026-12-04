@@ -6,13 +6,13 @@
 //
 // The frames are taken out of the stored video by ffmpeg on this machine (FfmpegMedia), from a real video
 // made by ffmpeg here: one second red, one green, one blue. The agent is the ScriptedRunner stand-in. The
-// frames reach the runner as files in its workspace (frames/mark-<i>.png) and, listed, through `extras`, the
-// PROPOSED addition to the runner contract; each mark's reference picture travels as `referenceId` on the
-// mark (an addition to the contract's mark) and is in `references`.
+// frames reach the runner as files in its workspace (frames/mark-<i>.png), listed in the contract's `marked`
+// with the stored video they were taken from; each mark's reference picture travels as `referenceId` on the
+// mark and is in `references`.
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { addReference, createProject, FfmpegMedia, type FrameMark } from '../lib/projects';
+import { addReference, createProject, projectState, FfmpegMedia, type FrameMark } from '../lib/projects';
 import { projectWorld, creatorWithCredits, colourMp4, middlePixel, hasFfmpeg, solidPng, PROJECT_ENV, standInShrinker, type ProjectWorld } from './helpers/projects-fakes';
 
 let w: ProjectWorld;
@@ -29,7 +29,7 @@ describe.skipIf(!hasFfmpeg)('REQ-PROD-67 marks on frames reach the agent with th
     colourMp4(video, ['red', 'lime', 'blue']);
 
     w.runner.then(
-      (c) => { c.write('film/film.js', 'v1'); fs.copyFileSync(video, path.join(c.input.workspaceDir, 'out.mp4')); return { kind: 'video', mp4Path: 'out.mp4', summary: 'rgb' }; },
+      async (c) => { c.write('film/film.js', 'v1'); await c.render('renders/final.mp4', fs.readFileSync(video)); return { kind: 'video', mp4Path: 'renders/final.mp4', summary: 'rgb' }; },
     );
     await w.send(projectId, creatorId, { kind: 'idea', text: 'colours', wants: 'video' });
     expect(await worker.runOnce()).toMatchObject({ outcome: 'video' });
@@ -40,6 +40,7 @@ describe.skipIf(!hasFfmpeg)('REQ-PROD-67 marks on frames reach the agent with th
       { seconds: 1.5, verdict: 'bad', note: 'too green here', region: { x: 0.25, y: 0.1, w: 0.5, h: 0.3 }, referenceId: ref.referenceId },
       { seconds: 2.5, verdict: 'bad', region: { x: 0, y: 0, w: 1, h: 1 } },
     ];
+    const latest = (await projectState(w.t.pool, { projectId, creatorId })).latestVideo!;
     const sent = { kind: 'notes' as const, text: 'see my marks', wants: 'video' as const, frameMarks: marks };
     expect(await w.send(projectId, creatorId, structuredClone(sent))).toMatchObject({ ok: true });
 
@@ -48,15 +49,17 @@ describe.skipIf(!hasFfmpeg)('REQ-PROD-67 marks on frames reach the agent with th
     w.runner.seen.length = 0;
     // the agent looks at the frames and the picture while its turn runs
     w.runner.then((c) => {
-      framesSeen = c.input.extras.frames.map((f) => ({ markIndex: f.markIndex, seconds: f.seconds, colour: middlePixel(f.path) }));
-      for (const f of c.input.extras.frames) expect(path.dirname(f.path)).toBe(path.join(c.input.workspaceDir, 'frames'));
+      framesSeen = c.input.marked!.frames.map((f) => ({ markIndex: f.markIndex, seconds: f.seconds, colour: middlePixel(f.path) }));
+      for (const f of c.input.marked!.frames) expect(path.dirname(f.path)).toBe(path.join(c.input.workspaceDir, 'frames'));
       refSeen = fs.readFileSync(c.input.references.find((r) => r.id === ref.referenceId)!.path);
       return { kind: 'question', text: 'like this?' };
     });
     expect(await worker.runOnce()).toMatchObject({ outcome: 'question' });
 
     const given = w.runner.seen[0].input.input;
-    expect(given).toEqual({ kind: 'notes', text: 'see my marks', frameMarks: marks });
+    expect(given).toEqual({ kind: 'notes', text: 'see my marks', wants: 'video', frameMarks: marks });
+    // the marks name the video they were made on: the stored latest video, and the code version it came from
+    expect(w.runner.seen[0].input.marked).toMatchObject({ fileId: latest.fileId, codeVersion: 1 });
     expect(framesSeen.map((f) => [f.markIndex, f.seconds])).toEqual([[0, 0.5], [1, 1.5], [2, 2.5]]);
     const [red, green, blue] = framesSeen.map((f) => f.colour);
     expect(red[0]).toBeGreaterThan(200); expect(red[1]).toBeLessThan(60); expect(red[2]).toBeLessThan(60);

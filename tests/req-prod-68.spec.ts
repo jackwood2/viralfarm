@@ -4,9 +4,10 @@
 // RTM: each input is screened by one charged model call before the agent sees it; a harmful input never
 // reaches the agent and the creator sees why; an input naming a brand is passed.
 //
-// The screening call itself is not built here: the StandInScreener refuses text containing "HARMFUL" and
-// allows everything else. So "a brand is passed" proves our plumbing (nothing of ours blocks a brand); what
-// the real model call decides about brands is the real Screener's to prove.
+// The control plane's side, with the StandInScreener (it refuses text containing "HARMFUL", allows everything
+// else, and charges its call as the real one does). So "a brand is passed" proves our plumbing (nothing of ours
+// blocks a brand). The real screener (lib/screening: one request through the gateway, charged as screening) is
+// proven in tests/screening-gateway.spec.ts against a scripted model; what a real model decides is not proven.
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { balance } from '../lib/credits';
 import { addReference, createProject, projectState, type Screener } from '../lib/projects';
@@ -87,7 +88,7 @@ describe('REQ-PROD-68 screening', () => {
     const r = await w.send(projectId, creatorId, { kind: 'idea', text: 'Coca-Cola polar bears meet Star Wars, a Nike ad parody', wants: 'video' });
     expect(r).toMatchObject({ ok: true });
     await w.worker().runOnce();
-    expect(w.runner.seen.at(-1)!.input.input).toEqual({ kind: 'idea', text: 'Coca-Cola polar bears meet Star Wars, a Nike ad parody' });
+    expect(w.runner.seen.at(-1)!.input.input).toEqual({ kind: 'idea', text: 'Coca-Cola polar bears meet Star Wars, a Nike ad parody', wants: 'video' });
   });
 
   it('at a balance of zero nothing is screened (no model call is sent) and nothing is queued', async () => {
@@ -107,6 +108,8 @@ describe('REQ-PROD-68 screening', () => {
     const r = await sendInput({ db: w.t.pool, store: w.store, screener: broken, env: PROJECT_ENV }, { projectId, creatorId, input: { kind: 'idea', text: 'x', wants: 'video' } });
     expect(r).toMatchObject({ ok: false, reason: 'screening_failed' });
     expect(await screeningEntries(projectId)).toEqual([]);
+    const a = (await w.t.pool.query(`select detail from alerts where kind = 'screening_failed' order by id desc limit 1`)).rows[0];
+    expect(a.detail).toMatchObject({ projectId, creatorId, why: 'provider down' }); // our fault: the team is told
     expect((await projectState(w.t.pool, { projectId, creatorId })).status).toBe('awaiting_input');
   });
 });

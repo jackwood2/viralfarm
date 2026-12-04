@@ -23,8 +23,12 @@ const FOOTER = /This step cost (\d+\.\d\d) credits\. Balance: (-?\d+) credits\./
 describe('REQ-PROD-70 every tool reply carries the balance and the step cost, and the low-credits notice below the threshold', () => {
   it('above, below, and raised again: the notice follows the balance at each reply', async () => {
     const seen: { balance: number; notice: boolean }[] = [];
+    // a voice from an earlier turn, restored by the control plane, so the draft can render before make_voice
+    fs.mkdirSync(path.join(h.workspace, 'voice'), { recursive: true });
+    fs.writeFileSync(path.join(h.workspace, 'voice/narration.wav'), 'RIFF earlier take');
+    fs.writeFileSync(path.join(h.workspace, 'voice/narration.words.json'), '[{"w":"A","s":0,"e":0.2}]');
     h.model.push(
-      { tools: [{ name: 'write_file', input: { path: 'film.js', content: 'export async function build(E) {}' } }] },
+      { tools: [{ name: 'write_file', input: { path: 'film/film.js', content: 'export async function build(E) {}' } }] },
       // 12 credits less two model calls: above the threshold.
       (req) => {
         const [r] = lastToolResults(req);
@@ -59,7 +63,7 @@ describe('REQ-PROD-70 every tool reply carries the balance and the step cost, an
         return { tools: [{ name: 'ask_creator', input: { question: 'Should the cat be orange?' } }] };
       },
     );
-    const r = await turn(h, { kind: 'idea', text: 'A cat jumps over the moon.' });
+    const r = await turn(h, { kind: 'idea', text: 'A cat jumps over the moon.', wants: 'video' });
     expect(r.outcome).toEqual({ kind: 'question', text: 'Should the cat be orange?' });
     expect(h.model.remaining()).toBe(0);
     expect(seen.map((s) => s.notice)).toEqual([false, true, false]);
@@ -84,7 +88,7 @@ describe('REQ-PROD-70 every tool reply carries the balance and the step cost, an
       expect(text).toContain('LOW CREDITS');
       return { tools: [{ name: 'show_plan', input: { title: 'Plan', markdown: '- hook' } }] };
     });
-    const r = await turn(h, { kind: 'idea', text: 'A dog surfs.' }, { workspace: h.newWorkspace() });
+    const r = await turn(h, { kind: 'idea', text: 'A dog surfs.', wants: 'intermediate' }, { workspace: h.newWorkspace() });
     expect(r.outcome).toEqual({ kind: 'intermediate', title: 'Plan', markdown: '- hook' });
   });
 

@@ -6,7 +6,7 @@ export { readProjectSetting, copyOutLimits, type ProjectSetting, type CopyOutLim
 export { LocalDirProjectStore, assertKey, keys, type ProjectStore } from './store';
 export { FfmpegMedia, imageInfo, fitWithin, looksLikeMp4, type ImageShrinker, type FrameExtractor, type ImageInfo, type ImageFormat } from './media';
 export { PostgresSessionRecordStore, sessionResumable, type PostgresSessionRecordStoreOptions } from './sessions';
-export { copyOut, restoreVersion, takeVideo, CODE_EXTENSIONS, VOICE_EXTENSIONS, type ManifestEntry, type CopyOut } from './workspace';
+export { copyOut, restoreVersion, takeVideo, CODE_EXTENSIONS, VOICE_EXTENSIONS, VOICE_WORDS_SUFFIX, type ManifestEntry, type CopyOut } from './workspace';
 export {
   createProject,
   addReference,
@@ -16,8 +16,10 @@ export {
   crashReports,
   refundCrash,
   PAUSED_MESSAGE,
+  ScreeningUnavailable,
   type Screener,
   type ScreeningRequest,
+  type ScreeningVerdict,
   type SendDeps,
   type SendResult,
   type AddReferenceDeps,

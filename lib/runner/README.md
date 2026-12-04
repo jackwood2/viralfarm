@@ -1,19 +1,20 @@
 # lib/runner — the real agent for one turn of a video project
 
-Implements the project-turn contract (`contract.ts`; the same types lib/projects is getting, to be merged) on
+Implements the project-turn contract (`contract.ts` re-exports `lib/projects/types.ts`, its one source) on
 Anthropic's Agent SDK (`@anthropic-ai/claude-agent-sdk` 0.3.336), for `REQ-PROD-65` to `67`, `70`, `71` and
 `REQ-TECH-69`, `71`, `75`, `76` (v1.4-proposed). Built 2026-12-04 by an Implementer; nothing here is verified.
 
 ```ts
 const runner = createSdkRunner({ gateway, sessions, tools: { renderer, voice, viewer, balanceOf } });
 const { sessionId, outcome, savePoints } = await runner.runTurn(
-  { projectId, creatorId, turnId, sessionId, input, workspaceDir, references, signal },
-  { onSavePoint: async (label) => copyOutAndStore(label) });
+  { projectId, creatorId, turnId, sessionId, input, recap, marked, workspaceDir, references, signal },
+  { onSavePoint: async (label) => copyOutAndStore(label), onToolOutput: async (o) => remember(o.sha256) });
 ```
 
 ## What a turn does
 
-1. Reads the settings (below), checks the input; a bad one is `failed` (ours) before anything starts.
+1. Reads the settings (below), checks the input (every send but a resume says what it `wants`; a `recap` only with no
+   `sessionId`; a resume needs a `sessionId` or a `recap`); a bad one is `failed` (ours) before anything starts.
 2. Issues a run credential for (creator, project, turn) at the gateway (`runId` = `turnId`) and builds the SDK's whole
    environment with `gateway.agentEnvironment(token, baseEnv, extra)`. `extra` is only `HOME` and `CLAUDE_CONFIG_DIR`
    (a scratch folder made for this turn, deleted after it), `ENABLE_TOOL_SEARCH=false`, and, when set,
@@ -36,20 +37,22 @@ const { sessionId, outcome, savePoints } = await runner.runTurn(
 |---|---|
 | `question`, `intermediate`, `video` | the agent called `ask_creator`, `show_plan`, `deliver_video` (the last only after a `render_final` in this turn and no write since; `mp4Path` absolute, inside the workspace) |
 | `out_of_credits` | the gateway refused a request (result `is_error` with `api_error_status` 402, or the refusal marker in its text; `query()` then throws, which is caught), or a tool refused for lack of credits and the agent then stopped (not prompted). The session is intact: `{ kind: 'resume' }` with the same `sessionId` goes on |
-| `failed`, ours | `aborted` (the signal: the SDK run is aborted, the credential ended); `api_error <status>: …` (any other API error); `max_turns: …`; `session_not_found` (the store had no record to resume); `no_ending`; `configuration: …`; `invalid turn: …`; `sdk: …` (no result at all) |
+| `resume_failed` | `sessionId` was given and the store had no record for it (`load` returned null or nothing, or threw): reason `session_not_found: …`. Nothing was done; the host starts a new conversation with a `recap` |
+| `failed`, ours | `aborted` (the signal: the SDK run is aborted, the credential ended); `api_error <status>: …` (any other API error); `max_turns: …`; `no_ending`; `configuration: …`; `invalid turn: …`; `sdk: …` (no result at all) |
 
 `failed` with `ours: false` is never returned: nothing here can tell that a failure is the creator's.
 
 ## The tools (`tools.ts`)
 
-`write_file`, `read_file`, `list_files` (the workspace only); `make_voice`; `render_draft`, `render_final`;
+`write_file` (under `film/` only), `read_file`, `list_files` (the workspace); `make_voice`; `render_draft`, `render_final`;
 `look_at_frames`; `ask_creator`, `show_plan`, `deliver_video`. Each acts through `RunnerTools`:
 
 - `renderer.render({kind, film, audio, words, beats, …})` → a video with `reports` (`CheckReport`: what was measured,
   where, how much; told to the agent to judge, never a refusal, `REQ-PROD-71`), or `refused: 'technical'` with
   `faults` (shown as REFUSED, not to be argued with), `'credits'`, or `'error'`. Always with `costMicroCredits`.
-- `voice.speak({text, …})` → audio and word-timings paths and length, or `refused: 'credits' | 'failed'`. Charging
-  before the call and retrying the provider are the voice tool's business (`REQ-PROD-61`).
+- `voice.speak({text, name, …})` → the audio and the word timings (each `{path, sha256, bytes}`) and the length, or
+  `refused: 'credits' | 'invalid' | 'failed' | 'unavailable'`. Charging before the call, retrying and returning the
+  charge are the voice tool's business (`REQ-PROD-61`; the real one is lib/voice).
 - `viewer.frames({videoPath, seconds})` → PNG/JPEG/WebP/GIF frames, returned to the model as images.
 - `balanceOf(creatorId)` → the balance in millionths of a credit.
 
@@ -64,16 +67,25 @@ symbolic link at any part (the file itself included); files opened with `O_NOFOL
 `.wav`, …) are refused: those come only from our tools (`REQ-TECH-74`). Limits: 512 KiB a write, 256 KiB a read, 500
 entries listed.
 
-**Conventions the real renderer must keep**: it writes `draft.mp4` / `final.mp4` in the workspace root and returns
-those paths; the voice writes the audio and `words.json` there. A notes turn takes its marked frames from `final.mp4`,
-else `draft.mp4` (the contract names no video for the marks).
+**Every file a tool makes is reported** to the host (`onToolOutput`, `REQ-TECH-74`) with the sha256 and length the tool
+computed: `voice_audio` and `voice_words` after `make_voice`, `video` after each render. The host keeps only files whose
+hash it was told. A final that could not be reported cannot be delivered (the agent is told to render again).
+
+**The workspace layout** (`WORKSPACE`): the agent writes the film under `film/` (entry `film/film.js`, its own estimate
+`film/words.json`); the voice tool writes `voice/<name>.wav|.mp3` and `voice/<name>.words.json` (`[{w, s, e}]`); the
+renderer writes `renders/draft.mp4` and `renders/final.mp4` and is given the film entry and the voice's audio and words
+paths (the voice made last, or one named by `voice`, or `narration` restored from the last version). **The real
+renderer must use the voice's words file as the film's `words.json`** when it renders (the film loads `./words.json`).
 
 ## The creator's message (`message.ts`)
 
-Idea, answer, notes or resume in words; each frame mark as "At 1.50 s: BAD (change this), about the region x … px, y …
-px of the 1080 x 1920 frame: "note"" with the frame attached (a region whose values are all within 0..1 is read as
-fractions of the frame, otherwise as pixels: the contract does not say); references named in `referenceIds` attached
-as images (recognised by their bytes; anything else is named as not attached); then the balance, with the low notice.
+First, when set, the `recap` as its own paragraph ("This project's earlier conversation could not be restored …").
+Then the idea, answer, notes or resume in words, and what the creator wants back (the full video, or an intermediate
+result first: end with `show_plan`). Each frame mark as "At 1.50 s: BAD (change this), about the region from 10% to 50%
+across and … (x … px, y … px of the 1080 x 1920 frame): "note" (with reference picture …)", with the frame the host took
+(`marked.frames`) and the mark's reference picture attached; the regions are fractions (the contract says so).
+References named in `referenceIds` attached as images (recognised by their bytes; anything else is named as not
+attached); then the balance, with the low notice.
 
 ## The instructions (`instructions.md`)
 
@@ -101,29 +113,31 @@ per-project text, so it does not break the cache between projects.
 
 ## Stand-ins (`standin.ts`)
 
-`StandInRenderer`, `StandInVoice`, `StandInViewer` write placeholder files and report what a test tells them (reports,
-faults, credit refusals, costs); `MemorySessionRecordStore` keeps records in memory, de-duplicated by entry `uuid`.
-Nothing in them renders, speaks or decodes.
+`StandInRenderer`, `StandInVoice`, `StandInViewer` write placeholder files (a render starts with an mp4 `ftyp` box, so
+the host takes it) and report what a test tells them (reports, faults, credit refusals, costs) with real hashes;
+`StandInRenderer.charge` lets a test charge each render through lib/credits. `MemorySessionRecordStore` keeps records in
+memory, de-duplicated by entry `uuid`. Nothing in them renders, speaks or decodes.
 
 ## Tested (each runs the real SDK through the real gateway against a scripted stand-in model; no cost)
 
 `tests/runner-turns.spec.ts`, `tests/req-prod-70.spec.ts`, `tests/req-tech-71.spec.ts` (its three formerly-todo
 tests), `tests/runner-units.spec.ts` (no SDK). Helpers: `tests/helpers/runner-upstream.ts` (the scripted Messages
-API), `tests/helpers/runner-harness.ts`.
+API), `tests/helpers/runner-harness.ts`. With lib/projects' real worker, lib/screening, lib/voice and lib/credits on
+Postgres: `tests/project-agent-e2e.spec.ts`.
 
 ## Not built, not known
 
-- **The real renderer, voice and viewer**: interfaces only. Wiring `worker/` (in a job container), a voice provider
-  charged through `lib/credits`' `chargeUpfront`/`returnCharge`, and a frame extractor is later work. The check reports'
-  kinds are names in text; `lib/pipeline`'s check stage still gates on them (old rows).
+- **The real renderer and viewer**: interfaces only (the voice is lib/voice). Wiring `worker/` (in a job container),
+  its per-block charging (the renderer half of `REQ-PROD-61`) and `look_at_frames` on real renders are another
+  Implementer's. The check reports' kinds are names in text; `lib/pipeline`'s check stage still gates on them (old rows).
 - **Where the runner runs.** It spawns the CLI on the machine it runs on, with the workspace as `cwd`; under
   `REQ-TECH-13`/`74` the agent's files are in the job's container. Which side runs the SDK, and how the workspace is
   shared, is open (`DECISIONS-PENDING` 39, 51).
 - **The CLI adds its own text**: a block "You are a Claude agent, built on Anthropic's Claude Agent SDK." before our
   prompt, and a system message describing the environment (working folder, OS, shell, advice about curl) after the
   user message, about 400 tokens. No option found to remove it.
-- **A record that cannot be resumed** returns `failed` (`session_not_found`); starting a new conversation from the saved
-  files (`REQ-TECH-75`) is the host's.
+- **A record that cannot be resumed** returns `resume_failed`; starting a new conversation from the saved files with a
+  recap (`REQ-TECH-75`) is the host's (lib/projects does it).
 - **Subagent transcripts** (a store key with a `subpath`) are dropped: the agent has no tool that starts one.
 - **Screening** (`REQ-PROD-68`) happens before the runner; not here.
 - Images that pile up in a long conversation are dropped by the CLI (evidence section 9): not handled.

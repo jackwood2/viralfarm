@@ -41,9 +41,9 @@ describe('REQ-TECH-75 a worker that dies loses no saved work and no record of mo
 
     await waitForLeaseToLapse(w.t.pool, projectId);
     const runner = new ScriptedRunner(w.t.pool, w.sessions);
-    runner.then((c) => {
+    runner.then(async (c) => {
       c.write('film/film.js', 'finished by the second worker');
-      c.write('out.mp4', fakeMp4('done'));
+      await c.render('out.mp4', fakeMp4('done'));
       return { kind: 'video', mp4Path: 'out.mp4', summary: 'done' };
     });
     const r = await w.worker({ runner, workerId: 'rescuer' }).runOnce();
@@ -55,7 +55,7 @@ describe('REQ-TECH-75 a worker that dies loses no saved work and no record of mo
     expect(seen.input.sessionId).toBe(savedSession); // the same conversation
     expect(seen.input.input).toEqual({ kind: 'resume' }); // the idea had reached it: carry on, do not resend
     expect((seen.history as { text?: string }[]).some((e) => e.text === 'I wrote scene one')).toBe(true);
-    expect(seen.input.extras.freshConversationAfterLoss).toBe(false);
+    expect(seen.input.recap).toBeNull(); // the conversation itself goes on: nothing to recap
 
     const turns = (await w.t.pool.query(`select worker, outcome from project_turns where project_id = $1 order by started_at`, [projectId])).rows;
     expect(turns).toEqual([{ worker: 'doomed', outcome: 'crashed' }, { worker: 'rescuer', outcome: 'video' }]);
@@ -83,16 +83,47 @@ describe('REQ-TECH-75 a worker that dies loses no saved work and no record of mo
 
     const seen = runner.seen[0];
     expect(seen.input.sessionId).toBeNull(); // a new conversation
-    expect(seen.input.extras.freshConversationAfterLoss).toBe(true);
     expect(seen.files['film/film.js']).toBe('saved before the crash'); // from the saved files
-    const given = seen.input.input as { kind: string; text: string };
-    expect(given.kind).toBe('idea');
-    expect(given.text).toContain('could not be restored');
-    expect(given.text).toContain('film/');
-    expect(given.text.endsWith('a heist film with a twist')).toBe(true);
+    // the creator's input as they sent it; the recap travels on its own, never folded into their text
+    expect(seen.input.input).toEqual({ kind: 'idea', text: 'a heist film with a twist', wants: 'video' });
+    expect(seen.input.recap).toContain('What happened before');
+    expect(seen.input.recap).toContain('film/');
     expect((await w.t.pool.query(`select count(*)::int as n from alerts where kind = 'session_record_unresumable'`)).rows[0].n).toBe(alertsBefore + 1);
     const t = (await w.t.pool.query(`select fresh_after_loss, session_id_in from project_turns where project_id = $1 and worker = 'rescuer2'`, [projectId])).rows[0];
     expect(t).toEqual({ fresh_after_loss: true, session_id_in: null });
+  });
+
+  it('a conversation the runner cannot resume: the same turn goes on at once in a new one, with the recap', async () => {
+    const { creatorId } = await creatorWithCredits(w.t.pool, 100);
+    const { projectId } = await createProject(w.t.pool, { creatorId });
+    w.runner.then(async (c) => { c.write('film/film.js', 'first'); await c.save('s'); return { kind: 'question', text: 'which city?' }; });
+    await w.send(projectId, creatorId, { kind: 'idea', text: 'a chase', wants: 'video' });
+    await w.worker().runOnce();
+    const session = (await w.t.pool.query(`select session_id from projects where id = $1`, [projectId])).rows[0].session_id;
+    expect(session).toBeTruthy();
+
+    const alertsBefore = (await w.t.pool.query(`select count(*)::int as n from alerts where kind = 'session_record_unresumable'`)).rows[0].n;
+    const start = w.runner.seen.length;
+    w.runner.then(
+      () => ({ kind: 'resume_failed', reason: 'session_not_found: the record could not be loaded' }),
+      () => ({ kind: 'intermediate', title: 'Plan', markdown: 'a chase in Paris' }),
+    );
+    await w.send(projectId, creatorId, { kind: 'answer', text: 'Paris', wants: 'intermediate' });
+    expect(await w.worker().runOnce()).toMatchObject({ outcome: 'intermediate' });
+
+    const [tried, fresh] = w.runner.seen.slice(start);
+    expect(tried.input.sessionId).toBe(session);
+    expect(tried.input.recap).toBeNull();
+    expect(fresh.input.sessionId).toBeNull();
+    expect(fresh.input.turnId).toBe(tried.input.turnId); // the same turn
+    expect(fresh.input.input).toEqual({ kind: 'answer', text: 'Paris', wants: 'intermediate' });
+    expect(fresh.input.recap).toContain('which city?'); // what the creator was shown before
+    expect(fresh.files['film/film.js']).toBe('first');
+    expect((await w.t.pool.query(`select count(*)::int as n from alerts where kind = 'session_record_unresumable'`)).rows[0].n).toBe(alertsBefore + 1);
+    const t = (await w.t.pool.query(`select fresh_after_loss, session_id_in, session_id_out, outcome from project_turns where project_id = $1 order by started_at desc limit 1`, [projectId])).rows[0];
+    expect(t).toMatchObject({ fresh_after_loss: true, session_id_in: session, outcome: 'intermediate' });
+    expect(t.session_id_out).not.toBe(session);
+    expect((await w.t.pool.query(`select session_id from projects where id = $1`, [projectId])).rows[0].session_id).toBe(t.session_id_out);
   });
 
   it('a worker that lost its lease (alive, but cut off) writes nothing: no save, no video, no outcome', async () => {

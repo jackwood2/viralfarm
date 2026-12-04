@@ -1,11 +1,10 @@
-// The creator's input as the user message of a turn (REQ-PROD-65, 67): the idea, an answer, notes with every frame
-// mark in words and the marked frames attached, or the word to go on; references attached as images. The text is sent
+// The creator's input as the user message of a turn (REQ-PROD-65, 66, 67; REQ-TECH-75): a recap when the conversation
+// is new after a lost one; the idea, an answer, notes with every frame mark in words and the marked frames (taken by the
+// control plane) attached, or the word to go on; what the creator wants back; references attached as images. The text is sent
 // as the client composed it (`client_composed`), so a creator's "/compact" is words, not a command.
 import fs from 'node:fs';
 import { formatCredits } from '../credits/money';
-import type { CreatorInput } from './contract';
-import { VIDEO_NAMES, type FrameViewer } from './tools';
-import { existingFile } from './workspace';
+import type { CreatorInput, MarkedVideo } from './contract';
 
 type ImageMime = 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp';
 export type ContentBlock =
@@ -22,23 +21,36 @@ export function imageMime(b: Buffer): ImageMime | null {
 }
 
 const fmtS = (s: number) => `${(Math.round(s * 100) / 100).toFixed(2)} s`;
+const pct = (v: number) => `${Math.round(v * 100)}%`;
 
-/** A region in words. Values all within 0..1 are read as fractions of the frame, otherwise as pixels of 1080 x 1920. */
+/**
+ * A region in words. The contract gives it in fractions of the picture (0 to 1); it is told both as fractions and as
+ * pixels of the 1080 x 1920 frame. A region outside the picture is said to be so (the control plane refuses one).
+ */
 export function regionWords(r: { x: number; y: number; w: number; h: number }): string {
-  const frac = [r.x, r.y, r.w, r.h].every((v) => v >= 0 && v <= 1);
-  const px = frac ? { x: r.x * 1080, y: r.y * 1920, w: r.w * 1080, h: r.h * 1920 } : r;
+  const ok = [r.x, r.y, r.w, r.h].every((v) => Number.isFinite(v) && v >= 0 && v <= 1) && r.x + r.w <= 1 + 1e-9 && r.y + r.h <= 1 + 1e-9;
+  if (!ok) return 'a region that does not lie within the picture (ignore it)';
   const R = Math.round;
-  return `the region x ${R(px.x)} to ${R(px.x + px.w)} px, y ${R(px.y)} to ${R(px.y + px.h)} px of the 1080 x 1920 frame`;
+  return `the region from ${pct(r.x)} to ${pct(r.x + r.w)} across and ${pct(r.y)} to ${pct(r.y + r.h)} down (x ${R(r.x * 1080)} to ${R((r.x + r.w) * 1080)} px, y ${R(r.y * 1920)} to ${R((r.y + r.h) * 1920)} px of the 1080 x 1920 frame)`;
 }
 
 export interface MessageContext {
   input: CreatorInput;
+  /** REQ-TECH-75: what happened before, for a new conversation that replaces one that could not be resumed. */
+  recap: string | null;
+  /** REQ-PROD-67: the marked video and its frames. */
+  marked: MarkedVideo | null;
   references: { id: string; path: string }[];
-  workspaceDir: string;
-  viewer: FrameViewer;
-  signal: AbortSignal;
   balanceMicroCredits: number | null;
   lowCreditsThresholdMicroCredits: number;
+}
+
+/** A picture file as an image block, or null if it cannot be read or is not a picture the model can see. */
+function picture(file: string | undefined): ContentBlock | null {
+  let buf: Buffer | null = null;
+  try { buf = file ? fs.readFileSync(file) : null; } catch { buf = null; }
+  const mime = buf ? imageMime(buf) : null;
+  return buf && mime ? { type: 'image', source: { type: 'base64', media_type: mime, data: buf.toString('base64') } } : null;
 }
 
 /** The content of the turn's user message. */
@@ -46,45 +58,51 @@ export async function userContent(c: MessageContext): Promise<ContentBlock[]> {
   const blocks: ContentBlock[] = [];
   const text: string[] = [];
   const i = c.input;
+  if (c.recap) text.push(`This project's earlier conversation could not be restored; this is a new conversation. What happened before (from ViralFarm's records, not from the creator):\n${c.recap}`);
   if (i.kind === 'idea') text.push(`The creator's idea:\n${i.text}`);
   else if (i.kind === 'answer') text.push(`The creator's answer:\n${i.text}`);
   else if (i.kind === 'notes') text.push(`The creator's notes on the video:\n${i.text || '(no text)'}`);
-  else text.push('Credits were added (or the work was interrupted). Go on from where you stopped; your files are as you left them.');
+  else text.push(c.recap
+    ? 'Carry on with the work from the saved files in the project folder.'
+    : 'Credits were added (or the work was interrupted). Go on from where you stopped; your files are as you left them.');
+  if (i.kind !== 'resume') {
+    text.push(i.wants === 'intermediate'
+      ? 'The creator wants back: an intermediate result first (a plan, a script or a storyboard to look at), not the video yet. End this turn with show_plan (or ask_creator if you must).'
+      : 'The creator wants back: the full video. End this turn with deliver_video (or ask_creator if you cannot go on without an answer).');
+  }
 
   const images: ContentBlock[] = [];
+  const missing: string[] = [];
+  const refPicture = (id: string): ContentBlock | null => picture(c.references.find((r) => r.id === id)?.path);
   if (i.kind === 'notes' && i.frameMarks?.length) {
-    const video = existingFile(c.workspaceDir, VIDEO_NAMES.final) ?? existingFile(c.workspaceDir, VIDEO_NAMES.draft);
-    const which = video?.endsWith(VIDEO_NAMES.final) ? 'final' : 'draft';
-    const marks = [...i.frameMarks].sort((a, b) => a.seconds - b.seconds);
-    const lines = marks.map((m, n) => `${n + 1}. At ${fmtS(m.seconds)}: ${m.verdict === 'good' ? 'GOOD (keep this)' : 'BAD (change this)'}${m.region ? `, about ${regionWords(m.region)}` : ''}${m.note ? `: "${m.note}"` : ''}`);
-    text.push(`Marks on frames of the ${video ? which : 'video'}:\n${lines.join('\n')}`);
-    if (video) {
-      try {
-        const r = await c.viewer.frames({ videoPath: video, seconds: marks.map((m) => m.seconds), signal: c.signal });
-        r.frames.forEach((f, n) => {
-          images.push({ type: 'text', text: `Mark ${n + 1}, the frame at ${fmtS(f.seconds)}:` });
-          images.push({ type: 'image', source: { type: 'base64', media_type: f.mimeType, data: f.data.toString('base64') } });
-        });
-      } catch (e) {
-        text.push(`(The marked frames could not be attached: ${(e as Error)?.message?.slice(0, 200)}. Use look_at_frames.)`);
+    const order = i.frameMarks.map((m, idx) => ({ m, idx })).sort((a, b) => a.m.seconds - b.m.seconds);
+    const lines = order.map(({ m }, n) => `${n + 1}. At ${fmtS(m.seconds)}: ${m.verdict === 'good' ? 'GOOD (keep this)' : 'BAD (change this)'}${m.region ? `, about ${regionWords(m.region)}` : ''}${m.note ? `: "${m.note}"` : ''}${m.referenceId ? ` (with reference picture ${m.referenceId})` : ''}`);
+    const which = c.marked ? `the latest video${c.marked.codeVersion !== null ? ` (rendered from code version ${c.marked.codeVersion})` : ''}` : 'the latest video';
+    text.push(`Marks on frames of ${which}:\n${lines.join('\n')}`);
+    let unattached = 0;
+    order.forEach(({ m, idx }, n) => {
+      const f = c.marked?.frames.find((x) => x.markIndex === idx);
+      const img = picture(f?.path);
+      if (img) {
+        images.push({ type: 'text', text: `Mark ${n + 1}, the frame at ${fmtS(m.seconds)}:` });
+        images.push(img);
+      } else unattached += 1;
+      if (m.referenceId) {
+        const ref = refPicture(m.referenceId);
+        if (ref) { images.push({ type: 'text', text: `Mark ${n + 1}'s reference picture ${m.referenceId}:` }); images.push(ref); } else missing.push(m.referenceId);
       }
-    } else text.push('(There is no video in the project folder to take the marked frames from.)');
+    });
+    if (unattached) text.push(`(${unattached === order.length ? 'The marked frames' : `${unattached} of the marked frames`} could not be attached.)`);
   }
 
   const refIds = i.kind === 'idea' || i.kind === 'notes' ? i.referenceIds ?? [] : [];
-  if (refIds.length) {
-    const missing: string[] = [];
-    for (const id of refIds) {
-      const ref = c.references.find((r) => r.id === id);
-      let buf: Buffer | null = null;
-      try { buf = ref ? fs.readFileSync(ref.path) : null; } catch { buf = null; }
-      const mime = buf ? imageMime(buf) : null;
-      if (!buf || !mime) { missing.push(id); continue; }
-      images.push({ type: 'text', text: `Reference picture ${id}:` });
-      images.push({ type: 'image', source: { type: 'base64', media_type: mime, data: buf.toString('base64') } });
-    }
-    if (missing.length) text.push(`(Reference picture${missing.length > 1 ? 's' : ''} ${missing.join(', ')} could not be attached.)`);
+  for (const id of refIds) {
+    const ref = refPicture(id);
+    if (!ref) { missing.push(id); continue; }
+    images.push({ type: 'text', text: `Reference picture ${id}:` });
+    images.push(ref);
   }
+  if (missing.length) text.push(`(Reference picture${missing.length > 1 ? 's' : ''} ${missing.join(', ')} could not be attached.)`);
 
   if (c.balanceMicroCredits !== null) {
     const low = c.balanceMicroCredits < c.lowCreditsThresholdMicroCredits;

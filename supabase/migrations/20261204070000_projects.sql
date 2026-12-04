@@ -272,11 +272,16 @@ begin
     raise exception 'turn % is closed (%); it does not change', old.id, old.outcome using errcode = 'insufficient_privilege';
   end if;
   if row (new.id, new.project_id, new.creator_id, new.input_id, new.fence, new.worker, new.runner_input_kind,
-          new.session_id_in, new.fresh_after_loss, new.started_at, new.credit_mark, new.session_mark)
+          new.session_id_in, new.started_at, new.credit_mark, new.session_mark)
      is distinct from
      row (old.id, old.project_id, old.creator_id, old.input_id, old.fence, old.worker, old.runner_input_kind,
-          old.session_id_in, old.fresh_after_loss, old.started_at, old.credit_mark, old.session_mark) then
+          old.session_id_in, old.started_at, old.credit_mark, old.session_mark) then
     raise exception 'a turn''s identity and watermarks are fixed' using errcode = 'insufficient_privilege';
+  end if;
+  -- A turn whose conversation the runner could not resume goes on in a new one (REQ-TECH-75): fresh_after_loss
+  -- may be set, once, never cleared.
+  if old.fresh_after_loss and not new.fresh_after_loss then
+    raise exception 'a turn that went on in a new conversation stays marked so' using errcode = 'insufficient_privilege';
   end if;
   if new.save_points < old.save_points then
     raise exception 'save points only go up' using errcode = 'insufficient_privilege';
@@ -427,3 +432,57 @@ create policy project_files_read_own on public.project_files for select to authe
 grant select, insert, update on public.projects, public.project_inputs, public.project_turns, public.project_files,
   public.project_sessions to service_role;
 grant select, insert on public.project_code_versions, public.project_session_entries to service_role;
+
+-- ---------------------------------------------------------------------------------------------
+-- REQ-PROD-68: the screening calls. The screener's one model request goes through the gateway like any
+-- other; its run is a screening run, so its cost is charged to the creator as a `screening` entry
+-- naming the project (lib/screening's charger). Recorded open BEFORE the request is forwarded, like
+-- credit_model_calls, so a crash between the provider's reply and the charge leaves a row to settle.
+create table public.project_screening_calls (
+  call_id uuid primary key,
+  creator_id uuid not null references public.creators (id),
+  project_id uuid not null references public.projects (id),
+  input_id uuid not null,
+  run_id text not null check (run_id <> '' and length(run_id) <= 200),
+  model text not null check (model <> '' and length(model) <= 200),
+  opened_at timestamptz not null default now(),
+  outcome text not null default 'open' check (outcome in ('open', 'charged', 'charged_floor', 'abandoned')),
+  cost_usd_micros bigint check (cost_usd_micros >= 0),
+  entry_id bigint unique references public.credit_entries (id),
+  provider_request_id text check (length(provider_request_id) <= 200),
+  reason text check (length(reason) <= 4000),
+  settled_at timestamptz,
+  constraint project_screening_calls_shape check (coalesce(
+    (outcome = 'open') = (settled_at is null)
+    and (outcome in ('charged', 'charged_floor') or entry_id is null), false))
+);
+create index project_screening_calls_open on public.project_screening_calls (opened_at) where outcome = 'open';
+create index project_screening_calls_by_input on public.project_screening_calls (input_id);
+
+-- Settled once; never deleted.
+create function projects_private.project_screening_calls_guard() returns trigger
+language plpgsql set search_path = '' as $$
+begin
+  if tg_op = 'DELETE' then
+    raise exception 'screening calls are records; they are not deleted' using errcode = 'insufficient_privilege';
+  end if;
+  if old.outcome <> 'open' then
+    raise exception 'screening call % is settled (%); it does not change', old.call_id, old.outcome using errcode = 'insufficient_privilege';
+  end if;
+  if row (new.call_id, new.creator_id, new.project_id, new.input_id, new.run_id, new.model, new.opened_at)
+     is distinct from row (old.call_id, old.creator_id, old.project_id, old.input_id, old.run_id, old.model, old.opened_at) then
+    raise exception 'a screening call''s identity is fixed' using errcode = 'insufficient_privilege';
+  end if;
+  return new;
+end;
+$$;
+create trigger project_screening_calls_guard before update or delete on public.project_screening_calls
+  for each row execute function projects_private.project_screening_calls_guard();
+create trigger project_screening_calls_no_truncate before truncate on public.project_screening_calls
+  for each statement execute function projects_private.refuse_change();
+
+-- Team-only: no creator reads it.
+revoke all on table public.project_screening_calls from anon, authenticated, service_role;
+revoke all on function projects_private.project_screening_calls_guard() from public, anon, authenticated, service_role;
+alter table public.project_screening_calls enable row level security;
+grant select, insert, update on public.project_screening_calls to service_role;

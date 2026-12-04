@@ -6,10 +6,10 @@
 // code is stored as a new version; a render replaces the stored video.
 //
 // The agent is the ScriptedRunner stand-in, given a workspace folder and no ProjectStore. "Only from the
-// render tool" is enforced as far as the runner contract allows: the one file the outcome names (the render
-// tool's output, reported by lib/runner), checked to be an mp4 inside the workspace and not among the code;
-// any other video anywhere in the workspace is never stored. The contract does not carry a proof that the
-// named file is the render tool's (README.md, "What the runner contract lacks").
+// render tool" is enforced through the contract: the one file the outcome names is stored only if it is an
+// mp4 inside the workspace, not among the code, and hashes to a video the render tool reported (onToolOutput)
+// in this turn; any other video anywhere in the workspace is never stored. Voice files are kept only if the
+// voice tool reported their bytes (or they were restored from the last version).
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
@@ -98,8 +98,8 @@ describe('REQ-TECH-74 the control plane decides what is stored', () => {
   it('a render replaces the stored video: the earlier file is removed from storage', async () => {
     const { creatorId, projectId, worker } = await setup();
     w.runner.then(
-      (c) => { c.write('film/film.js', '1'); c.write('render/a.mp4', fakeMp4('first render')); return { kind: 'video', mp4Path: 'render/a.mp4', summary: '1' }; },
-      (c) => { c.write('film/film.js', '2'); c.write('render/b.mp4', fakeMp4('second render')); return { kind: 'video', mp4Path: path.join(c.input.workspaceDir, 'render/b.mp4'), summary: '2' }; },
+      async (c) => { c.write('film/film.js', '1'); await c.render('renders/a.mp4', fakeMp4('first render')); return { kind: 'video', mp4Path: 'renders/a.mp4', summary: '1' }; },
+      async (c) => { c.write('film/film.js', '2'); await c.render('renders/b.mp4', fakeMp4('second render')); return { kind: 'video', mp4Path: path.join(c.input.workspaceDir, 'renders/b.mp4'), summary: '2' }; },
     );
     await w.send(projectId, creatorId, { kind: 'idea', text: 'x', wants: 'video' });
     await worker.runOnce();
@@ -125,6 +125,7 @@ describe('REQ-TECH-74 the control plane decides what is stored', () => {
       ['among the code', (_ws, write) => { write('film/x.mp4', fakeMp4('code')); return 'film/x.mp4'; }],
       ['too large', (_ws, write) => { write('r/big.mp4', fakeMp4('big', Number(PROJECT_ENV.VIDEO_MAX_BYTES) + 1)); return 'r/big.mp4'; }],
       ['missing', () => 'nope.mp4'],
+      ['not reported by the render tool', (_ws, write) => { write('renders/final.mp4', fakeMp4('agent wrote this')); return 'renders/final.mp4'; }],
     ];
     for (const [name, make] of cases) {
       const { creatorId, projectId, worker } = await setup();
@@ -144,13 +145,52 @@ describe('REQ-TECH-74 the control plane decides what is stored', () => {
     }
   });
 
+  it('a video the render tool reported but then changed in the workspace is not stored', async () => {
+    const { creatorId, projectId, worker } = await setup();
+    w.runner.then(async (c) => {
+      c.write('film/film.js', 'x');
+      await c.render('renders/final.mp4', fakeMp4('rendered'));
+      c.write('renders/final.mp4', fakeMp4('swapped by the agent'));
+      return { kind: 'video', mp4Path: 'renders/final.mp4', summary: 's' };
+    });
+    await w.send(projectId, creatorId, { kind: 'idea', text: 'x', wants: 'video' });
+    expect(await worker.runOnce()).toMatchObject({ outcome: 'failed' });
+    expect((await projectState(w.t.pool, { projectId, creatorId })).latestVideo).toBeNull();
+    const t = (await w.t.pool.query(`select ours, internal_reason from project_turns where project_id = $1`, [projectId])).rows[0];
+    expect(t.ours).toBe(true);
+    expect(t.internal_reason).toMatch(/not one the render tool reported/);
+  });
+
+  it('voice files are kept only if the voice tool made them; voice restored from the last version stays kept', async () => {
+    const { creatorId, projectId, worker } = await setup();
+    w.runner.then(
+      async (c) => {
+        c.write('film/film.js', 'x');
+        await c.voice('voice/narration.wav', Buffer.from('RIFF real take'));
+        await c.voice('voice/narration.words.json', JSON.stringify([{ w: 'hi', s: 0, e: 0.3 }]), 'voice_words');
+        c.write('voice/slipped.wav', Buffer.from('RIFF agent made this'));
+        c.write('voice/fake.words.json', '[]');
+        return { kind: 'question', text: 'q' };
+      },
+      (c) => { c.write('film/film.js', 'y'); return { kind: 'question', text: 'q' }; },
+    );
+    await w.send(projectId, creatorId, { kind: 'idea', text: 'x', wants: 'video' });
+    await worker.runOnce();
+    await w.send(projectId, creatorId, { kind: 'answer', text: 'a', wants: 'video' });
+    await worker.runOnce();
+    const v = await versions(projectId);
+    const voiceOf = (m: { path: string; role: string }[]) => m.filter((f) => f.role === 'voice').map((f) => f.path).sort();
+    expect(voiceOf(v[0].manifest)).toEqual(['narration.wav', 'narration.words.json']);
+    expect(voiceOf(v[1].manifest)).toEqual(['narration.wav', 'narration.words.json']); // restored, so still the tool's
+  });
+
   it('the runner is never given storage: only a workspace path, its references and the turn\'s ids', async () => {
     const { creatorId, projectId, worker } = await setup();
     w.runner.then(() => ({ kind: 'question', text: 'q' }));
     await w.send(projectId, creatorId, { kind: 'idea', text: 'x', wants: 'video' });
     await worker.runOnce();
     const given = w.runner.seen.at(-1)!.input;
-    expect(Object.keys(given).sort()).toEqual(['creatorId', 'extras', 'input', 'projectId', 'references', 'sessionId', 'signal', 'turnId', 'workspaceDir']);
+    expect(Object.keys(given).sort()).toEqual(['creatorId', 'input', 'marked', 'projectId', 'recap', 'references', 'sessionId', 'signal', 'turnId', 'workspaceDir']);
     expect(given.workspaceDir.startsWith(w.store.root)).toBe(false);
   });
 });

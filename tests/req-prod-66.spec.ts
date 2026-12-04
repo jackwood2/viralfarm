@@ -5,8 +5,7 @@
 //
 // Stand-in: the ScriptedRunner keeps its conversation in the record (PostgresSessionRecordStore) exactly as
 // the SDK's session-store mirror would, and is given the earlier turns only through `sessionId`.
-// `wants` reaches the runner only through `extras`, the PROPOSED addition to the runner contract
-// (lib/projects/types.ts): the contract as agreed cannot carry it. The control plane does not itself force
+// `wants` reaches the runner in the contract's input (lib/projects/types.ts, CreatorInput.wants). The control plane does not itself force
 // "intermediate means no video"; it tells the agent, which decides how to stop (the row: "the agent's method").
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { createProject, projectState } from '../lib/projects';
@@ -17,11 +16,11 @@ beforeAll(async () => (w = await projectWorld('prod66')));
 afterAll(async () => w?.drop());
 
 /** An agent that does what it is asked: a plan when an intermediate result is wanted, a video when the video is. */
-const obliging: TurnScript = (c) => {
-  if (c.input.extras.wants === 'intermediate') return { kind: 'intermediate', title: 'Plan', markdown: `plan after ${c.history.length} entries` };
+const obliging: TurnScript = async (c) => {
+  if (c.input.input.kind !== 'resume' && c.input.input.wants === 'intermediate') return { kind: 'intermediate', title: 'Plan', markdown: `plan after ${c.history.length} entries` };
   c.write('film/film.js', `film after ${c.history.length} entries`);
-  c.write('render/v.mp4', fakeMp4(`video ${c.history.length}`));
-  return { kind: 'video', mp4Path: 'render/v.mp4', summary: 'done' };
+  await c.render('renders/v.mp4', fakeMp4(`video ${c.history.length}`));
+  return { kind: 'video', mp4Path: 'renders/v.mp4', summary: 'done' };
 };
 
 describe('REQ-PROD-66 one conversation per project', () => {
@@ -74,7 +73,7 @@ describe('REQ-PROD-66 one conversation per project', () => {
     expect(s.lastOutcome?.kind).toBe('video');
     expect(s.latestVideo).not.toBeNull();
 
-    expect(w.runner.seen.slice(start).map((x) => x.input.extras.wants)).toEqual(['intermediate', 'video']);
+    expect(w.runner.seen.slice(start).map((x) => (x.input.input.kind === 'resume' ? null : x.input.input.wants))).toEqual(['intermediate', 'video']);
     const inputs = (await w.t.pool.query(`select wants from project_inputs where project_id = $1 order by created_at`, [projectId])).rows;
     expect(inputs.map((r) => r.wants)).toEqual(['intermediate', 'video']);
   });
