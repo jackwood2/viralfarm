@@ -59,23 +59,17 @@ job containers, no render/pipeline tests; no `.env`; no absolute machine paths o
 
 ## In the middle of
 
-The fork has reported (findings now in the report). All RTM cells set (PROD-57, 58, 62, MON-13, 14, TECH-70, 72).
-Report filled except FINAL_RUN. Running the final run of 31 files into `tmp/cv4/final.log`.
+Nothing: the pass is COMPLETE. Final run (31 files): 2 files failed, 4 tests failed / 367 passed (371); the four
+failures are exactly the FAULT tests C4-1, C4-2 (`credits-verify4-money`), G4-1, G4-2 (`gateway-verify4-requests`).
+typecheck clean; check-rtm 162 rows; no diff in lib/credits, lib/gateway, lib/ops, supabase. The report has no
+placeholders and no IN PROGRESS line. All RTM cells this pass judges are set.
 
 ## Remaining, in order
 
-1. Get the fork's findings (or read/run its `tests/gateway-verify4-*.spec.ts` yourself).
-2. Fill the report placeholders; remove "IN PROGRESS".
-3. Set remaining RTM cells. Parent's intended verdicts (credits side): REQ-PROD-58 failing (C4-1, C4-2 screening;
-   voice/renderer/crash rerun not all built; plus any gateway fault); REQ-PROD-59, 60, REQ-MON-12, REQ-TECH-77 passing
-   (re-run); REQ-PROD-62 passing unless the fork found a fault in the gateway's refusal path; REQ-TECH-70 failing (C4-2:
-   an open screening call is never raised; plus gateway faults if any); REQ-TECH-69 stays planned; REQ-TECH-72 and 73
-   per the fork.
-4. Final run of the 28 files plus `credits-verify4-money` and the fork's two new files; typecheck; check-rtm; confirm
-   `git diff -- lib supabase` shows only the other agent's `lib/runner/tools.ts`.
-5. Final message to the coordinator (under 500 words).
+Only the hand-back message to the coordinator. If the session was cut before it: everything is in
+`docs/verification/credits-gateway-4-2026-12-04.md`; relay its top section.
 
-## Findings not yet fully in the report (all have tests in `tests/credits-verify4-money.spec.ts`)
+## Findings (all now in the report) (all have tests in `tests/credits-verify4-money.spec.ts`)
 
 - C4-1 (medium): lib/screening's `ScreeningCharger` (own table `project_screening_calls`) — a screening call abandoned
   with its measured cost is never charged: the sweep reads only `credit_model_calls`; a late or replayed closeCall is

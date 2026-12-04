@@ -1,5 +1,3 @@
-**IN PROGRESS** — placeholders in capitals remain to be filled (see docs/handover/credits-gateway-verify-4.md).
-
 # Verification: the credit balance and the model gateway, fourth pass (4a63054), 2026-12-04
 
 Role: Verifier (`docs/ORCHESTRATION.md`, role 3). Under review: commit 4a63054, "fix(credits,gateway,ops): the third
@@ -269,7 +267,17 @@ drain: stale counts only, released at the reply's end), S21 (the guard rethrowin
 
 ## 9. Final run
 
-FINAL_RUN
+The 28 files of section 1 plus the three new ones (`credits-verify4-money`, `gateway-verify4-money`,
+`gateway-verify4-requests`):
+
+```
+ Test Files  2 failed | 29 passed (31)
+      Tests  4 failed | 367 passed (371)
+```
+
+The four failures are exactly the FAULT tests: C4-1, C4-2 (`credits-verify4-money`), G4-1, G4-2
+(`gateway-verify4-requests`). `npm run typecheck`: no error. `node tools/check-rtm.js`: "All 162 live requirements have
+an RTM row." `git diff -- lib/credits lib/gateway lib/ops supabase`: empty.
 
 ## 10. What I did not check
 
