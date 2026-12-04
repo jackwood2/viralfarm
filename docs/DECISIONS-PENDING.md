@@ -41,6 +41,7 @@ final. To reverse one: edit its row in `REQUIREMENTS.md` first, then the code an
 | 33 | `REQ-TECH-39` | A draft is drawn at full size and scaled down when encoded, because the engine's canvas is fixed at 1080 × 1920. So `DRAFT_SCALE` saves no drawing time; only `DRAFT_FPS` does. Drawing drafts small needs an engine change | — | **open — the row's purpose (a cheap draft) is only half met** |
 | 34 | `REQ-TECH-40` | A film declares its beats as pairs of a shot and the index of the word that starts it; the render refuses to start without beats and word timings | — | proposed |
 | 35 | `REQ-TECH-38` | The request allow-list does not cover WebSocket or WebRTC connections (the browser tool cannot intercept them). Until the container itself has no outside network (`REQ-TECH-43`), a film could open one | — | **open — closed properly only by `REQ-TECH-43`** |
+| 36 | `REQ-TECH-11` / `REQ-TECH-31` | **A full-size video may not fit Supabase's free plan.** Its stored-file limit is 50 MB (`docs/evidence/supabase.md`). At the encoder's present 17.8 Mbps a 60-second video is about 133 MB (our arithmetic); at YouTube's suggested 8 Mbps it is about 60 MB. Either the paid plan (from $25 a month), or a lower bitrate, or a shorter maximum length | — | **open — ties to decision 32** |
 
 Config constants still without a value, and what each waits on: `PLAN_MONTHLY_CREDITS`,
 `FREE_TIER_CREDITS`, `MAX_CONCURRENT_JOBS` (one real job's measured cost, `REQ-MON-11`);
