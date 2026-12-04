@@ -11,7 +11,7 @@ hosting choice is made.
 | Web app | Next.js: the pages the creator sees, and the API routes (the control plane: accounts, channels, the ledger, jobs) | Vercel, at a public HTTPS URL | `REQ-TECH-07`, `09` | not built |
 | Database and sign-in | Postgres (all app data, the ledger, reservations, the job table, heartbeats) and magic-link Auth | Supabase | `REQ-TECH-10` | SQL in `supabase/migrations/`, tested on plain Postgres 17 and under both of Supabase's default-grant sets; **never applied to a real Supabase project** |
 | Video storage | Rendered videos and each job's saved stage files, readable only by their owner | Supabase Storage | `REQ-TECH-11` | a storage interface with a local-folder implementation (`lib/pipeline/`); no Supabase implementation |
-| Workers | A long-running process that claims job stages and drives one sandboxed container per job | The worker host, open assumption `A4` | `REQ-TECH-12`, `13`, `58` | the worker image builds and runs locally; `lib/host/` has the interface and a hardened local Docker host; **no hosted implementation** |
+| Workers | A long-running process that claims job stages and drives one sandboxed container per job | **Modal** first, AWS EKS later (`docs/DECISIONS-PENDING.md` 63) | `REQ-TECH-12`, `13`, `58` | the worker image builds and runs locally; `lib/host/` has the interface and a hardened local Docker host; **Modal chosen as the first host (2026-12-04), its adapter not yet written** |
 | Scheduler | One long-running process running lease expiry, the stuck-job sweep and alert delivery, each with a heartbeat | Beside the workers (Vercel has no always-on process) | `REQ-TECH-64` | built in `lib/ops/`; not deployed |
 | Outside services | The model (agent, timeline, captions), text to speech, Stripe, the posting provider, the alert address | Theirs; we hold keys | `REQ-TECH-01`–`03`, `06`, `14`, `63` | stand-ins only; no real model runner, no voice provider, no Stripe, no posting |
 
@@ -32,12 +32,41 @@ job up. A worker holds no database password and no provider key beyond what its 
    secret stores, never into the repo.
 3. **Vercel.** Connect the GitHub repo; each push to `main` builds and deploys the web app. Set
    the environment variables listed below.
-4. **Worker host (`A4`).** Build the image in `worker/`, push it to the host's registry, write
-   the host's implementation of `lib/host`'s interface (what it must guarantee is listed in
-   `lib/host/index.ts`), and run the worker process and the scheduler somewhere always on.
+4. **Worker host: Modal** (chosen 2026-12-04; why, and the later move to EKS, is
+   `docs/DECISIONS-PENDING.md` 63; the facts are `docs/evidence/modal-sandboxes.md`). See
+   "Getting the workers onto Modal" below. The worker process and the scheduler still need
+   somewhere always on (not Vercel; not yet chosen).
 5. **Outside services, one at a time**, each first in its test mode: the model, text to speech,
    Stripe (test keys, then live for the real charge, `REQ-MON-03`), the posting provider (`A2`).
 6. **Smoke test against the deployed URL** (`REQ-TECH-09`'s test), then one real job end to end.
+
+## Getting the workers onto Modal
+
+Nothing here is done yet. In order:
+
+1. **Account (Yesh).** Sign up at modal.com; a payment method is required. Starter includes $30
+   a month of credits and allows 250 containers and 10 GPUs at once. Create a token and put
+   `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET` in `.env` (never in the repo or a chat). Say what
+   may be spent on measurements.
+2. **A registry for the image.** Modal cannot take a locally built image; it pulls from a
+   registry. Push `worker/`'s image to one (GitHub's or AWS's), private, pinned by digest, and
+   give Modal the registry login as a Modal Secret.
+3. **Measure before building further**, because these decide the design:
+   - does headless Chrome get real GPU rendering on a GPU Sandbox (the flags to try are in the
+     evidence file, section 4)? Modal documents nothing about this;
+   - software render speed per frame at 4, 8 and 16 cores;
+   - start time for the 2.5 GB image, first pull and after.
+4. **The adapter.** A Modal implementation of `lib/host`'s interface using the npm package
+   `modal` (needs Node 22 or later): `blockNetwork` on, hard CPU and memory limits, a lifetime
+   limit, files in and out as an archive read through our own checked reader. What Modal cannot
+   give and we must handle or accept: it always runs as root (drop privileges inside the
+   container, untested), no process limit, a fixed disk quota.
+5. **Run the host's requirement tests against it** (`REQ-TECH-41`–`43`), then one job end to end.
+6. **Decide the render's shape from the measurements:** one GPU container, or the render split
+   across many CPU containers and joined (already built). The render stage alone could run as a
+   Modal Function at a third of the Sandbox price; that needs a small Python piece.
+7. **Later, at volume: AWS EKS.** A Kubernetes adapter behind the same interface, with our own
+   isolation layer for agent-written code. Not started; not needed to launch.
 
 ## What must be running for no job to get stuck
 
@@ -83,6 +112,7 @@ Filled in as parts are built. None may be committed; `.env` is ignored by git.
 | `ALERT_BLOCKING_ATTEMPTS` | alert delivery | 3, placeholder (`docs/DECISIONS-PENDING.md` 62) |
 | `AGENT_COUNT_MARGIN_PPM`, `AGENT_COUNT_MARGIN_TOKENS` | the agent's cost gate | 20000 (2%) and 0; a guess, not measured (`docs/DECISIONS-PENDING.md` 61) |
 | `ENGINE_BROWSER` | the engine's page opener | `chrome` on a developer machine, `swiftshader` inside the worker image |
+| `MODAL_TOKEN_ID`, `MODAL_TOKEN_SECRET` | the Modal host adapter (not yet written) | from Yesh's Modal account; the image registry's login is stored in Modal as a Secret |
 | An Anthropic API key, a voice provider key, Stripe keys, the posting provider's key, Supabase keys | not read by any code yet | to be named when each part is built |
 
 ## Before the day: things that take lead time
@@ -104,7 +134,7 @@ From `docs/evidence/platform-upload-limits.md` (the platforms' and Ayrshare's ow
 
 ## What blocks the next step
 
-- `A4`: no worker host chosen. Candidates and their limits: `docs/evidence/` (worker hosts).
+- `A4`: Modal chosen; it needs Yesh's account and tokens, then the measurements and the adapter above.
 - `A2`, `A3`: posting provider and Stripe mode, Saturday morning.
 - No Supabase project or Vercel project exists yet; both need an account holder.
 - `PLAN_MONTHLY_CREDITS`, `FREE_TIER_CREDITS`, `MAX_CONCURRENT_JOBS` have no values; they wait

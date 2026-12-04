@@ -36,7 +36,7 @@ means "not proven".
 **The four open assumptions.**
 - `A5` (engine in the repo): done on this branch, in a narrower form than `A5`'s wording
   (`DECISIONS-PENDING` 2). No LICENSE exists and nothing states the engine's terms (23).
-- `A4` (worker host): **not chosen.** `docs/evidence/worker-hosts.md` has sixteen candidates;
+- `A4` (worker host): **Yesh chose Modal first, AWS EKS later, on 2026-12-04** (`DECISIONS-PENDING` 63; Jack not yet asked; no adapter yet). `docs/evidence/worker-hosts.md` has sixteen candidates;
   `lib/host/index.ts` lists what a host must guarantee; and one measured fact bears on it: a
   60-second final render does not finish inside the present per-job limits in software on 2
   cores (47).
