@@ -28,6 +28,7 @@ final. To reverse one: edit its row in `REQUIREMENTS.md` first, then the code an
 | 20 | `REQ-TECH-21`/`26` | Settling a reservation that was already released (its job ended, or the backstop fired) charges nothing: the cost is logged as ViralFarm's and an alert is written | No row says this; refusing the settle would lose the cost record | proposed |
 | 21 | `REQ-MON-11` | If a plan lapses and the allowance falls below the creator's existing caps, nothing shrinks the caps; only new changes are checked | Shrinking caps automatically: renewal and cancellation are out of Day-1 scope (`REQ-MON-08`) | **open** |
 | 22 | `REQ-TECH-22` | A refused reservation stores nothing, so the same key tried again is checked afresh; replay applies only to granted reservations | Storing refusals: `REQ-TECH-18` has no such state | proposed |
+| 23 | — | **The repo has no LICENSE, and nothing says on what terms Yesh's extracted engine is in it.** The repo's remote belongs to Jack. Found by the engine Verifier | — | **open — for Yesh and Jack before anything is pushed** |
 
 Config constants still without a value, and what each waits on: `PLAN_MONTHLY_CREDITS`,
 `FREE_TIER_CREDITS`, `MAX_CONCURRENT_JOBS` (one real job's measured cost, `REQ-MON-11`);
