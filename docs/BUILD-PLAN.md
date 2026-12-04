@@ -78,19 +78,21 @@ late in the night; `git log` and `docs/verification/` are the record.
 | 4 | Research: ledger, job queue, render and join, agent runtimes (`docs/research/`) | Source curator | done |
 | 5 | `A5`: the engine, a sample film and the short guide in `engine/` | Implementer, Verifier | verified, fixed, re-verified once; a third guide test is in task 12 |
 | 6 | Requirements: `REQ-TECH-15`–`66` proposed (v1.3-proposed), RTM rows | Orchestrator | built; every row waits on Yesh and Jack |
-| 7 | Budget ledger (`lib/ledger/`, `REQ-TECH-15`–`30`) | Implementer, Verifier | verified twice; third fix round built; third verification running (task 15) |
-| 8 | Render pipeline and worker image (`worker/`, `REQ-TECH-31`–`40`, `44`) | Implementer, Verifier | verified twice; second fix round built (`e853d93`); third verification running (task 15) |
-| 9 | Jobs (`lib/jobs/`, `REQ-TECH-45`–`51`, `55`) | Implementer, Verifier | verified twice; third fix round built; third verification running (task 15) |
-| 10 | Agent interface, ceilings, timeline (`lib/agent/`, `REQ-TECH-52`–`54`) | Implementer, Verifier | verified once; fix round built (`c46a6bc`); second verification running (task 15) |
-| 11 | Sandbox and host interface (`lib/host/`, `REQ-TECH-41`–`43`) | Implementer, Verifier | verified once; fix round built (`1cd7775`); second verification running (task 15) |
+| 7 | Budget ledger (`lib/ledger/`, `REQ-TECH-15`–`30`) | Implementer, Verifier | verified twice; third fix round built; verified three times; a fix round from the third report is running (task 20) |
+| 8 | Render pipeline and worker image (`worker/`, `REQ-TECH-31`–`40`, `44`) | Implementer, Verifier | verified twice; second fix round built (`e853d93`); verified three times; a fix round from the third report is running (task 20) |
+| 9 | Jobs (`lib/jobs/`, `REQ-TECH-45`–`51`, `55`) | Implementer, Verifier | verified twice; third fix round built; verified three times; a fix round from the third report is running (task 20) |
+| 10 | Agent interface, ceilings, timeline (`lib/agent/`, `REQ-TECH-52`–`54`) | Implementer, Verifier | verified once; fix round built (`c46a6bc`); verified twice; a fix round from the second report is running (task 20) |
+| 11 | Sandbox and host interface (`lib/host/`, `REQ-TECH-41`–`43`) | Implementer, Verifier | verified once; fix round built (`1cd7775`); verified twice; a fix round from the second report is running (task 20) |
 | 12 | Second-phase verification of 8, 10, 11 | Verifier | done (`docs/verification/render-host-agent-phase2-2026-12-04.md`) |
-| 13 | Pipeline: worker, voice interface, check stage, one job end to end with stand-ins (`lib/pipeline/`, `REQ-TECH-56`–`60`) | Implementer | built; first verification running (task 15) |
-| 14 | Watching the system (`lib/ops/`, `REQ-TECH-61`–`66`) | Implementer | built; first verification running (task 15) |
-| 15 | Third-phase verification, three Verifiers: ledger, jobs and ops (database only); render, host and pipeline (the only one using Docker containers); the agent interface. Reports: `docs/verification/*-phase3-2026-12-04.md` | Verifier | running |
+| 13 | Pipeline: worker, voice interface, check stage, one job end to end with stand-ins (`lib/pipeline/`, `REQ-TECH-56`–`60`) | Implementer | built; verified once; a fix round is running (task 20) |
+| 14 | Watching the system (`lib/ops/`, `REQ-TECH-61`–`66`) | Implementer | built; verified once; a fix round is running (task 20) |
+| 15 | Third-phase verification, three Verifiers: ledger, jobs and ops (database only); render, host and pipeline (the only one using Docker containers); the agent interface. Reports: `docs/verification/*-phase3-2026-12-04.md` | Verifier | done: 41 rows passing, 17 failing, 64 not yet built or not yet proven (`RTM.md`) |
 | 16 | The real Claude runner behind `lib/agent`'s interface | Implementer | todo — needs an Anthropic API key and a yes to spending; how it is hosted is `docs/DECISIONS-PENDING.md` 39 and 51 |
 | 17 | Web app skeleton (Next.js): the routes and a plain page to exercise them | Implementer | todo |
 | 18 | A hosted implementation of `lib/host`'s interface | Implementer | blocked on `A4` |
 | 19 | `docs/DEPLOYMENT.md` and `HANDOFF.md` kept current | Orchestrator | running |
+| 20 | Fix rounds from the three phase-3 reports: the agent gate (`lib/agent`); the ledger, jobs and ops; the pipeline and render (the only one using Docker containers) | Implementer | running |
+| 21 | Fourth-phase verification of task 20's fixes | Verifier | todo |
 
 Not started, and why: `REQ-TECH-01` (waits on `A2`), `REQ-TECH-06` (waits on `A3`), the account,
 channel, caption and posting requirements (`REQ-PROD-01`–`03`, `06`, `07`, `09`–`16`, `25`–`41`),
