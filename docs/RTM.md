@@ -60,14 +60,14 @@ table's Status column until you've seen it pass yourself.
 | `REQ-PROD-46` | `tests/req-prod-46.spec.*` — a successful run yields a voiceover file matching the approved script, scene code for every timeline beat, and on-screen text on the hook beat | planned |
 | `REQ-PROD-47` | `tests/req-prod-47.spec.*` — the output is one 9:16 video file; each beat's narration starts within a set tolerance of that beat's scene | planned |
 | `REQ-PROD-48` | `tests/req-prod-48.spec.*` — an agent run that hits its round ceiling or token ceiling stops at that ceiling; its reservation was computed from the ceilings | planned |
-| `REQ-PROD-49` | `tests/req-prod-49.spec.*` — killing the worker mid-job hands the job to a fresh worker, which resumes at the first unfinished stage without redoing (or re-charging) finished ones | planned |
-| `REQ-PROD-50` | `tests/req-prod-50.spec.*` — a stage failing 3 times stops the job, shows a failure state, releases all its recorded spend, and raises an alert; there is no 4th attempt | planned |
+| `REQ-PROD-49` | `tests/req-prod-49.spec.*` — killing the worker mid-job hands the job to a fresh worker, which resumes at the first unfinished stage without redoing (or re-charging) finished ones | passing |
+| `REQ-PROD-50` | `tests/req-prod-50.spec.*` — a stage failing 3 times stops the job, shows a failure state, releases all its recorded spend, and raises an alert; there is no 4th attempt | passing |
 | `REQ-PROD-51` | `tests/req-prod-51.spec.*` — a stage rerun after a crash records nothing extra against the cap; each stage ID appears in the ledger at most once | planned |
 | `REQ-PROD-52` | `tests/req-prod-52.spec.*` — a refusal at a later stage leaves zero recorded spend for that job and shows the reason | planned |
 | `REQ-PROD-53` | `tests/req-prod-53.spec.*` — a refused idea is stopped at screening with no reservation taken and nothing recorded against the cap | planned |
 | `REQ-PROD-54` | `tests/req-prod-54.spec.*` — a revision request creates a new job on the same project, reuses saved files, passes the cost estimate check, and is blocked without an active plan | planned |
 | `REQ-PROD-55` | `tests/req-prod-55.spec.*` — a render with a planted defect is caught by the check stage and fixed or stopped within the round ceiling | planned |
-| `REQ-PROD-56` | `tests/req-prod-56.spec.*` — with `MAX_CONCURRENT_JOBS` jobs running, one more job queues and starts when a slot frees | planned |
+| `REQ-PROD-56` | `tests/req-prod-56.spec.*` — with `MAX_CONCURRENT_JOBS` jobs running, one more job queues and starts when a slot frees | passing |
 | `REQ-MON-01` | `tests/req-mon-01.spec.*` — a channel's first generated video is not blocked by the paywall; a second is | planned |
 | `REQ-MON-02` | `tests/req-mon-02.spec.*` — attempting to post live, generate a second video, or enable autopilot without an active paid plan redirects to Stripe Checkout | planned |
 | `REQ-MON-03` | Checked by hand, not a script — §7.2 "the real customer actually paid" | n/a |
@@ -123,14 +123,15 @@ table's Status column until you've seen it pass yourself.
 | `REQ-TECH-42` | `tests/req-tech-42.spec.*` — inside a job's container no environment variable or file holds a database, storage or provider credential | planned |
 | `REQ-TECH-43` | `tests/req-tech-43.spec.*` — from inside the container a request to an address off the allow-list fails, the process is not root, and a run over the time limit is stopped | planned |
 | `REQ-TECH-44` | `tests/req-tech-44.spec.*` — the image file pins every version (no floating tags); two containers from the image draw an identical frame | planned |
-| `REQ-TECH-45` | `tests/req-tech-45.spec.*` — a job record carries every listed field; each allowed move succeeds and a disallowed one (for example `done` to `running`) is refused by the code and by the database | planned |
-| `REQ-TECH-46` | `tests/req-tech-46.spec.*` — two workers claiming at once: one gets the job; after the holder stops renewing, the lease runs out and another worker can claim | planned |
-| `REQ-TECH-47` | `tests/req-tech-47.spec.*` — finishing a stage records the result, settles the reservation and advances the job together; a finish from a worker whose lease ran out is refused and changes nothing | planned |
-| `REQ-TECH-48` | `tests/req-tech-48.spec.*` — three attempts ended by failure or lease expiry make the job `failed`, release its budget and write an alert; a fourth claim is impossible | planned |
-| `REQ-TECH-49` | `tests/req-tech-49.spec.*` — with the limit at 1, a creator's second job stays queued until the first ends, then is claimed; another creator's job is not held back; oldest is served first | planned |
-| `REQ-TECH-50` | `tests/req-tech-50.spec.*` — a manual job waits after the timeline with no lease held; approval makes the next stage claimable; discard ends it with only the timeline's spend; an autopilot job does not wait | planned |
-| `REQ-TECH-51` | `tests/req-tech-51.spec.*` — a refusal ends the job as `refused` on the first attempt, with its reason stored and nothing left against the cap | planned |
+| `REQ-TECH-45` | `tests/req-tech-45.spec.*` — a job record carries every listed field; each allowed move succeeds and a disallowed one (for example `done` to `running`) is refused by the code and by the database | failing |
+| `REQ-TECH-46` | `tests/req-tech-46.spec.*` — two workers claiming at once: one gets the job; after the holder stops renewing, the lease runs out and another worker can claim | passing |
+| `REQ-TECH-47` | `tests/req-tech-47.spec.*` — finishing a stage records the result, settles the reservation and advances the job together; a finish from a worker whose lease ran out is refused and changes nothing | passing |
+| `REQ-TECH-48` | `tests/req-tech-48.spec.*` — three attempts ended by failure or lease expiry make the job `failed`, release its budget and write an alert; a fourth claim is impossible | passing |
+| `REQ-TECH-49` | `tests/req-tech-49.spec.*` — with the limit at 1, a creator's second job stays queued until the first ends, then is claimed; another creator's job is not held back; oldest is served first | passing |
+| `REQ-TECH-50` | `tests/req-tech-50.spec.*` — a manual job waits after the timeline with no lease held; approval makes the next stage claimable; discard ends it with only the timeline's spend; an autopilot job does not wait | failing |
+| `REQ-TECH-51` | `tests/req-tech-51.spec.*` — a refusal ends the job as `refused` on the first attempt, with its reason stored and nothing left against the cap | passing |
 | `REQ-TECH-52` | `tests/req-tech-52.spec.*` — the scripted stand-in satisfies the runner interface: it reports usage, and can end in each of result, failure, refusal and `ceiling_reached` | planned |
 | `REQ-TECH-53` | `tests/req-tech-53.spec.*` — the reservation for an agent stage equals the worst case computed from its ceilings and the price constants; a run reaching either ceiling stops there | planned |
 | `REQ-TECH-54` | `tests/req-tech-54.spec.*` — valid timelines pass; a timeline with no hook, two hooks, no cta, no body, a wrong beat type or a total length out of bounds is rejected | planned |
+| `REQ-TECH-55` | `tests/req-tech-55.spec.*` — a job refused budget for its next stage waits with the shortfall shown, holding no lease, slot or attempt; raising the cap, or a new month, makes it claimable again without any call by hand; ending it refunds nothing already charged | planned |
 | `REQ-EVID-01` | Checked by hand, not a script — every third-party claim in `REQUIREMENTS.md` has a matching file in `docs/evidence/` | n/a |
