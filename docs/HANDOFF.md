@@ -3,6 +3,71 @@
 Session bridge only — authoritative over nothing. Where this disagrees with `REQUIREMENTS.md`
 or `RTM.md`, they win.
 
+## ▶ Side branch `yesh/overnight-2026-12-04`: read this first if you are on it
+
+**This section describes the side branch only. `main` is as the section below it says.** Nothing
+on this branch is pushed, merged, or confirmed by Jack. Written by Yesh's Claude during the night
+of 2026-12-04; kept current as work lands.
+
+**What the branch holds.** Yesh asked for the parts that need no outside account to be
+researched, specified, built and tested ahead of Saturday. It follows this repo's method:
+requirement rows first, a named test per row, Implementers build, separate Verifiers re-run and
+attack, only a Verifier sets a row to `passing`.
+
+- `docs/BUILD-PLAN.md`: the task list and the state of each part. Start there.
+- `docs/DECISIONS-PENDING.md`: **every choice made without Yesh and Jack, about fifty of them.**
+  Read it before relying on anything here. Nothing in it is final.
+- `docs/DEPLOYMENT.md`: where each part runs, what is and is not built, what must be running
+  for no job to get stuck, every configuration value and whether it is decided, and the things
+  that need lead time before the day.
+- `docs/verification/`: each Verifier's report. They are blunt and specific; several rows
+  failed more than once.
+- `docs/evidence/`: four new files (worker hosts, provider prices, Supabase, platform upload
+  limits). `docs/research/`: our own benchmark and four design notes.
+- Code: `engine/` (the launch style's engine, a sample film, the short guide: this is `A5`,
+  done as an extraction, not a copy of Yesh's films), `worker/` (the render pipeline and the
+  worker image), `lib/ledger/`, `lib/jobs/`, `lib/agent/`, `lib/host/`, `lib/pipeline/`,
+  `lib/ops/`, `supabase/migrations/`, and about 130 test files under `tests/`.
+
+**`REQUIREMENTS.md` on this branch is "v1.3-proposed"**: §5.1 is new (`REQ-TECH-15`–`66`).
+No existing row's wording was changed. `RTM.md` statuses are the Verifiers'; `planned` still
+means "not proven".
+
+**The four open assumptions.**
+- `A5` (engine in the repo): done on this branch, in a narrower form than `A5`'s wording
+  (`DECISIONS-PENDING` 2). No LICENSE exists and nothing states the engine's terms (23).
+- `A4` (worker host): **not chosen.** `docs/evidence/worker-hosts.md` has sixteen candidates;
+  `lib/host/index.ts` lists what a host must guarantee; and one measured fact bears on it: a
+  60-second final render does not finish inside the present per-job limits in software on 2
+  cores (47).
+- `A2`, `A3`: untouched.
+
+**Things found tonight that matter for Saturday whether or not this branch is merged**
+(details and sources in `docs/DEPLOYMENT.md`):
+- Supabase's built-in mail sends only to the project's own team members, 2 an hour: the
+  customer cannot sign in by magic link until a custom SMTP sender is set up.
+- TikTok keeps posts from an unaudited app private; whether Ayrshare's approval covers us is
+  not confirmed.
+- A finished video at the present bitrate is over Supabase free's 50 MB file limit from about
+  22 seconds, and over Ayrshare's simple upload route at any length.
+- `REQ-PROD-17` and `REQ-PROD-44` conflict (26). No row says what a job blocked by budget
+  becomes (24; `REQ-TECH-55` proposes it).
+
+**Traps on this branch.**
+- The whole test suite renders video and takes many minutes; some tests need Docker and the
+  worker image (build command in `worker/README.md`) and skip clearly without them. Some
+  Verifier tests are **meant** to fail: each is named in a report as a fault not yet fixed.
+- The test database is plain Postgres in Docker (`npm run db:up`), with a shim for Supabase's
+  roles. **No migration has ever been applied to a real Supabase project.**
+- Nothing calls a provider. The model and the voice are stand-ins. There is no real Claude
+  runner, no voice provider, no web app, no Stripe, no posting.
+- Three config values have no default and the code throws without them: `PLAN_MONTHLY_CREDITS`,
+  `FREE_TIER_CREDITS`, `MAX_CONCURRENT_JOBS`.
+- Commits on this branch are under Yesh's name only, by his instruction of 2026-12-04; the
+  earlier ones tonight carry a co-author line.
+
+---
+
 ## ▶ Pick up here (next session — Yesh's Claude, or anyone)
 
 **Two things are due Friday 2026-12-04, before any more requirements work matters:**
