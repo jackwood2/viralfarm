@@ -1,0 +1,139 @@
+// The worker host seam (REQ-TECH-13, 41, 42, 43; open assumption A4).
+//
+// What the control plane needs from any service that runs one sandboxed container per job. The local
+// implementation (./docker.ts) drives the `docker` command line and is what tests and development use; a
+// hosted service chosen under A4 is one more implementation of `WorkerHost`. What such an implementation
+// must guarantee is written next to each member below; ./index.ts sums it up.
+
+/** Limits a job's container runs under (REQ-TECH-43). Values come from ./config.ts; none is decided. */
+export interface ContainerLimits {
+  /** Processor cores (may be fractional). */
+  cpus: number;
+  /** Memory in MiB, everything the container holds in memory included (its temporary file systems too). No swap. */
+  memoryMb: number;
+  /** Most processes and threads alive at once. */
+  pids: number;
+  /** Size of the work folder in MiB. */
+  workDiskMb: number;
+  /** Size of the scratch space (`/tmp`) in MiB: the browser's profile, caches. */
+  tmpDiskMb: number;
+  /** Size of shared memory (`/dev/shm`) in MiB: Chromium uses it between its processes. */
+  shmMb: number;
+  /** Total run time in seconds, counted from start. At the end the container and everything in it is destroyed. */
+  maxSeconds: number;
+}
+
+export interface StartOptions {
+  /** The job's id: letters, digits, `-` and `_`, at most 64. Not a secret; it is visible in the host's listings. */
+  jobId: string;
+  /** Overrides of the configured limits. */
+  limits?: Partial<ContainerLimits>;
+  /**
+   * Network addresses the container may reach. Empty (the default) means none at all. A non-empty list needs
+   * a host that enforces it; the local Docker host refuses one rather than pretend (REQ-TECH-43).
+   */
+  allowList?: string[];
+  /** Environment variables for every command run in the container. Refused if any looks like a credential (REQ-TECH-42). */
+  env?: Record<string, string>;
+  /** The worker image; defaults to the configured one. */
+  image?: string;
+  /** Prefix of the container's name, so a host's listing shows whose it is (tests use their own). */
+  namePrefix?: string;
+}
+
+export interface RunOptions {
+  /** Time limit for this command in ms. When it passes, every process the job has started is killed. */
+  timeoutMs: number;
+  /** Extra environment for this command (checked like StartOptions.env). */
+  env?: Record<string, string>;
+  /** Working folder inside the container (default: the work folder). */
+  cwd?: string;
+  /** Bytes for the command's standard input. */
+  stdin?: Buffer | string;
+  /** Most bytes kept of each of stdout and stderr (default 16 MiB); the rest is dropped and `outputTruncated` set. */
+  maxOutputBytes?: number;
+}
+
+export interface RunResult {
+  /** The command's exit code; null if it was killed for the time limit or the container went away. */
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+  outputTruncated: boolean;
+  durationMs: number;
+}
+
+/** Files by path relative to the work folder, e.g. `film.js`, `parts/seg_000000.mp4`. */
+export type FileSet = Map<string, Buffer>;
+
+export interface CopyOutResult {
+  /** Files that are new or whose content differs from what was copied in. */
+  changed: FileSet;
+  /** Files that were copied in and are gone. */
+  deleted: string[];
+}
+
+export interface CopyOutOptions {
+  /**
+   * Kill every process the job still has running first (default true), so the copy is a still picture of the
+   * work folder, not one being written while it is read. Copy-out ends a stage.
+   */
+  stopProcesses?: boolean;
+}
+
+/** One job's running container. Every method throws a HostError; `destroy` never does. */
+export interface JobContainer {
+  readonly jobId: string;
+  /** The host's name for the container. */
+  readonly name: string;
+  /** The work folder inside the container (absolute, container side). */
+  readonly workDir: string;
+  /** The limits it was started with. */
+  readonly limits: ContainerLimits;
+  /**
+   * Copies files into the work folder (REQ-TECH-41: the job's saved files, by the control plane, at the start
+   * of a stage). Refused if any holds a credential (REQ-TECH-42).
+   */
+  copyIn(files: FileSet): Promise<void>;
+  /** Runs a command (argv, no shell unless the caller asks for one) as the job's user. */
+  run(argv: string[], opts: RunOptions): Promise<RunResult>;
+  /**
+   * The files the stage changed (REQ-TECH-41). Only regular files and folders inside the work folder come
+   * out; a link of any kind, a special file, or a name that could resolve outside the work folder fails the
+   * copy with code `copy-out-refused`, and nothing is returned.
+   */
+  copyOut(opts?: CopyOutOptions): Promise<CopyOutResult>;
+  /** Stops the container and destroys it with everything in it. Safe to call twice. */
+  destroy(): Promise<void>;
+}
+
+export interface WorkerHost {
+  /** e.g. `docker-local`. */
+  readonly kind: string;
+  /** Starts a job's container from the worker image, empty work folder, hardened, with limits. */
+  start(opts: StartOptions): Promise<JobContainer>;
+}
+
+export type HostErrorCode =
+  | 'host-unavailable'
+  | 'bad-input'
+  | 'secret-refused'
+  | 'allow-list-unsupported'
+  | 'start-failed'
+  | 'gone'
+  | 'copy-in-failed'
+  | 'copy-out-refused'
+  | 'copy-out-too-large'
+  | 'copy-out-failed';
+
+export class HostError extends Error {
+  readonly code: HostErrorCode;
+  readonly detail?: unknown;
+  constructor(code: HostErrorCode, message: string, detail?: unknown) {
+    super(`[${code}] ${message}`);
+    this.name = 'HostError';
+    this.code = code;
+    this.detail = detail;
+  }
+}
