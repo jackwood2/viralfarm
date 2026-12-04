@@ -14,9 +14,23 @@
 // so it is always sent as a client tool that runs in the job's container), no `container`, no `mcp_servers`.
 // The output limit is not the runner's to choose: `gatedModelCall` sets it (./budget.ts).
 
-/** A block of a message. `cache` asks for the prefix up to it to be cached for that long (both are inside the bound). */
+/** The image types a request may carry (the Messages API's base64 image source). */
+export const IMAGE_MEDIA_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'] as const;
+export type ImageMediaType = (typeof IMAGE_MEDIA_TYPES)[number];
+
+/**
+ * A block of a message. `cache` asks for the prefix up to it to be cached for that long (both are inside the bound).
+ *
+ * `image` (phase-3 verification, I1: the check stage's agent must be able to look at a frame) is allowed in a user
+ * message only, and only with the image itself in the request (base64). That keeps it inside the bound: an image is
+ * prompt tokens, and the counting call counts a base64 image (verification report, quoting the token-counting page:
+ * "Send images and PDFs as base64 to count them"), while it "returns an `invalid_request_error` for ... `image` or
+ * `document` blocks with a `url` or `file` source", so those sources could not be counted and are refused. A real
+ * runner sends it as `{ type: 'image', source: { type: 'base64', media_type, data } }`. Documents are not allowed.
+ */
 export type ContentBlock =
   | { type: 'text'; text: string; cache?: '5m' | '1h' }
+  | { type: 'image'; source: { type: 'base64'; mediaType: ImageMediaType; data: string }; cache?: '5m' | '1h' }
   | { type: 'tool_use'; id: string; name: string; input: unknown }
   | { type: 'tool_result'; toolUseId: string; content: string; isError?: boolean; cache?: '5m' | '1h' };
 
@@ -51,6 +65,7 @@ const MESSAGE = ['role', 'content'];
 const TOOL = ['name', 'description', 'inputSchema'];
 const BLOCK: Record<string, string[]> = {
   text: ['type', 'text', 'cache'],
+  image: ['type', 'source', 'cache'],
   tool_use: ['type', 'id', 'name', 'input'],
   tool_result: ['type', 'toolUseId', 'content', 'isError', 'cache'],
 };
@@ -60,6 +75,18 @@ function only(o: unknown, allowed: string[], where: string): asserts o is Record
   for (const k of Object.keys(o)) {
     if (!allowed.includes(k)) throw new TypeError(`${where} has a field "${k}" the worst case cannot bound; a request may hold only ${allowed.join(', ')}`);
   }
+}
+
+const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
+
+function assertImage(b: Record<string, unknown>, role: unknown, where: string): void {
+  if (role !== 'user') throw new TypeError(`${where} is an image in a ${String(role)} message; only a user message may carry one`);
+  const src = b.source;
+  only(src, ['type', 'mediaType', 'data'], `${where}'s source`);
+  if (src.type !== 'base64') throw new TypeError(`${where}'s source is "${String(src.type)}"; only base64 can be counted before sending`);
+  if (!(IMAGE_MEDIA_TYPES as readonly unknown[]).includes(src.mediaType)) throw new TypeError(`${where} has media type "${String(src.mediaType)}"; only ${IMAGE_MEDIA_TYPES.join(', ')}`);
+  const d = src.data;
+  if (typeof d !== 'string' || d.length === 0 || d.length % 4 !== 0 || !BASE64.test(d)) throw new TypeError(`${where}'s data is not base64`);
 }
 
 /** Throws unless `req` has exactly the shape above (with `sent`, also the output limit). */
@@ -76,8 +103,9 @@ export function assertBoundableRequest(req: unknown, sent = false): asserts req 
     m.content.forEach((b: unknown, j: number) => {
       const type = (b as { type?: unknown })?.type;
       const allowed = typeof type === 'string' ? BLOCK[type] : undefined;
-      if (!allowed) throw new TypeError(`message ${i} block ${j} has type "${String(type)}"; only text, tool_use and tool_result can be sent`);
+      if (!allowed) throw new TypeError(`message ${i} block ${j} has type "${String(type)}"; only text, image, tool_use and tool_result can be sent`);
       only(b, allowed, `message ${i} block ${j}`);
+      if (type === 'image') assertImage(b, m.role, `message ${i} block ${j}`);
       const cache = (b as { cache?: unknown }).cache;
       if (cache !== undefined && cache !== '5m' && cache !== '1h') throw new TypeError(`message ${i} block ${j} asks for a cache of "${String(cache)}"`);
     });

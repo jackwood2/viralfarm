@@ -43,6 +43,10 @@ const beatSchema = z.object({
   seconds: z.number().finite().positive(),
 });
 
+const MICRO = 1_000_000;
+/** Seconds as whole microseconds (Infinity stays Infinity, so an absurd length is still out of bounds). */
+const micros = (seconds: number) => Math.round(seconds * MICRO);
+
 export type TimelineCheck = { valid: true; timeline: Timeline } | { valid: false; reasons: string[] };
 
 export function validateTimeline(input: unknown, bounds: TimelineBounds = loadTimelineBounds()): TimelineCheck {
@@ -80,9 +84,12 @@ export function validateTimeline(input: unknown, bounds: TimelineBounds = loadTi
   else if (beats[beats.length - 1].type !== 'cta') reasons.push('The cta beat must come last.');
   if (bodies === 0) reasons.push('The timeline has no body beat.');
 
-  const total = beats.reduce((s, b) => s + b.seconds, 0);
-  if (total < bounds.minSeconds) reasons.push(`The timeline runs ${total} seconds, shorter than the ${bounds.minSeconds} second minimum.`);
-  if (total > bounds.maxSeconds) reasons.push(`The timeline runs ${total} seconds, longer than the ${bounds.maxSeconds} second maximum.`);
+  // in whole microseconds (each length rounded to the nearest one), so lengths that add up to exactly a bound are
+  // never refused by floating-point error: 0.1 + 59.7 + 0.2 is 60.00000000000001 as floats (phase-3 P6)
+  const total = beats.reduce((s, b) => s + micros(b.seconds), 0);
+  const shown = `${total / MICRO}`;
+  if (total < micros(bounds.minSeconds)) reasons.push(`The timeline runs ${shown} seconds, shorter than the ${bounds.minSeconds} second minimum.`);
+  if (total > micros(bounds.maxSeconds)) reasons.push(`The timeline runs ${shown} seconds, longer than the ${bounds.maxSeconds} second maximum.`);
 
   return reasons.length ? { valid: false, reasons } : { valid: true, timeline: beats };
 }

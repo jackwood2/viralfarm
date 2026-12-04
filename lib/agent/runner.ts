@@ -59,17 +59,28 @@ export interface CallRecord {
   model: string;
   /** The prompt's size as counted before the call was sent. */
   promptTokens: number;
+  /**
+   * The count with its margin (./prices.ts, CountMargin): the largest prompt the count is taken to stand for. The
+   * call was checked at the price tier of this size. Absent from records made before the margin existed.
+   */
+  promptBoundTokens?: number;
   /** The output limit the call was given (clamped to what was left). */
   maxOutputTokens: number;
   /** The price-table key the call is billed at (from its prompt's size). */
   priceKey: string;
-  /** The most this call could cost, in millionths of a dollar, rounded up: what was checked before sending. */
+  /**
+   * The most this call could cost if its prompt is the size counted, in millionths of a dollar, rounded up: the counted
+   * prompt at the dearest prompt rate of the tier of `promptBoundTokens`, plus the output limit at that tier's output
+   * rate (or, where ./budget.ts cuts the output limit by the margin, the bound at those rates).
+   */
   worstCaseMicros: number;
   /**
-   * What the provider reported. Null if the call was sent and the run was stopped before an answer came back: then
-   * nothing is known and `costMicros` is the call's worst case, the most it can have been billed.
+   * What the provider reported. Null if the call was sent and no readable answer came back (the run was stopped, the
+   * send failed, or the reported usage could not be read): then `costMicros` is the call's worst case.
    */
   usage: CallUsage | null;
+  /** The provider's id for the request (its `request-id` header), to reconcile with its usage report; null if none came back. */
+  providerRequestId?: string | null;
   nonTokenCosts: NonTokenCost[];
   /**
    * The call's exact cost in 10^-12 dollars (tokens x micros per million tokens), as a decimal string. A run's or
@@ -114,10 +125,12 @@ export interface PaidCallIntent {
   model: string;
   priceKey: string;
   promptTokens: number;
+  /** The count with its margin; the call is checked at the price tier of this size. */
+  promptBoundTokens: number;
   maxOutputTokens: number;
   /** This call's worst case, rounded up. */
   worstCaseMicros: number;
-  /** What the run has spent so far (exact sum, rounded up once). */
+  /** What the run has spent so far (exact sum, rounded up once), not counting other calls still in flight. */
   spentMicros: number;
   /** The reservation the run is inside. */
   reservationMicros: number;
@@ -125,7 +138,12 @@ export interface PaidCallIntent {
 
 export type PaidCallDecision = { ok: true } | { ok: false; reason: string };
 
-/** Opaque state a runner may return and be handed back on the next attempt (JSON-safe). */
+/**
+ * State a runner may return and be handed back on the next attempt (JSON-safe). It comes back from storage, so a
+ * runner validates it before trusting it (shape, its own runner name and version, the stage and model it was made
+ * for) and ends the run as a `failure` with cause `invalid_resume` if it does not hold; it never skips work on the
+ * strength of state it has not checked.
+ */
 export interface ResumeState {
   runner: string;
   version: number;
@@ -166,9 +184,11 @@ export interface RunRequest {
  *   aborted        the signal fired; the usage so far is reported
  *   not_permitted  the control plane's beforePaidCall said no, or a call's worst case did not fit the reservation
  *   count_mismatch the provider billed a larger prompt than was counted before the call (the bound may be broken)
- *   error          anything else (a tool or provider error)
+ *   invalid_resume the resume state given was not valid for this runner, stage and model; nothing was run
+ *   error          anything else (a tool or provider error, a failed count, a control plane or callback that threw,
+ *                  a reply whose usage could not be read)
  */
-export type FailureCause = 'aborted' | 'not_permitted' | 'count_mismatch' | 'error';
+export type FailureCause = 'aborted' | 'not_permitted' | 'count_mismatch' | 'invalid_resume' | 'error';
 
 /** Exactly one of these ends a run (REQ-TECH-52's four outcomes; a stop by signal is a `failure` whose cause is `aborted`). */
 export type RunOutcome =
@@ -191,7 +211,11 @@ export interface RunEnd {
 }
 
 export interface AgentRunner {
-  /** Resolves once, with one outcome. Errors inside the run are reported as a `failure`, not thrown. */
+  /**
+   * Resolves once, with one outcome. Errors inside the run are reported as a `failure`, not thrown, with the calls
+   * made so far. Only a request that is itself invalid (ceilings that are not whole numbers of at least 1, inputs for
+   * another stage, a reservation below the worst case) is refused by a rejection, before anything runs.
+   */
   run(request: RunRequest): Promise<RunEnd>;
 }
 

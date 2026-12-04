@@ -1,8 +1,49 @@
 // Fakes for the agent runner's tests (tests/req-tech-52, 53): tools that record what a run did, and a JobContainer
 // that keeps its work folder in memory (for lib/agent's container adapter, with no Docker). Nothing here calls a
 // provider or starts a container.
-import type { AgentTools, ToolRunResult } from '../../lib/agent';
+import type { AgentTools, CallUsage, ModelCallRequest, ModelClient, ModelReply, SentModelCall, ToolRunResult } from '../../lib/agent';
 import type { CopyOutResult, FileSet, JobContainer, RunOptions, RunResult } from '../../lib/host';
+
+/** A prompt split by kind; `P(1000)` is 1,000 plain input tokens. */
+export const P = (inputTokens: number, extra: Partial<Omit<CallUsage, 'outputTokens'>> = {}): Omit<CallUsage, 'outputTokens'> =>
+  ({ inputTokens, cacheReadTokens: 0, cacheWrite5mTokens: 0, cacheWrite1hTokens: 0, ...extra });
+
+/** A request with one text block. */
+export const textRequest = (model: string): ModelCallRequest => ({ model, system: 's', messages: [{ role: 'user', content: [{ type: 'text', text: 'x' }] }], tools: [] });
+
+/**
+ * A model client for the gate's tests. The prompt is `prompt`; `count` turns the true size into the count (default:
+ * exact); the model writes `want` output tokens, capped at the limit it was given. `usage` replaces the reported usage
+ * (to send nulls or junk); `sendError` makes the send throw; `delayMs` holds the send (honouring the signal);
+ * `requestId` is the provider's id on the reply.
+ */
+export function fakeModelClient(o: {
+  prompt: Omit<CallUsage, 'outputTokens'>; count?: (truth: number) => number | Promise<number>; countError?: Error; want?: number;
+  delayMs?: number; sendError?: Error; usage?: unknown; requestId?: string;
+}): ModelClient & { sent: SentModelCall[]; counted: ModelCallRequest[] } {
+  const sent: SentModelCall[] = [];
+  const counted: ModelCallRequest[] = [];
+  const truth = o.prompt.inputTokens + o.prompt.cacheReadTokens + o.prompt.cacheWrite5mTokens + o.prompt.cacheWrite1hTokens;
+  return {
+    sent, counted,
+    async countTokens(req) {
+      counted.push(req);
+      if (o.countError) throw o.countError;
+      return o.count ? o.count(truth) : truth;
+    },
+    async send(call, signal) {
+      sent.push(call);
+      if (o.delayMs) await new Promise<void>((res, rej) => { const t = setTimeout(res, o.delayMs); signal.addEventListener('abort', () => { clearTimeout(t); rej(new Error('aborted')); }); });
+      if (o.sendError) throw o.sendError;
+      const out = Math.min(o.want ?? call.maxOutputTokens, call.maxOutputTokens);
+      return {
+        content: [{ type: 'text', text: 'ok' }], stopReason: 'end_turn',
+        usage: ('usage' in o ? o.usage : { ...o.prompt, outputTokens: out }) as ModelReply['usage'],
+        ...(o.requestId ? { requestId: o.requestId } : {}),
+      };
+    },
+  };
+}
 
 /** Tools over an in-memory folder; every action is recorded. `run` answers with `answer` (default: exit 0). */
 export function recordingTools(answer: (argv: string[]) => Partial<ToolRunResult> = () => ({})) {

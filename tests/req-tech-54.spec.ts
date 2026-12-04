@@ -59,4 +59,16 @@ describe('REQ-TECH-54 the timeline schema and its validator', () => {
     expect(validateTimelineText(JSON.stringify([hook, body(), cta]), bounds).valid).toBe(true);
     expect(validateTimelineText('Sure! Here is your timeline', bounds)).toEqual({ valid: false, reasons: ['The timeline is not valid JSON.'] });
   });
+  it('P6 (phase 3): the total is added in whole microseconds, so lengths that add up to exactly a bound are not refused by floating-point error, and the message prints the exact total', () => {
+    const b = { minSeconds: 15, maxSeconds: 60 };
+    const beats = (a: number, m: number, z: number) => [{ ...hook, seconds: a }, body(m), { ...cta, seconds: z }];
+    expect(0.1 + 59.7 + 0.2).toBeGreaterThan(60); // what a float sum gives
+    expect(validateTimeline(beats(0.1, 59.7, 0.2), b).valid).toBe(true);
+    expect(validateTimeline(beats(0.1, 13.2, 1.7), b).valid).toBe(true);
+    expect(validateTimeline(beats(0.1, 59.7, 0.200001), b).valid).toBe(false); // a microsecond over is over
+    expect(reasonsOf(beats(0.1, 59.7, 0.3), b).join(' ')).toMatch(/runs 60\.1 seconds, longer than the 60 second maximum/);
+    expect(validateTimeline(beats(0.1, 13.2, 1.699999), b).valid).toBe(false); // a microsecond under is under
+    // fractional bounds from configuration are compared in microseconds too
+    expect(validateTimeline(beats(0.1, 0.2, 0.3), { minSeconds: 0.6, maxSeconds: 0.6 }).valid).toBe(true);
+  });
 });

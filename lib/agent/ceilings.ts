@@ -5,9 +5,12 @@
 //   AGENT_<STAGE>_MAX_ROUNDS and AGENT_<STAGE>_MAX_TOKENS, STAGE in TIMELINE, SCENE_CODE, CHECK, SCREEN
 //   AGENT_MODEL (the model key in the price table; claude-haiku-5-5-long-prompt reserves Haiku at its long tier)
 //   AGENT_TOOL_TIMEOUT_MS (the most one tool command in the job's container may run)
+//   AGENT_COUNT_MARGIN_PPM, AGENT_COUNT_MARGIN_TOKENS (how far the provider's token count may be low; ./prices.ts)
 import { worstCaseLlmCostMicros } from '../ledger';
 import { worstCaseForPricing } from './budget';
-import { highestRateMicrosPerMTok, loadPriceTable, stagePricing, type ModelPrices, type PriceEntry, type StagePricing } from './prices';
+import {
+  DEFAULT_COUNT_MARGIN, highestRateMicrosPerMTok, loadPriceTable, stagePricing, type CountMargin, type ModelPrices, type PriceEntry, type StagePricing,
+} from './prices';
 import { assertValidCeilings, type AgentStage, type Ceilings } from './runner';
 
 /** PLACEHOLDER defaults, not decided. */
@@ -28,13 +31,15 @@ export interface AgentConfig {
   prices: Record<string, PriceEntry>;
   /** The most one tool command in the job's container may run (the tools clamp every command to it). */
   toolTimeoutMs?: number;
+  /** How far the provider's token count may be under the billed prompt. Absent: DEFAULT_COUNT_MARGIN (./prices.ts). */
+  countMargin?: CountMargin;
 }
 
-function whole(env: Record<string, string | undefined>, name: string): number | undefined {
+function whole(env: Record<string, string | undefined>, name: string, least = 1): number | undefined {
   const raw = env[name];
   if (raw === undefined || raw === '') return undefined;
-  if (!/^\d+$/.test(raw.trim()) || Number(raw) < 1 || !Number.isSafeInteger(Number(raw))) {
-    throw new Error(`${name} must be a whole number of at least 1, got "${raw}"`);
+  if (!/^\d+$/.test(raw.trim()) || Number(raw) < least || !Number.isSafeInteger(Number(raw))) {
+    throw new Error(`${name} must be a whole number of at least ${least}, got "${raw}"`);
   }
   return Number(raw.trim());
 }
@@ -53,6 +58,10 @@ export function loadAgentConfig(env: Record<string, string | undefined> = proces
     ceilings,
     prices: loadPriceTable(env),
     toolTimeoutMs: whole(env, 'AGENT_TOOL_TIMEOUT_MS') ?? PLACEHOLDER_TOOL_TIMEOUT_MS,
+    countMargin: {
+      ppm: whole(env, 'AGENT_COUNT_MARGIN_PPM', 0) ?? DEFAULT_COUNT_MARGIN.ppm,
+      tokens: whole(env, 'AGENT_COUNT_MARGIN_TOKENS', 0) ?? DEFAULT_COUNT_MARGIN.tokens,
+    },
   };
 }
 
@@ -74,7 +83,7 @@ export function worstCaseAgentStageCostMicros(ceilings: Ceilings, prices: ModelP
 /** The model, its tiers and limits for a stage of a configured agent (what a run is given as `pricing`). */
 export function pricingForStage(stage: AgentStage, config: AgentConfig = loadAgentConfig(), ceilings: Ceilings = config.ceilings[stage]): StagePricing {
   assertValidCeilings(ceilings);
-  return stagePricing(config.model, ceilings.maxTokens, config.prices);
+  return stagePricing(config.model, ceilings.maxTokens, config.prices, config.countMargin ?? DEFAULT_COUNT_MARGIN);
 }
 
 /**

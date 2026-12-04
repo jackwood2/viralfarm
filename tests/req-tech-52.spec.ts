@@ -12,10 +12,10 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  ScriptedRunner, assertBoundableRequest, containerTools, loadAgentConfig, localFolderTools, mirroredTools, pricingForStage,
+  RunBudget, ScriptedRunner, assertBoundableRequest, containerTools, gatedModelCall, loadAgentConfig, localFolderTools, mirroredTools, pricingForStage,
   type AgentRunner, type CallRecord, type PaidCallIntent, type RunRequest, type Script, type UsageReport,
 } from '../lib/agent';
-import { memoryContainer, recordingTools } from './helpers/agent-fakes';
+import { P, fakeModelClient, memoryContainer, recordingTools } from './helpers/agent-fakes';
 
 const base = (workDir: string, over: Partial<RunRequest> = {}): RunRequest => ({
   stage: 'scene_code',
@@ -97,8 +97,11 @@ describe('REQ-TECH-52 the runner interface and its scripted stand-in', () => {
       await runner.run(base(dir));
       expect(await readFile(join(dir, 'scene.js'), 'utf8')).toBe('draw()');
       expect(await readFile(join(dir, 'notes', 'a.txt'), 'utf8')).toBe('hi');
+      // a name outside the work folder is refused; the run ends in a failure (phase-3 P4: reported, not thrown)
       const escape = new ScriptedRunner({ rounds: [{ ...round, writes: { '../outside.txt': 'x' } }], outcome: { kind: 'result', output: '' } });
-      await expect(escape.run(base(dir))).rejects.toThrow(/outside the work folder/);
+      const end = await escape.run(base(dir));
+      expect(end.outcome).toMatchObject({ kind: 'failure', cause: 'error', message: expect.stringMatching(/outside the work folder/) });
+      expect(end.calls).toHaveLength(1); // the round's call was made and is still reported
     }));
 
   it('is handed the stage, folder, guide and ceilings it was given', () =>
@@ -249,13 +252,13 @@ describe('REQ-TECH-52 what a real runner is given and must report', () => {
       const script: Script = { rounds: [{ usage: { outputTokens: 10 }, writes: { 'one.txt': '1' } }, { usage: { outputTokens: 10 }, writes: { 'two.txt': '2' } }, { usage: { outputTokens: 10 } }], outcome: { kind: 'result', output: 'done' } };
       const first = await new ScriptedRunner(script).run(base(dir, { ceilings: { maxRounds: 1, maxTokens: 100_000 } }));
       expect(first.outcome).toEqual({ kind: 'ceiling_reached', ceiling: 'rounds' });
-      expect(first.resume).toEqual({ runner: 'scripted', version: 1, data: { roundsPlayed: 1 } });
+      expect(first.resume).toEqual({ runner: 'scripted', version: 2, data: { roundsPlayed: 1, stage: 'scene_code', model: 'claude-sonnet-5-5' } });
       const again = new ScriptedRunner(script);
       const second = await again.run(base(dir, { resume: JSON.parse(JSON.stringify(first.resume)) }));
       expect(second.outcome).toEqual({ kind: 'result', output: 'done' });
       expect(second.usage.rounds).toBe(2);
       expect(again.sent).toHaveLength(2);
-      expect(second.resume).toEqual({ runner: 'scripted', version: 1, data: { roundsPlayed: 3 } });
+      expect(second.resume).toEqual({ runner: 'scripted', version: 2, data: { roundsPlayed: 3, stage: 'scene_code', model: 'claude-sonnet-5-5' } });
     }));
 
   it('asks the control plane before every paid call, with the call\'s worst case, and obeys a no: the call is not sent', () =>
@@ -294,5 +297,76 @@ describe('REQ-TECH-52 what a real runner is given and must report', () => {
       ['a cache of another length', { ...ok, messages: [{ role: 'user', content: [{ type: 'text', text: 'x', cache: '24h' }] }] }],
     ];
     for (const [what, req] of bad) expect(() => assertBoundableRequest(req), what).toThrow(TypeError);
+  });
+});
+
+describe('REQ-TECH-52 phase-3 fixes: errors are outcomes, resume state is checked, a frame can be shown', () => {
+  it('P4: a counting call that fails, a control plane that throws, a callback that throws: each ends the run in a failure, never a rejection', () =>
+    withDir(async (dir) => {
+      const script: Script = { rounds: [{ usage: { inputTokens: 10, outputTokens: 10 } }], outcome: { kind: 'result', output: '' } };
+      const a = await new ScriptedRunner(script, { countTokens: () => { throw new Error('count_tokens: 529 overloaded'); } }).run(base(dir));
+      expect(a.outcome).toMatchObject({ kind: 'failure', cause: 'error', message: expect.stringMatching(/529 overloaded/) });
+      expect(a.calls).toEqual([]);
+      const b = await new ScriptedRunner(script).run(base(dir, { beforePaidCall: () => { throw new Error('ledger down'); } }));
+      expect(b.outcome).toMatchObject({ kind: 'failure', cause: 'error', message: expect.stringMatching(/ledger down/) });
+      const c = await new ScriptedRunner(script).run(base(dir, { onCall: () => { throw new Error('log full'); } }));
+      expect(c.outcome).toMatchObject({ kind: 'failure', cause: 'error', message: expect.stringMatching(/log full/) });
+      expect(c.calls).toHaveLength(1); // the call was made and billed: still reported
+      const d = await new ScriptedRunner(script).run(base(dir, { onUsage: () => { throw new Error('usage sink'); } }));
+      expect(d.outcome).toMatchObject({ kind: 'failure', cause: 'error' });
+    }));
+
+  it('P5: resume state is checked before it is trusted: another runner, another version, another stage or model, or a roundsPlayed that is not a whole number within the script ends the run as invalid_resume with no call', () =>
+    withDir(async (dir) => {
+      const script: Script = { rounds: [{ usage: { outputTokens: 10 } }, { usage: { outputTokens: 10 } }], outcome: { kind: 'result', output: 'done' } };
+      const good = { runner: 'scripted', version: 2, data: { roundsPlayed: 1, stage: 'scene_code', model: 'claude-sonnet-5-5' } };
+      const bad: unknown[] = [
+        { ...good, runner: 'claude' }, { ...good, version: 1 }, { runner: 'scripted', version: 1, data: { roundsPlayed: 1 } },
+        { ...good, data: { ...good.data, stage: 'check' } }, { ...good, data: { ...good.data, model: 'claude-opus-5-5' } },
+        ...[99, 3, -1, 1.5, 'NaN', '1', null, Number.NaN].map((roundsPlayed) => ({ ...good, data: { ...good.data, roundsPlayed } })),
+        { ...good, data: { ...good.data, extra: 1 } }, { ...good, data: null }, { ...good, data: [1] }, { runner: 'scripted', version: 2 }, 'state', null,
+      ];
+      for (const resume of bad) {
+        const r = new ScriptedRunner(script);
+        const end = await r.run(base(dir, { resume: resume as RunRequest['resume'] }));
+        expect(end.outcome, JSON.stringify(resume)).toMatchObject({ kind: 'failure', cause: 'invalid_resume' });
+        expect(r.sent).toHaveLength(0);
+      }
+      const ok = new ScriptedRunner(script);
+      expect((await ok.run(base(dir, { resume: good as RunRequest['resume'] }))).outcome).toEqual({ kind: 'result', output: 'done' });
+      expect(ok.sent).toHaveLength(1);
+      // all rounds already played is valid: nothing to redo
+      const all = new ScriptedRunner(script);
+      expect((await all.run(base(dir, { resume: { ...good, data: { ...good.data, roundsPlayed: 2 } } }))).outcome).toEqual({ kind: 'result', output: 'done' });
+      expect(all.sent).toHaveLength(0);
+    }));
+
+  it('I1: a user message may carry a base64 image (counted by the token count, so inside the bound); a url or file source, another media type, data that is not base64 or an image from the assistant is refused', async () => {
+    const png = Buffer.from('89504e470d0a1a0a', 'hex').toString('base64');
+    const img = { type: 'image', source: { type: 'base64', mediaType: 'image/png', data: png } };
+    const req = { model: 'claude-sonnet-5-5', system: 's', messages: [{ role: 'user', content: [{ type: 'text', text: 'look' }, img] }], tools: [] };
+    expect(() => assertBoundableRequest(req)).not.toThrow();
+    expect(() => assertBoundableRequest({ ...req, messages: [{ role: 'user', content: [{ ...img, cache: '5m' }] }] })).not.toThrow();
+    for (const mediaType of ['image/jpeg', 'image/gif', 'image/webp']) expect(() => assertBoundableRequest({ ...req, messages: [{ role: 'user', content: [{ ...img, source: { ...img.source, mediaType } }] }] })).not.toThrow();
+    const bad: [string, unknown][] = [
+      ['a url source', { type: 'image', source: { type: 'url', url: 'https://example.com/a.png' } }],
+      ['a file source', { type: 'image', source: { type: 'file', fileId: 'file_1' } }],
+      ['another media type', { ...img, source: { ...img.source, mediaType: 'image/svg+xml' } }],
+      ['data that is not base64', { ...img, source: { ...img.source, data: 'not base64!' } }],
+      ['empty data', { ...img, source: { ...img.source, data: '' } }],
+      ['an extra field on the source', { ...img, source: { ...img.source, url: 'x' } }],
+      ['an extra field on the block', { ...img, title: 'x' }],
+      ['a document block', { type: 'document', source: { type: 'base64', mediaType: 'application/pdf', data: png } }],
+    ];
+    for (const [what, block] of bad) expect(() => assertBoundableRequest({ ...req, messages: [{ role: 'user', content: [block] }] }), what).toThrow(TypeError);
+    expect(() => assertBoundableRequest({ ...req, messages: [{ role: 'assistant', content: [img] }] }), 'from the assistant').toThrow(TypeError);
+    // the gate hands the image to the counting call, so its tokens are in the count the bound rests on
+    const pricing = pricingForStage('check', loadAgentConfig({}), { maxRounds: 1, maxTokens: 10_000 });
+    const budget = new RunBudget({ stage: 'check', ceilings: { maxRounds: 1, maxTokens: 10_000 }, pricing });
+    const client = fakeModelClient({ prompt: P(1_600), want: 5 });
+    const r = await gatedModelCall(budget, client, req as never);
+    expect(r.ok).toBe(true);
+    expect(client.counted[0].messages[0].content[1]).toEqual(img);
+    expect(client.sent[0].messages[0].content[1]).toEqual(img);
   });
 });

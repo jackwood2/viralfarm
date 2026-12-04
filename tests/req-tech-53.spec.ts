@@ -15,9 +15,10 @@ import { createLedgerTestDb, makeCreator, seeded, type LedgerTestDb } from './he
 import { reserve, creditsFromMicros } from '../lib/ledger';
 import {
   AGENT_STAGES, HAIKU_5_5_SHORT_PROMPT_MAX_TOKENS, MODEL_LIMITS_FROM_EVIDENCE, PRICE_TABLE_FROM_EVIDENCE, PROMPT_TIERS_FROM_EVIDENCE,
-  ScriptedRunner, loadAgentConfig, loadPriceTable, pricingForStage, promptTokensOf, totalTokens, worstCaseAgentStageCostMicros,
-  worstCaseForStage, type AgentStage, type CallUsage, type Ceilings, type ModelPrices, type PaidCallIntent, type ScriptedCall, type ScriptedRound,
+  DEFAULT_COUNT_MARGIN, RunBudget, ScriptedRunner, callsCostMicros, gatedModelCall, inflatedCount, loadAgentConfig, loadPriceTable,
+  pricingForStage, promptTokensOf, totalTokens, worstCaseAgentStageCostMicros, worstCaseForStage, type AgentStage, type CallUsage, type Ceilings, type ModelPrices, type PaidCallIntent, type ScriptedCall, type ScriptedRound,
 } from '../lib/agent';
+import { P, fakeModelClient, textRequest } from './helpers/agent-fakes';
 
 let t: LedgerTestDb;
 beforeAll(async () => (t = await createLedgerTestDb('tech53')));
@@ -215,13 +216,13 @@ const ceil6 = (x: bigint) => Number((x + 999_999n) / 1_000_000n);
 describe('REQ-TECH-53 the worst case is an upper bound for every sequence the stand-in can play', () => {
   const MODELS = [...Object.keys(PRICE_TABLE_FROM_EVIDENCE)];
 
-  it('3,000 seeded random runs: many-call rounds, every token kind, every model and tier, ceilings around the long-prompt line, random reservations and control-plane refusals', async () => {
+  it('3,000 seeded random runs: many-call rounds (a third of them sent all at once), every token kind, every model and tier, ceilings around the long-prompt line, random reservations and control-plane refusals', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'vf-agent-'));
     try {
       const rand = seeded(5353);
       const int = (lo: number, hi: number) => lo + Math.floor(rand() * (hi - lo + 1));
       const pick = <T,>(xs: readonly T[]) => xs[int(0, xs.length - 1)];
-      const seen = { tokens: 0, rounds: 0, result: 0, refused: 0, longTier: 0, clampedAtModelLimit: 0 };
+      const seen = { tokens: 0, rounds: 0, result: 0, refused: 0, longTier: 0, clampedAtModelLimit: 0, parallel: 0 };
       let maxRatio = 0;
       for (let i = 0; i < 3000; i++) {
         const model = pick(MODELS);
@@ -237,7 +238,9 @@ describe('REQ-TECH-53 the worst case is an upper bound for every sequence the st
           const k = () => (rand() < 0.4 ? 0 : int(0, mag));
           return { inputTokens: k(), cacheReadTokens: k(), cacheWrite5mTokens: k(), cacheWrite1hTokens: k(), outputTokens: int(0, rand() < 0.1 ? 200_000 : mag) };
         };
-        const rounds: ScriptedRound[] = Array.from({ length: int(0, 15) }, () => ({ calls: Array.from({ length: int(1, 4) }, call) }));
+        // about a third of the rounds send their calls all at once (phase-3 P1: concurrent calls through one budget)
+        const rounds: ScriptedRound[] = Array.from({ length: int(0, 15) }, () => ({ calls: Array.from({ length: int(1, 4) }, call), parallel: rand() < 0.3 }));
+        if (rounds.some((r) => r.parallel && (r.calls?.length ?? 0) > 1)) seen.parallel++;
         const asked: PaidCallIntent[] = [];
         const refuseAt = rand() < 0.05 ? int(0, 5) : -1;
         const runner = new ScriptedRunner({ rounds, outcome: { kind: 'result', output: '' } });
@@ -282,6 +285,7 @@ describe('REQ-TECH-53 the worst case is an upper bound for every sequence the st
       expect(seen.refused).toBeGreaterThan(20);
       expect(seen.longTier).toBeGreaterThan(50);
       expect(seen.clampedAtModelLimit).toBeGreaterThan(20);
+      expect(seen.parallel).toBeGreaterThan(1_000);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -357,5 +361,214 @@ describe('REQ-TECH-53 the worst case is an upper bound for every sequence the st
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Phase-3 fixes (docs/verification/agent-phase3-2026-12-04.md, P1, P2, P3, I3, I4): straight on the gate
+// ---------------------------------------------------------------------------------------------------------------
+
+function gateBudget(model: string, ceilings: Ceilings, extra: Partial<ConstructorParameters<typeof RunBudget>[0]> = {}, env: Record<string, string> = {}) {
+  const config = loadAgentConfig({ AGENT_MODEL: model, ...env });
+  const pricing = pricingForStage('scene_code', config, ceilings);
+  config.ceilings.scene_code = ceilings;
+  return { budget: new RunBudget({ stage: 'scene_code', ceilings, pricing, ...extra }), pricing, worst: worstCaseForStage('scene_code', config) };
+}
+
+describe('REQ-TECH-53 the gate holds under concurrency, an estimated count and an unreadable reply', () => {
+  it('P1: calls made at the same time through one budget are admitted one against the other: the first takes its worst case before the second is checked', async () => {
+    const { budget, worst } = gateBudget('claude-sonnet-5-5', { maxRounds: 5, maxTokens: 10_000 });
+    const c = fakeModelClient({ prompt: P(1_000), delayMs: 20 });
+    const [a, b] = await Promise.all([gatedModelCall(budget, c, textRequest('claude-sonnet-5-5')), gatedModelCall(budget, c, textRequest('claude-sonnet-5-5'))]);
+    expect(a.ok).toBe(true);
+    expect(b).toEqual({ ok: false, outcome: { kind: 'ceiling_reached', ceiling: 'tokens' } });
+    expect(c.sent.map((s) => s.maxOutputTokens)).toEqual([9_000]);
+    expect(budget.tokensUsed).toBeLessThanOrEqual(10_000);
+    expect(budget.spentMicros).toBeLessThanOrEqual(worst);
+    // a call waiting on the control plane holds its share too; a refused one gives it back
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const asked: number[] = [];
+    const big = gateBudget('claude-sonnet-5-5', { maxRounds: 5, maxTokens: 20_000 }, {
+      beforePaidCall: async (i) => { asked.push(i.maxOutputTokens); if (asked.length === 1) { await gate; return { ok: false, reason: 'no' }; } return { ok: true }; },
+    });
+    const c2 = fakeModelClient({ prompt: P(1_000), want: 10 });
+    const first = gatedModelCall(big.budget, c2, textRequest('claude-sonnet-5-5'));
+    await new Promise((r) => setTimeout(r, 5));
+    const second = await gatedModelCall(big.budget, c2, textRequest('claude-sonnet-5-5'));
+    expect(second).toEqual({ ok: false, outcome: { kind: 'ceiling_reached', ceiling: 'tokens' } }); // 19,000 held by the first
+    release();
+    expect((await first).ok).toBe(false);
+    const third = await gatedModelCall(big.budget, c2, textRequest('claude-sonnet-5-5'));
+    expect(third.ok).toBe(true);
+    expect(asked).toEqual([19_000, 19_000]);
+  });
+
+  it('P1: 500 seeded runs of calls fanned out at once, with random delays, counts and refusals: tokens never pass the ceiling, cost never passes the worst case', async () => {
+    const rand = seeded(5355);
+    const int = (lo: number, hi: number) => lo + Math.floor(rand() * (hi - lo + 1));
+    const MODELS = Object.keys(PRICE_TABLE_FROM_EVIDENCE);
+    let refusedByHold = 0;
+    for (let i = 0; i < 500; i++) {
+      const model = MODELS[int(0, MODELS.length - 1)];
+      const ceilings = { maxRounds: 3, maxTokens: int(1, 2) === 1 ? int(1_000, 50_000) : int(90_000, 400_000) };
+      const { budget, worst, pricing } = gateBudget(model, ceilings, { beforePaidCall: async () => { await new Promise((r) => setTimeout(r, int(0, 2))); return rand() < 0.05 ? { ok: false, reason: 'no' } : { ok: true }; } });
+      const calls = Array.from({ length: int(2, 6) }, () => {
+        const prompt = P(int(0, 30_000), { cacheReadTokens: int(0, 30_000), cacheWrite1hTokens: int(0, 10_000) });
+        return gatedModelCall(budget, fakeModelClient({ prompt, delayMs: int(0, 3), want: int(0, 60_000) }), textRequest(pricing.apiModel));
+      });
+      const results = await Promise.all(calls);
+      refusedByHold += results.filter((r) => !r.ok && r.outcome.kind === 'ceiling_reached').length;
+      expect(budget.tokensUsed, `run ${i}`).toBeLessThanOrEqual(ceilings.maxTokens);
+      expect(budget.spentMicros, `run ${i} ${model}`).toBeLessThanOrEqual(worst);
+      expect(callsCostMicros(budget.calls)).toBe(budget.spentMicros);
+    }
+    expect(refusedByHold).toBeGreaterThan(50);
+  }, 60_000);
+
+  it('P2: the count is an estimate, so the tier is chosen from the count plus a margin (default 2%): a prompt counted just under the Haiku line, in a stage reserved at the short tier, is not sent', async () => {
+    expect(DEFAULT_COUNT_MARGIN).toEqual({ ppm: 20_000, tokens: 0 });
+    expect(inflatedCount(99_999, DEFAULT_COUNT_MARGIN)).toBe(101_999);
+    expect(inflatedCount(0, DEFAULT_COUNT_MARGIN)).toBe(0);
+    expect(inflatedCount(1, { ppm: 20_000, tokens: 5 })).toBe(7);
+    const { budget, worst } = gateBudget('claude-haiku-5-5', { maxRounds: 1, maxTokens: 100_000 });
+    const c = fakeModelClient({ prompt: P(100_001), count: (t) => t - 2 });
+    const r = await gatedModelCall(budget, c, textRequest('claude-haiku-5-5'));
+    expect(r).toEqual({ ok: false, outcome: { kind: 'ceiling_reached', ceiling: 'tokens' } });
+    expect(c.sent).toHaveLength(0);
+    expect(budget.spentMicros).toBeLessThanOrEqual(worst);
+  });
+
+  it('P2: a prompt whose count plus the margin crosses into a dearer tier is checked at that tier, and billed at the tier of the prompt the provider reports', async () => {
+    const intents: PaidCallIntent[] = [];
+    const { budget } = gateBudget('claude-haiku-5-5', { maxRounds: 1, maxTokens: 300_000 }, { beforePaidCall: (i) => { intents.push(i); return { ok: true }; } });
+    const r = await gatedModelCall(budget, fakeModelClient({ prompt: P(99_000), want: 10 }), textRequest('claude-haiku-5-5'));
+    expect(intents[0]).toMatchObject({ priceKey: 'claude-haiku-5-5-long-prompt', promptTokens: 99_000, promptBoundTokens: 100_980 });
+    // checked at the long tier's dearest prompt rate ($1, a 1-hour write) and output rate ($2.50)
+    expect(intents[0].worstCaseMicros).toBe(Math.ceil(99_000 * 1 + intents[0].maxOutputTokens * 2.5));
+    expect(r.ok && r.record.priceKey).toBe('claude-haiku-5-5');
+    expect(r.ok && r.record.exactCost).toBe(String(99_000 * 100_000 + 10 * 500_000));
+  });
+
+  it('P2: the margin is configuration (AGENT_COUNT_MARGIN_PPM, AGENT_COUNT_MARGIN_TOKENS); with none, the old behaviour comes back', async () => {
+    const cfg = loadAgentConfig({ AGENT_COUNT_MARGIN_PPM: '50000', AGENT_COUNT_MARGIN_TOKENS: '16' });
+    expect(cfg.countMargin).toEqual({ ppm: 50_000, tokens: 16 });
+    expect(pricingForStage('timeline', cfg).countMargin).toEqual({ ppm: 50_000, tokens: 16 });
+    expect(pricingForStage('timeline', loadAgentConfig({})).countMargin).toEqual(DEFAULT_COUNT_MARGIN);
+    expect(() => loadAgentConfig({ AGENT_COUNT_MARGIN_PPM: '-1' })).toThrow(/AGENT_COUNT_MARGIN_PPM/);
+    expect(() => loadAgentConfig({ AGENT_COUNT_MARGIN_TOKENS: '0.5' })).toThrow(/AGENT_COUNT_MARGIN_TOKENS/);
+    const none = gateBudget('claude-haiku-5-5', { maxRounds: 1, maxTokens: 100_000 }, {}, { AGENT_COUNT_MARGIN_PPM: '0' });
+    const c = fakeModelClient({ prompt: P(99_000), want: 1 });
+    expect((await gatedModelCall(none.budget, c, textRequest('claude-haiku-5-5'))).ok).toBe(true);
+  });
+
+  it('P2: where the margin is too wide for the slack the reservation has (here 200% on Sonnet), the output limit is cut by the margin too, so the bound still holds', async () => {
+    const { budget, worst } = gateBudget('claude-sonnet-5-5', { maxRounds: 1, maxTokens: 10_000 }, {}, { AGENT_COUNT_MARGIN_PPM: '2000000' });
+    const c = fakeModelClient({ prompt: P(3_000), count: () => 1_000 }); // billed 3x the count
+    const r = await gatedModelCall(budget, c, textRequest('claude-sonnet-5-5'));
+    expect(c.sent[0].maxOutputTokens).toBe(7_000); // 10,000 - 3,000 (the count with its margin)
+    expect(r).toMatchObject({ ok: false, outcome: { cause: 'count_mismatch' } });
+    expect(budget.tokensUsed).toBeLessThanOrEqual(10_000);
+    expect(budget.spentMicros).toBeLessThanOrEqual(worst);
+  });
+
+  it('P2: 1,000 seeded runs with counts BELOW the truth by up to the margin: the cost never passes the worst case; the tokens pass the ceiling by at most the under-count of the call that ends the run', async () => {
+    const rand = seeded(5356);
+    const int = (lo: number, hi: number) => lo + Math.floor(rand() * (hi - lo + 1));
+    const MODELS = Object.keys(PRICE_TABLE_FROM_EVIDENCE);
+    let mismatches = 0;
+    for (let i = 0; i < 1_000; i++) {
+      const model = MODELS[int(0, MODELS.length - 1)];
+      const ceilings = { maxRounds: 1, maxTokens: [() => int(1, 5_000), () => int(95_000, 105_000), () => int(100_000, 300_000)][int(0, 2)]() };
+      const { budget, worst, pricing } = gateBudget(model, ceilings);
+      let under = 0;
+      for (let k = 0; k < int(1, 6); k++) {
+        const truth = P(int(0, 60_000), { cacheReadTokens: int(0, 40_000), cacheWrite1hTokens: int(0, 20_000) });
+        const total = promptTokensOf({ ...truth, outputTokens: 0 });
+        // the count is low by up to the default 2% of the count: truth <= count x 1.02
+        const count = Math.ceil(total / 1.02) + (rand() < 0.3 ? int(0, 50) : 0);
+        const r = await gatedModelCall(budget, fakeModelClient({ prompt: truth, count: () => Math.min(count, total + 10), want: int(0, 200_000) }), textRequest(pricing.apiModel));
+        if (!r.ok) { if (r.outcome.kind === 'failure' && r.outcome.cause === 'count_mismatch') { mismatches++; under = Math.max(0, total - Math.min(count, total + 10)); } break; }
+      }
+      expect(budget.spentMicros, `run ${i} ${model} ${ceilings.maxTokens}`).toBeLessThanOrEqual(worst);
+      expect(budget.tokensUsed, `run ${i}`).toBeLessThanOrEqual(ceilings.maxTokens + under);
+    }
+    expect(mismatches).toBeGreaterThan(100);
+  }, 60_000);
+
+  it('P2: after a count mismatch the budget admits no further call', async () => {
+    const { budget } = gateBudget('claude-sonnet-5-5', { maxRounds: 1, maxTokens: 100_000 });
+    const r1 = await gatedModelCall(budget, fakeModelClient({ prompt: P(1_000), count: () => 900, want: 1 }), textRequest('claude-sonnet-5-5'));
+    expect(r1).toMatchObject({ ok: false, outcome: { cause: 'count_mismatch' } });
+    const c = fakeModelClient({ prompt: P(10) });
+    const r2 = await gatedModelCall(budget, c, textRequest('claude-sonnet-5-5'));
+    expect(r2).toMatchObject({ ok: false, outcome: { cause: 'count_mismatch' } });
+    expect(c.sent).toHaveLength(0);
+  });
+
+  it('P3: a usage with null cache fields is read as 0; writes with no duration split are priced at the dearest write rate; an unreadable usage records the call at its worst case and is a failure, never thrown', async () => {
+    const a = gateBudget('claude-sonnet-5-5', { maxRounds: 1, maxTokens: 10_000 });
+    const r1 = await gatedModelCall(a.budget, fakeModelClient({ prompt: P(1_000), usage: { inputTokens: 1_000, outputTokens: 10, cacheReadTokens: null, cacheWrite5mTokens: null, cacheWrite1hTokens: undefined } }), textRequest('claude-sonnet-5-5'));
+    expect(r1.ok).toBe(true);
+    expect(a.budget.calls[0].usage).toEqual({ inputTokens: 1_000, outputTokens: 10, cacheReadTokens: 0, cacheWrite5mTokens: 0, cacheWrite1hTokens: 0 });
+    const b = gateBudget('claude-sonnet-5-5', { maxRounds: 1, maxTokens: 10_000 });
+    const r2 = await gatedModelCall(b.budget, fakeModelClient({ prompt: P(600, { cacheWrite1hTokens: 400 }), usage: { inputTokens: 600, outputTokens: 10, cacheReadTokens: 0, cacheWrite5mTokens: null, cacheWrite1hTokens: null, cacheWriteUnsplitTokens: 400 } }), textRequest('claude-sonnet-5-5'));
+    expect(r2.ok).toBe(true);
+    expect(b.budget.calls[0].usage).toMatchObject({ cacheWrite5mTokens: 0, cacheWrite1hTokens: 400 });
+    expect(b.budget.calls[0].exactCost).toBe(String(600 * 2_000_000 + 400 * 4_000_000 + 10 * 10_000_000));
+    for (const junk of [{ inputTokens: null, outputTokens: 10 }, { inputTokens: 1_000 }, { inputTokens: 1_000, outputTokens: -1 }, { inputTokens: 1_000, outputTokens: 1.5 }, { inputTokens: '1000', outputTokens: 1 }, null, 'usage']) {
+      const c = gateBudget('claude-sonnet-5-5', { maxRounds: 1, maxTokens: 10_000 });
+      const client = fakeModelClient({ prompt: P(1_000), usage: junk });
+      const r = await gatedModelCall(c.budget, client, textRequest('claude-sonnet-5-5'));
+      expect(r, JSON.stringify(junk)).toMatchObject({ ok: false, outcome: { kind: 'failure', cause: 'error' } });
+      expect(c.budget.calls).toHaveLength(1);
+      expect(c.budget.calls[0].usage).toBeNull();
+      expect(c.budget.calls[0].costMicros).toBe(1_000 * 4 + 9_000 * 10);
+      expect(c.budget.tokensUsed).toBe(10_000);
+    }
+  });
+
+  it('P4: a failing count, a count that is not a whole number and a control plane that throws are failures, never thrown; nothing is sent or recorded and the held share is given back', async () => {
+    const { budget } = gateBudget('claude-sonnet-5-5', { maxRounds: 1, maxTokens: 10_000 });
+    for (const client of [fakeModelClient({ prompt: P(10), countError: new Error('count_tokens: 529 overloaded') }), fakeModelClient({ prompt: P(10), count: () => 1.5 }), fakeModelClient({ prompt: P(10), count: () => Number.NaN })]) {
+      const r = await gatedModelCall(budget, client, textRequest('claude-sonnet-5-5'));
+      expect(r).toMatchObject({ ok: false, outcome: { kind: 'failure', cause: 'error' } });
+      expect(client.sent).toHaveLength(0);
+    }
+    const t = gateBudget('claude-sonnet-5-5', { maxRounds: 1, maxTokens: 10_000 }, { beforePaidCall: () => { throw new Error('ledger down'); } });
+    const c = fakeModelClient({ prompt: P(10) });
+    const r = await gatedModelCall(t.budget, c, textRequest('claude-sonnet-5-5'));
+    expect(r).toMatchObject({ ok: false, outcome: { kind: 'failure', cause: 'error', message: expect.stringMatching(/ledger down/) } });
+    expect(c.sent).toHaveLength(0);
+    expect(budget.calls).toHaveLength(0);
+    expect(t.budget.tokensLeft).toBe(10_000);
+  });
+
+  it('I3: the gate enforces the round ceiling: a call with no round begun opens one, and once the ceiling is reached no call is admitted, whether or not the runner asked', async () => {
+    const { budget } = gateBudget('claude-sonnet-5-5', { maxRounds: 2, maxTokens: 100_000 });
+    const c = fakeModelClient({ prompt: P(10), want: 1 });
+    expect((await gatedModelCall(budget, c, textRequest('claude-sonnet-5-5'))).ok).toBe(true); // round 1, opened by the gate
+    expect((await gatedModelCall(budget, c, textRequest('claude-sonnet-5-5'))).ok).toBe(true); // still round 1
+    budget.endRound();
+    expect((await gatedModelCall(budget, c, textRequest('claude-sonnet-5-5'))).ok).toBe(true); // round 2
+    budget.endRound();
+    expect(budget.beginRound()).toEqual({ kind: 'ceiling_reached', ceiling: 'rounds' });
+    // a runner that ignores that answer and calls anyway
+    expect(await gatedModelCall(budget, c, textRequest('claude-sonnet-5-5'))).toEqual({ ok: false, outcome: { kind: 'ceiling_reached', ceiling: 'rounds' } });
+    expect(c.sent).toHaveLength(3);
+    expect(budget.usage.rounds).toBe(2);
+    expect(budget.calls.map((x) => x.round)).toEqual([1, 1, 2]);
+  });
+
+  it('I4: every call record carries the provider\'s request id, from the reply or from the error', async () => {
+    const { budget } = gateBudget('claude-sonnet-5-5', { maxRounds: 1, maxTokens: 100_000 });
+    const r = await gatedModelCall(budget, fakeModelClient({ prompt: P(10), want: 1, requestId: 'req_011abc' }), textRequest('claude-sonnet-5-5'));
+    expect(r.ok && r.record.providerRequestId).toBe('req_011abc');
+    const err = Object.assign(new Error('socket hang up'), { requestId: 'req_022def' });
+    await gatedModelCall(budget, fakeModelClient({ prompt: P(10), sendError: err }), textRequest('claude-sonnet-5-5'));
+    expect(budget.calls[1]).toMatchObject({ usage: null, providerRequestId: 'req_022def' });
+    const fresh = gateBudget('claude-sonnet-5-5', { maxRounds: 1, maxTokens: 100_000 }).budget; // the unknown call above used all it was allowed
+    await gatedModelCall(fresh, fakeModelClient({ prompt: P(10), sendError: new Error('no id') }), textRequest('claude-sonnet-5-5'));
+    expect(fresh.calls[0].providerRequestId).toBeNull();
   });
 });

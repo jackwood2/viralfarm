@@ -158,6 +158,50 @@ export const MODEL_LIMITS_FROM_EVIDENCE: Readonly<Record<string, ModelLimits>> =
   'claude-haiku-5-5': LIMITS_1_2,
 };
 
+// ---------------------------------------------------------------------------------------------
+// The count is an estimate (phase-3 verification, P2)
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * How much larger than the provider's token count a billed prompt is assumed it can be. The token-counting page
+ * (platform.claude.com/docs/en/build-with-claude/token-counting, as quoted in
+ * docs/verification/agent-phase3-2026-12-04.md, read 2026-12-04): "The token count is an **estimate**. In some cases,
+ * the actual number of input tokens used when creating a message might differ by a small amount." No figure is given
+ * and none has been measured (no key exists), so the margin is configuration.
+ *
+ *   bound(count) = ceil(count x (1,000,000 + ppm) / 1,000,000) + tokens
+ *
+ * PLACEHOLDER default: 2% and no fixed tokens (AGENT_COUNT_MARGIN_PPM, AGENT_COUNT_MARGIN_TOKENS). Why 2%: "a small
+ * amount" read generously; what it costs is small, because the margin decides only the price tier a call is checked
+ * at (and, where the reservation has no slack for it, the output limit; see ./budget.ts): a Haiku 5.5 stage whose
+ * ceiling is at most 100,000 tokens cannot send a prompt counted above 98,039, and one with a larger ceiling checks
+ * prompts counted from 98,040 at the long-prompt price. Why no fixed tokens: a fixed part on a small prompt is a
+ * large fraction of it and would cut the output limit of every small call (./budget.ts, the slack check). It must be
+ * replaced by a measured figure (count against billed prompt over real calls, images included) before the bound is
+ * relied on: it is a third-party fact without an evidence row.
+ */
+export interface CountMargin {
+  /** Parts per million of the count. */
+  ppm: number;
+  /** Fixed tokens added after the proportional part. */
+  tokens: number;
+}
+
+export const DEFAULT_COUNT_MARGIN: Readonly<CountMargin> = Object.freeze({ ppm: 20_000, tokens: 0 });
+
+export function assertValidCountMargin(m: CountMargin): void {
+  for (const [k, v] of Object.entries(m)) {
+    if (!Number.isSafeInteger(v) || v < 0) throw new RangeError(`count margin ${k} must be a whole number of at least 0; got ${v}`);
+  }
+}
+
+/** The largest prompt a count may stand for, with the margin: ceil(count x (1 + ppm / 10^6)) + tokens. Integer arithmetic. */
+export function inflatedCount(count: number, m: CountMargin = DEFAULT_COUNT_MARGIN): number {
+  const n = (BigInt(count) * BigInt(1_000_000 + m.ppm) + 999_999n) / 1_000_000n + BigInt(m.tokens);
+  if (n > BigInt(Number.MAX_SAFE_INTEGER)) throw new RangeError('a token count is past a safe integer');
+  return Number(n);
+}
+
 /**
  * What a run is told about the money side of its model (REQ-TECH-52, 53): which model it calls, every tier that
  * model can be billed at, and the tiers a prompt within the stage's token ceiling can reach.
@@ -177,6 +221,8 @@ export interface StagePricing {
   /** Evidence 1.2; null for a model the evidence has no row for (then only the token ceiling limits a call). */
   maxOutputTokensPerCall: number | null;
   contextWindowTokens: number | null;
+  /** How far the provider's count may be under the billed prompt (./budget.ts). Absent: DEFAULT_COUNT_MARGIN. */
+  countMargin?: CountMargin;
 }
 
 /**
@@ -189,7 +235,8 @@ export interface StagePricing {
  * would enter the dearer tier" (the token ceiling refuses it); the rest of the time the reservation covers it.
  * Configuring AGENT_MODEL=claude-haiku-5-5-long-prompt reserves at the long tier whatever the ceiling.
  */
-export function stagePricing(configuredModel: string, maxTokens: number, table: Record<string, PriceEntry>): StagePricing {
+export function stagePricing(configuredModel: string, maxTokens: number, table: Record<string, PriceEntry>, countMargin: CountMargin = DEFAULT_COUNT_MARGIN): StagePricing {
+  assertValidCountMargin(countMargin);
   const apiModel = apiModelOf(configuredModel);
   const listed = PROMPT_TIERS_FROM_EVIDENCE[apiModel] ?? [{ priceKey: apiModel, maxPromptTokens: null }];
   const tiers = listed.map((t) => {
@@ -213,6 +260,7 @@ export function stagePricing(configuredModel: string, maxTokens: number, table: 
     forcedTier,
     maxOutputTokensPerCall: limits?.maxOutputTokens ?? null,
     contextWindowTokens: limits?.contextWindowTokens ?? null,
+    countMargin: { ...countMargin },
   };
 }
 
