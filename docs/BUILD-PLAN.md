@@ -91,8 +91,12 @@ late in the night; `git log` and `docs/verification/` are the record.
 | 17 | Web app skeleton (Next.js): the routes and a plain page to exercise them | Implementer | todo |
 | 18 | A hosted implementation of `lib/host`'s interface | Implementer | blocked on `A4` |
 | 19 | `docs/DEPLOYMENT.md` and `HANDOFF.md` kept current | Orchestrator | running |
-| 20 | Fix rounds from the three phase-3 reports: the agent gate (`lib/agent`); the ledger, jobs and ops; the pipeline and render (the only one using Docker containers) | Implementer | running |
-| 21 | Fourth-phase verification of task 20's fixes | Verifier | todo |
+| 20 | Fix rounds from the three phase-3 reports: the agent gate (`lib/agent`); the ledger, jobs and ops; the pipeline and render (the only one using Docker containers) | Implementer | done |
+| 21 | Fourth-phase verification of task 20's fixes | Verifier | done for ledger, jobs, ops, agent (28 of 35 rows pass); **incomplete for pipeline and render** (stopped by a memory shortage; `docs/verification/pipeline-render-phase4-2026-12-04.md` lists what was not run). `RTM.md`: 46 passing, 12 failing, 64 planned |
+| 22 | Fix round: phase-4 low faults in ledger, jobs, ops, agent; provider costs that survive a worker crash (`DECISIONS-PENDING` 66) | Implementer | running |
+| 23 | Fix round: sampled time-only check as the default (`DECISIONS-PENDING` 65); subject check on every draft frame; the unrun phase-4 tests. One Docker-using agent at a time: the development machine runs out of memory otherwise | Implementer | running |
+| 24 | Wire task 22's in-flight cost rows into `lib/pipeline` | Implementer | todo, after 22 and 23 |
+| 25 | Modal host adapter (`DECISIONS-PENDING` 63; `docs/DEPLOYMENT.md`, "Getting the workers onto Modal") | Implementer | todo; needs Node 22 and Yesh's Modal account to run |
 
 Not started, and why: `REQ-TECH-01` (waits on `A2`), `REQ-TECH-06` (waits on `A3`), the account,
 channel, caption and posting requirements (`REQ-PROD-01`–`03`, `06`, `07`, `09`–`16`, `25`–`41`),
