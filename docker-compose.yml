@@ -1,0 +1,13 @@
+# Local services for tests. The database is plain Postgres 17; Supabase (REQ-TECH-10) is Postgres,
+# and the SQL in supabase/migrations/ is what gets applied to it.
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: viralfarm
+      POSTGRES_PASSWORD: viralfarm_local_only
+      POSTGRES_DB: viralfarm_test
+    ports:
+      - "54329:5432"
+    tmpfs:
+      - /var/lib/postgresql/data

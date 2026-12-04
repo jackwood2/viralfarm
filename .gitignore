@@ -5,3 +5,14 @@ node_modules/
 dist/
 build/
 *.log
+
+# local
+.DS_Store
+coverage/
+out/
+tmp/
+*.mp4
+*.wav
+!engine/**/fixtures/*.wav
+!tests/fixtures/*.wav
+.vercel/

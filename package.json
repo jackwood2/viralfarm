@@ -1,0 +1,28 @@
+{
+  "name": "viralfarm",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "check:rtm": "node tools/check-rtm.js",
+    "db:up": "docker compose up -d db && node tools/wait-for-db.mjs",
+    "db:down": "docker compose down -v",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.43",
+    "@types/pg": "^8.23.1",
+    "tsx": "^4.23.15",
+    "typescript": "^5.9.3",
+    "vitest": "^2.1.9"
+  },
+  "dependencies": {
+    "pg": "^8.23.1",
+    "playwright-core": "^1.63.0",
+    "three": "^0.186.1",
+    "zod": "^4.6.7"
+  }
+}
