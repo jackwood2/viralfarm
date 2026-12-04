@@ -20,7 +20,7 @@ import {
 } from '../lib/credits';
 import { createScheduler, creditsTasks, loadCreditsTaskConfig, health } from '../lib/ops';
 import { createProject } from '../lib/projects';
-import { ScreeningCharger, screeningRunId } from '../lib/screening';
+import { screeningRunId } from '../lib/screening';
 
 let t: LedgerTestDb;
 beforeAll(async () => {
@@ -371,11 +371,13 @@ describe('credits fourth pass: a purchase past its expiry (C3-2 as fixed; REQ-MO
     expect({ deficit: parts.deficitMicroCredits, balance: parts.balanceMicroCredits, lot: parts.purchases.find((l) => l.purchaseEntryId === lot)?.remaining }).toEqual({ deficit: 0, balance: 0, lot: 0 });
   });
 
-  it('RISK: the credit_balances view, which a creator\'s own client reads, is a plain sum: it shows a purchase past its expiry until the sweep writes the expiry (at most an interval of expire_due_purchases, 5 minutes by default; for ever if the sweep is not running), while every check already leaves it out', async () => {
+  // Rewritten in the fix-rounds pass: this was a RISK (the view a plain sum, showing the lot until the sweep); fe411a6
+  // made the view leave the lot out at read time (credits_read.due_unexpired), as the fourth report asked.
+  it('the credit_balances view, which a creator\'s own client reads, leaves out a purchase past its expiry before the sweep writes the expiry, as every check does (the fourth pass\'s RISK, closed in fe411a6)', async () => {
     const { creatorId, userId } = await newCreator(t.pool);
     await boughtAt(creatorId, 100 * CREDIT, new Date(Date.now() - 400 * DAY), 12);
     const seen = () => asRole(t, 'authenticated', async (c) => Number((await c.query(`select micro_credits from credit_balances where creator_id = $1`, [creatorId])).rows[0]?.micro_credits ?? 0), userId);
-    expect({ view: await seen(), balance: await balance(t.pool, creatorId, { env: env() }) }).toEqual({ view: 100 * CREDIT, balance: 0 });
+    expect({ view: await seen(), balance: await balance(t.pool, creatorId, { env: env() }) }).toEqual({ view: 0, balance: 0 });
     await expireDuePurchases(t.pool, {}, { env: env() });
     expect(await seen()).toBe(0);
   });
@@ -525,37 +527,58 @@ describe('credits fourth pass: large histories (timings)', () => {
 });
 
 // ---------------------------------------------------------------------------------------------------------------
-describe('credits fourth pass: the screener\'s calls (lib/screening\'s ScreeningCharger, the charger lib/screening\'s tests put on the gateway)', () => {
+// Rewritten in the fix-rounds pass (docs/verification/fix-rounds-2026-12-04.md): 99ebcac removed lib/screening's
+// ScreeningCharger and its table on purpose; the screener's run credential now carries kind 'screening' and lib/credits'
+// CreditsCharger records and charges it. These tests attack that path: the two FAULTs above it (C4-1, C4-2) asked that a
+// screening call abandoned with its measured cost end up charged exactly once, and that an open one be raised.
+describe('credits: the screener\'s calls on lib/credits\' charger, kind screening (C4-1 and C4-2 as fixed in 99ebcac)', () => {
   async function screeningCall() {
     const { creatorId } = await newCreator(t.pool);
     await buy(creatorId, 100 * CREDIT);
     const { projectId } = await createProject(t.pool, { creatorId });
-    const charger = new ScreeningCharger(t.pool, new CreditsCharger(t.pool, { env: env() }), { env: env() });
+    const charger = new CreditsCharger(t.pool, { env: env() });
     const callId = randomUUID();
-    await charger.openCall({ callId, creatorId, projectId, runId: screeningRunId(randomUUID(), 1), model: 'claude-haiku-5-5' });
+    await charger.openCall({ callId, creatorId, projectId, runId: screeningRunId(randomUUID(), 1), model: 'claude-haiku-5-5', kind: 'screening' });
     return { creatorId, projectId, callId, charger };
   }
 
-  it('FAULT (medium): a screening call abandoned with its measured cost (the deduction failed every retry) is never charged: the charge-pending sweep reads only credit_model_calls, the gateway\'s late closeCall (from memory or its spill file) is sent to the agent\'s charger and refused not_found, which the gateway takes as settled and drops, and the screening table allows no hand settlement (REQ-PROD-58 "including the screening of each thing the creator sends"; C3-1 again, on the path lib/screening uses)', async () => {
-    const { creatorId, callId, charger } = await screeningCall();
-    await charger.abandonCall({ callId, reason: 'the deduction failed every retry', measured: { costUsdMicros: 3_000, usage: USAGE as never, providerRequestId: 'req_s', confirmed: true } });
-    await chargePendingModelCalls(t.pool, { env: env() });
-    const lateSameProcess = await charger.closeCall({ callId, costUsdMicros: 3_000, usage: USAGE as never, providerRequestId: 'req_s', confirmed: true }).then(() => 'ok', (e) => e.code ?? String(e));
-    const restarted = new ScreeningCharger(t.pool, new CreditsCharger(t.pool, { env: env() }), { env: env() });
-    const afterRestart = await restarted.closeCall({ callId, costUsdMicros: 3_000, usage: USAGE as never, providerRequestId: 'req_s', confirmed: true }).then(() => 'ok', (e) => e.code ?? String(e));
-    const byHand = await t.pool.query(`update project_screening_calls set outcome = 'charged', cost_usd_micros = 3000 where call_id = $1`, [callId]).then(() => 'ok', (e) => e.code);
-    expect({ lateSameProcess, afterRestart, byHand }).toEqual({ lateSameProcess: 'not_found', afterRestart: 'not_found', byHand: '42501' });
-    expect(await balance(t.pool, creatorId, { env: env() })).toBe(94 * CREDIT);
+  it('a screening call abandoned with its measured cost is charged exactly once, as screening and naming its project, whichever of two sweeps, a late closeCall from a restarted charger and a hand settlement at the same cost lands first; nothing else succeeds', async () => {
+    for (let round = 0; round < 5; round++) {
+      const { creatorId, projectId, callId, charger } = await screeningCall();
+      await charger.abandonCall({ callId, reason: 'the deduction failed every retry', measured: { costUsdMicros: 3_000, usage: USAGE as never, providerRequestId: 'req_s', confirmed: true } });
+      const restarted = new CreditsCharger(t.pool, { env: env() });
+      const work: (() => Promise<unknown>)[] = [
+        () => chargePendingModelCalls(t.pool, { env: env() }),
+        () => chargePendingModelCalls(t.pool, { env: env() }),
+        () => restarted.closeCall({ callId, costUsdMicros: 3_000, usage: USAGE as never, providerRequestId: 'req_s', confirmed: true }),
+        () => settleModelCallByHand(t.pool, { callId, costUsdMicros: 3_000, settledBy: 'ops', reason: 'measured cost on the record' }, { env: env() }),
+      ];
+      const results = await allAtOnce(work.length, async (i, ready) => { await ready; return work[i]().then(() => 'ok', (e: { code?: string }) => e?.code ?? String(e)); });
+      expect(results.filter((r) => r !== 'ok' && r !== 'already_settled')).toEqual([]);
+      const rows = (await t.pool.query(`select kind, project_id, micro_credits::bigint::text as m, provider_cost_usd_micros::bigint::text as usd from credit_entries where idempotency_key = $1`, [`model_call:${callId}`])).rows;
+      expect(rows).toEqual([{ kind: 'screening', project_id: projectId, m: String(-expectedMicroCredits(3_000, COVERS)), usd: '3000' }]);
+      expect(await balance(t.pool, creatorId, { env: env() })).toBe(100 * CREDIT - expectedMicroCredits(3_000, COVERS));
+      expect(['charged_late', 'charged_by_hand']).toContain((await modelCall(t.pool, callId))?.outcome);
+      // a second late close at another cost is refused, nothing more taken
+      const again = await restarted.closeCall({ callId, costUsdMicros: 9_000, usage: USAGE as never, providerRequestId: 'req_s', confirmed: true }).then(() => 'ok', (e: { code?: string }) => e?.code ?? String(e));
+      expect(again).not.toBe('ok');
+      expect(await balance(t.pool, creatorId, { env: env() })).toBe(100 * CREDIT - expectedMicroCredits(3_000, COVERS));
+    }
   });
 
-  it('FAULT (low): a screening call left open (the gateway killed between the reply and the charge, or its settlement given up) is never raised: raiseOpenModelCalls and the health report read only credit_model_calls (REQ-TECH-70 "stays on record as open and unconfirmed and is raised to the team"); and a settlement replayed after a restart is dropped as not_found', async () => {
-    const { callId } = await screeningCall();
-    const restarted = new ScreeningCharger(t.pool, new CreditsCharger(t.pool, { env: env() }), { env: env() });
-    const replay = await restarted.closeCall({ callId, costUsdMicros: 3_000, usage: USAGE as never, providerRequestId: 'req_s', confirmed: true }).then(() => 'ok', (e) => e.code ?? String(e));
-    const raised = await raiseOpenModelCalls(t.pool, { now: new Date(Date.now() + 3 * 3_600_000), env: env() });
-    const alerts = await t.pool.query(`select count(*)::int as n from alerts where detail::text like '%' || $1 || '%'`, [callId]);
-    const { rows } = await t.pool.query(`select outcome from project_screening_calls where call_id = $1`, [callId]);
-    expect({ replay, outcome: rows[0].outcome, raised: raised.some((a) => a.callId === callId) || alerts.rows[0].n > 0 })
-      .toEqual({ replay: 'ok', outcome: 'charged', raised: true });
+  it('a screening call left open (the gateway killed between the reply and the charge) is raised by raiseOpenModelCalls once it is older than OPEN_MODEL_CALL_ALERT_MINUTES, and counted stale by the health report; a settlement replayed after a restart charges it once as screening', async () => {
+    const { creatorId, projectId, callId } = await screeningCall();
+    const later = new Date(Date.now() + 3 * 3_600_000);
+    const raised = await raiseOpenModelCalls(t.pool, { now: later, env: env() });
+    const alerts = (await t.pool.query(`select count(*)::int as n from alerts where detail::text like '%' || $1 || '%'`, [callId])).rows[0].n;
+    expect(raised.some((a) => a.callId === callId) || alerts > 0).toBe(true);
+    const h = await health(t.pool, { now: later });
+    expect(h.providerCalls.modelCalls.staleOpen).toBeGreaterThanOrEqual(1);
+    const restarted = new CreditsCharger(t.pool, { env: env() });
+    await restarted.closeCall({ callId, costUsdMicros: 3_000, usage: USAGE as never, providerRequestId: 'req_s', confirmed: true });
+    await restarted.closeCall({ callId, costUsdMicros: 3_000, usage: USAGE as never, providerRequestId: 'req_s', confirmed: true });
+    const rows = (await t.pool.query(`select kind, project_id from credit_entries where idempotency_key = $1`, [`model_call:${callId}`])).rows;
+    expect(rows).toEqual([{ kind: 'screening', project_id: projectId }]);
+    expect(await balance(t.pool, creatorId, { env: env() })).toBe(100 * CREDIT - expectedMicroCredits(3_000, COVERS));
   });
 });

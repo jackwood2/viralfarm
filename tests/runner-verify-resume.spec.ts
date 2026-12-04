@@ -75,7 +75,8 @@ describe('runner-verify: resuming from the record', () => {
     expect(t2.outcome).toEqual({ kind: 'question', text: 'resumed fine' });
   });
 
-  it('FAULT (medium) a record that loads but that the CLI cannot read (entries not in its format, e.g. after a CLI upgrade): the turn ends "failed" ("No conversation found"), not resume_failed, so lib/projects never starts the new conversation with the recap and every retry fails the same way (REQ-TECH-75)', async () => {
+  // Retitled in the fix-rounds pass (assertions unchanged): R1, closed in 99ebcac (was FAULT (medium)).
+  it('a record that loads but that the CLI cannot read (entries not in its format, e.g. after a CLI upgrade) ends resume_failed with nothing sent, so lib/projects starts the new conversation with the recap (REQ-TECH-75; R1, closed in 99ebcac)', async () => {
     h.model.push({ tools: [{ name: 'ask_creator', input: { question: 'q1' } }] });
     const t1 = await turn(h, { kind: 'idea', text: 'garbage record', wants: 'video' });
     const k = key('project-1', t1.sessionId);

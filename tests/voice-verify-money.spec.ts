@@ -66,39 +66,51 @@ const charged = async (creatorId: string) => 100 * CREDIT - (await balance(t.poo
 const priceOf = (chars: number) => expectedMicroCredits(chars * PER_CHAR, COVERS);
 
 describe('lib/voice: what ElevenLabs billed against what the creator was charged', () => {
-  it('FAULT (medium): ElevenLabs answers 200 with alignment null (documented as nullable): each try is billed, the creator is charged once, and after the last try the charge is RETURNED', async () => {
+  // Rewritten in the fix-rounds pass (was FAULT (medium) V1): since 99ebcac a 200 with audio is kept and never retried.
+  it('ElevenLabs answers 200 with alignment null (documented as nullable) and no normalized alignment: the take is kept, not retried; its words are estimated and every one marked est; one generation billed and exactly that charged (V1, closed in 99ebcac)', async () => {
     const { f, billed } = billingFetch();
     const s = await setup(100, f);
     const text = 'Hello there, world.';
     el.plans.push({ kind: 'speak', alignment: null }, { kind: 'speak', alignment: null }, { kind: 'speak', alignment: null });
     const r = await s.tool.speak(s.req(text));
-    expect(r).toMatchObject({ ok: false, refused: 'failed', costMicroCredits: 0 });
-    expect(billed).toEqual([19, 19, 19]);                // three generations ElevenLabs reported a cost for
-    // ViralFarm absorbs no provider cost (REQ-PROD-58): what ElevenLabs billed must be on the creator's balance.
-    expect(await charged(s.creatorId)).toBeGreaterThanOrEqual(priceOf(billed.reduce((a, b) => a + b, 0)));
+    expect(r).toMatchObject({ ok: true, wordsEstimated: true });
+    expect(billed).toEqual([19]);                        // one generation, not three
+    // ViralFarm absorbs no provider cost and the creator pays once (REQ-PROD-58): exactly what ElevenLabs billed.
+    expect(await charged(s.creatorId)).toBe(priceOf(19));
+    expect(r.costMicroCredits).toBe(priceOf(19));
+    if (!r.ok) return;
+    const words = JSON.parse(fs.readFileSync(path.join(s.ws, r.words.path), 'utf8')) as { w: string; s: number; e: number; est?: boolean }[];
+    expect(words.map((w) => w.w)).toEqual(['Hello', 'there,', 'world.']);
+    expect(words.every((w) => w.est === true)).toBe(true);
+    el.plans.length = 0;
   });
 
-  it('FAULT (medium): one 200 lost to an unreadable alignment then a good one: ElevenLabs billed twice, the creator is charged once', async () => {
+  // Rewritten in the fix-rounds pass (was FAULT (medium) V1, second case).
+  it('a 200 with a malformed alignment is kept, not retried: one generation billed, exactly that charged, words estimated (V1, closed in 99ebcac)', async () => {
     const { f, billed } = billingFetch();
     const s = await setup(100, f);
     const text = 'Two takes were made.';
     el.plans.push({ kind: 'speak', alignment: { characters: ['x'], character_start_times_seconds: [], character_end_times_seconds: [] } }, { kind: 'speak' });
     const r = await s.tool.speak(s.req(text));
-    expect(r.ok).toBe(true);
-    expect(billed.length).toBe(2);
-    expect(await charged(s.creatorId)).toBeGreaterThanOrEqual(priceOf(billed.reduce((a, b) => a + b, 0)));
+    expect(r).toMatchObject({ ok: true, wordsEstimated: true });
+    expect(billed.length).toBe(1);
+    expect(await charged(s.creatorId)).toBe(priceOf(billed[0]));
+    el.plans.length = 0;
   });
 
-  it('FAULT (medium): the reply is lost after ElevenLabs answered 200 (connection cut while reading): each lost reply is retried, and when all are lost the charge is returned', async () => {
+  it('the reply is lost after ElevenLabs answered 200 (connection cut while reading): each attempt that may have been billed keeps its charge and is raised voice_unconfirmed; nothing is returned (V2, closed in 99ebcac; was FAULT (medium))', async () => {
     const { f, billed } = billingFetch(async () => { throw new TypeError('fetch failed: other side closed'); });
     const s = await setup(100, f);
     const r = await s.tool.speak(s.req('The reply never arrives.'));
     expect(r).toMatchObject({ ok: false, refused: 'failed' });
     expect(billed.length).toBe(3);
-    expect(await charged(s.creatorId)).toBeGreaterThanOrEqual(priceOf(billed.reduce((a, b) => a + b, 0)));
+    expect(await charged(s.creatorId)).toBe(priceOf(billed.reduce((a, b) => a + b, 0)));
+    expect(r.costMicroCredits).toBe(await charged(s.creatorId));
+    await s.tool.alertsWritten(5_000);
+    expect((await alerts('voice_unconfirmed')).filter((d) => d.creatorId === s.creatorId).length).toBe(3);
   });
 
-  it('FAULT (medium): the turn is aborted while ElevenLabs is generating: the request was made and answered, yet the charge is returned', async () => {
+  it('the turn is aborted while ElevenLabs is generating: the request was made, so its charge stands (raised voice_unconfirmed) and no retry is made (V3, closed in 99ebcac; was FAULT (medium))', async () => {
     const ac = new AbortController();
     const { f, billed } = billingFetch(async (_res, _n, init) => new Promise<Response>((_, reject) => {
       const sig = init?.signal as AbortSignal;
@@ -112,7 +124,9 @@ describe('lib/voice: what ElevenLabs billed against what the creator was charged
     expect(await charged(s.creatorId)).toBeGreaterThanOrEqual(priceOf(billed[0]));
   });
 
-  it('RISK: no deadline on a request: a connection that never answers holds the tool (and the turn) until the turn is aborted, and the abort returns the charge', async () => {
+  // Rewritten in the fix-rounds pass: the abort no longer returns the charge (the request was sent: it may have been
+  // billed), by the rule 99ebcac built. Still no deadline.
+  it('RISK: no deadline on a request: a connection that never answers holds the tool (and the turn) until the turn is aborted; the abort then keeps the charge (the request was sent) and raises it voice_unconfirmed', async () => {
     const ac = new AbortController();
     let sent = 0;
     const f = (async (_u: unknown, i?: RequestInit) => { sent += 1; return new Promise<Response>((_, reject) => (i?.signal as AbortSignal).addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')))); }) as typeof fetch;
@@ -122,11 +136,13 @@ describe('lib/voice: what ElevenLabs billed against what the creator was charged
     expect(raced).toBe('still waiting');
     expect(sent).toBe(1);
     ac.abort();
-    expect(await p).toMatchObject({ ok: false, refused: 'failed', costMicroCredits: 0 });
-    expect(await charged(s.creatorId)).toBe(0);
+    expect(await p).toMatchObject({ ok: false, refused: 'failed', costMicroCredits: priceOf(15) });
+    expect(await charged(s.creatorId)).toBe(priceOf(15));
+    await s.tool.alertsWritten(5_000);
+    expect((await alerts('voice_unconfirmed')).filter((d) => d.creatorId === s.creatorId).length).toBe(1);
   });
 
-  it('FAULT (low): the price is per code point sent, not what ElevenLabs bills: the probe\'s sentence (53 code points, character-cost 42) is charged 53', async () => {
+  it('the probe\'s sentence (53 code points, character-cost 42) is charged 42: reconciled to what ElevenLabs reports (V6, closed in 99ebcac; was FAULT (low))', async () => {
     const text = 'Hello, world!  This is a short test: one, two, three.';
     expect([...text].length).toBe(53);
     el.plans.push({ kind: 'speak', headers: { 'character-cost': '42' } });
@@ -140,7 +156,7 @@ describe('lib/voice: what ElevenLabs billed against what the creator was charged
     expect(await charged(s.creatorId)).toBe(priceOf(42));
   });
 
-  it('FAULT (low): the database fails while a charge is being returned: the "voice_charge_not_returned" alert goes to the same database and is lost; the creator stays charged with no durable record', async () => {
+  it('the database fails while a charge is being returned: the "voice_charge_not_returned" alert is retried in the background and written once the database is back (V7, closed in 99ebcac for a process that lives; was FAULT (low))', async () => {
     let down = false;
     const proxy = new Proxy(t.pool, {
       get(target, p, recv) {
@@ -161,6 +177,7 @@ describe('lib/voice: what ElevenLabs billed against what the creator was charged
     expect(await charged(s.creatorId)).toBe(r.costMicroCredits);  // and it does: owed back to the creator
     expect(JSON.stringify(logs)).toMatch(/voice\.return_failed/);
     // lib/voice/README.md: "A charge that cannot be returned (the database is down) is alerted as voice_charge_not_returned"
+    expect(await s.tool.alertsWritten(5_000)).toBe(true);
     expect((await alerts('voice_charge_not_returned')).filter((d) => d.creatorId === s.creatorId).length).toBe(1);
   });
 });

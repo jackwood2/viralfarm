@@ -282,7 +282,9 @@ describe('gateway fourth pass: the spill file and replaySpill()', () => {
 
 // ---------------------------------------------------------------------------------------------------------------
 describe('gateway fourth pass: the client write deadline (clientStallMs)', () => {
-  it('RISK: clientStallMs does not fire while the provider is still streaming: a client that takes nothing is dropped only once the provider stops sending (or at clientBufferBytes), because the socket\'s bytesWritten, by which "progress" is measured, counts bytes still waiting in its own buffer. Here: deadline 0.5 s, a provider streaming 6 MB/s for 4 s, the client never reading: 21 MB held, dropped about 0.5 s after the provider\'s last byte; the call charged once', async () => {
+  // Rewritten in the fix-rounds pass (docs/verification/fix-rounds-2026-12-04.md): this was a RISK (the deadline did not
+  // fire while the provider streamed); fe411a6 measures progress as bytesWritten - writableLength, as the README now says.
+  it('clientStallMs fires while the provider is still streaming (the fourth pass\'s RISK, closed in fe411a6): deadline 0.5 s, a provider streaming about 6 MB/s for 4 s, the client never reading: dropped well before the provider\'s last byte, with far less held than the 21 MB the fourth pass saw; the reply still read to its end and the call charged once', async () => {
     const evs = sseEvents('claude-sonnet-5-5', SONNET_3000, 100);
     const filler = Buffer.from('event: ping\ndata: {"type": "ping"}\n\n'.repeat(1700)); // about 60 KB
     let providerDoneAt = 0;
@@ -310,13 +312,12 @@ describe('gateway fourth pass: the client write deadline (clientStallMs)', () =>
     while (Date.now() - start < 6000) { await sleep(250); samples.push({ at: Date.now() - start, held: g.stats().clientBufferedBytes, stalled: g.stats().stalledClients }); }
     await g.settled();
     try {
-      const beforeEnd = samples.filter((s) => s.at < 3800);
-      expect(beforeEnd.every((s) => s.stalled === 0)).toBe(true); // never dropped while the provider streams, though it took nothing for 3 s
-      expect(Math.max(...samples.map((s) => s.held))).toBeGreaterThan(10 * 2 ** 20);
-      expect(g.stats().stalledClients).toBe(1);
+      const seen = JSON.stringify({ providerDone: providerDoneAt - start, samples });
+      expect(g.stats().stalledClients, seen).toBe(1);
       const firstStalled = samples.find((s) => s.stalled === 1)!.at;
-      expect(firstStalled).toBeGreaterThanOrEqual(providerDoneAt - start);
-      expect(firstStalled - (providerDoneAt - start)).toBeLessThan(1500);
+      expect(firstStalled, seen).toBeLessThan(providerDoneAt - start - 1000); // dropped while the provider still streams
+      expect(firstStalled, seen).toBeLessThan(2500);
+      expect(Math.max(...samples.map((s) => s.held)), seen).toBeLessThan(10 * 2 ** 20);
       expect(charger.list().map((c) => [c.state, c.costUsdMicros])).toEqual([['closed', 3000]]);
     } finally {
       req.destroy();

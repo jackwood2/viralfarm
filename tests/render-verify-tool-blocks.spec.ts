@@ -50,7 +50,7 @@ describe('runInBlocks: blocks charged against the running time', () => {
     expect(out.blocks, `charged ${charged.join(',')} for ${out.runningMs} ms`).toBe(Math.ceil(out.runningMs / 10_000));
   });
 
-  it('FAULT (medium): the control plane stalled past several boundaries (the clock jumps 35 s in one step): a 33 s render with 10 s blocks is charged 2 blocks, not 4', async () => {
+  it('FAULT (low): the control plane stalled past several boundaries (the clock jumps 35 s in one step, an event loop blocked that long): a 33 s render with 10 s blocks is charged 2 blocks, not 4; the blocks missed while the loop was blocked are never charged when the render ends (REQ-PROD-58, REQ-PROD-61)', async () => {
     const clock = new FakeClock();
     const run = runInBlocks<Rendered>({ blockMs: 10_000, clock, charge: async () => ({ ok: true, microCredits: 1 }), start: () => fakeProcess(clock, 33_000, () => ({}) as Rendered)({} as RenderJob) });
     await settle();
@@ -61,20 +61,21 @@ describe('runInBlocks: blocks charged against the running time', () => {
     expect(out.blocks, `runningMs ${out.runningMs}`).toBe(Math.ceil(out.runningMs / 10_000));
   });
 
-  it('FAULT (low): a render that ended before a boundary but was noticed after the boundary\'s timer (a late event loop) is charged the next block; the README\'s "a render that ends exactly on a boundary is not charged the next block" does not hold either', async () => {
-    const one = async (runMs: number, stepMs: number) => {
-      const clock = new FakeClock();
-      const log: FakeProcessLog[] = [];
-      const run = runInBlocks<Rendered>({ blockMs: 10_000, clock, charge: async () => ({ ok: true, microCredits: 1 }), start: () => fakeProcess(clock, runMs, () => ({}) as Rendered, log)({} as RenderJob) });
-      await settle();
-      await clock.advance(stepMs, stepMs);
-      await clock.advance(30_000, 500);
-      const out = await run;
-      return { blocks: out.blocks, ranMs: log[0].endedAt! - log[0].started, runningMs: out.runningMs };
-    };
-    const late = await one(9_500, 10_500);    // ended at 9.5 s; the loop wakes at 10.5 s
-    const tie = await one(10_000, 10_000);    // ends exactly on the boundary
-    expect({ late: late.blocks, tie: tie.blocks }, JSON.stringify({ late, tie })).toEqual({ late: 1, tie: 1 });
+  // Judged and rewritten by the fix-rounds pass (fork R, docs/verification/fix-rounds-2026-12-04.md). As first written
+  // this was a FAULT (low) with two halves. The "late" half could not show what its title said: the fake process ends
+  // when the fake clock reaches it, so with one 10.5 s step it ENDED at 10.5 s (its own log: ranMs 10500) and two blocks
+  // were right. The tie half holds and is kept, as a RISK: the README's "a render that ends exactly on a boundary is not
+  // charged the next block" is false (the boundary's timer wins the race by microtask order), but an exact tie between a
+  // real process's exit and a millisecond timer does not happen on a real clock, and the cost is one block.
+  it('RISK: a render that ends exactly on a boundary IS charged the next block (the README says it is not): the boundary\'s wait settles before the render\'s end is seen; one block, at an exact tie only', async () => {
+    const clock = new FakeClock();
+    const log: FakeProcessLog[] = [];
+    const run = runInBlocks<Rendered>({ blockMs: 10_000, clock, charge: async () => ({ ok: true, microCredits: 1 }), start: () => fakeProcess(clock, 10_000, () => ({}) as Rendered, log)({} as RenderJob) });
+    await settle();
+    await clock.advance(10_000, 10_000);
+    await clock.advance(30_000, 500);
+    const out = await run;
+    expect({ blocks: out.blocks, ranMs: log[0].endedAt! - log[0].started }).toEqual({ blocks: 2, ranMs: 10_000 });
   });
 
   it('RISK: a 0-length render is charged one block (block 1 is paid before it starts); 1,000 blocks in a row are each charged once, in order, with no gap', async () => {
@@ -191,7 +192,7 @@ describe('the render tool on Postgres: what a slow or missing database does to t
     expect(n, `ran ${Math.round(ran)} ms, ${n} block(s) charged`).toBe(Math.ceil(ran / (B * 1000)));
   }, 30_000);
 
-  it('FAULT (medium): the database slow at a boundary, then the charge refused: the render ran 2 s past its paid block, not "one database round trip"', async () => {
+  it('FAULT (low): the database slow at a boundary, then the charge refused: the render ran 2 s past its paid block, for as long as the charge waited, not "one database round trip" (README); nothing bounds how long a block\'s charge may wait while the render runs on unpaid (REQ-PROD-58, REQ-PROD-61)', async () => {
     const creatorId = await creator(BLOCK_MICRO);   // exactly one block
     const log: { started: number; stoppedAt: number | null; endedAt: number | null }[] = [];
     let released: Promise<void> | null = null;

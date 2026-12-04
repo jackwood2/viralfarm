@@ -25,7 +25,7 @@ import { createGateway, type Gateway, type GatewayLogEntry } from '../lib/gatewa
 import { createProject, projectState, sendInput, LocalDirProjectStore, PostgresSessionRecordStore, ProjectWorker, type SendInput } from '../lib/projects';
 import { createSdkRunner, type RenderResult, type Renderer } from '../lib/runner';
 import { createRenderTools, type RenderInfo } from '../lib/render';
-import { GatewayScreener, ScreeningCharger } from '../lib/screening';
+import { GatewayScreener } from '../lib/screening';
 import { ElevenLabsVoice } from '../lib/voice';
 import { startUpstream, type Upstream } from './helpers/gateway';
 import { scriptModel, lastToolResults, type ScriptedModel } from './helpers/runner-upstream';
@@ -74,7 +74,7 @@ async function makeWorld(mode: 'sandbox' | 'local-gpu', label: string): Promise<
     ELEVENLABS_API_KEY: 'e2e-key', ELEVENLABS_BASE_URL: el.url, SCREEN_MODEL: MODEL,
   };
   const logs: GatewayLogEntry[] = [];
-  const gw = createGateway({ upstreamBaseUrl: up.url, providerApiKey: 'sk-ant-e2e-test-key', charger: new ScreeningCharger(t.pool, new CreditsCharger(t.pool, { env }), { env }), log: (e) => logs.push(e) });
+  const gw = createGateway({ upstreamBaseUrl: up.url, providerApiKey: 'sk-ant-e2e-test-key', charger: new CreditsCharger(t.pool, { env }), log: (e) => logs.push(e) });
   const gatewayUrl = (await gw.listen(0, '127.0.0.1')).url;
   const store = new LocalDirProjectStore(path.join(root, 'store'));
   const sessions = new PostgresSessionRecordStore(t.pool);

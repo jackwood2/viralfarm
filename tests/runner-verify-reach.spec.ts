@@ -348,7 +348,9 @@ describe('runner-verify: tool arguments', () => {
     expect(h.renderer.calls[0].beats).toHaveLength(100_000);
   });
 
-  it('FAULT (low) a refused write tells the model the absolute path of the workspace on the host (EISDIR, ENAMETOOLONG)', async () => {
+  // Retitled in the fix-rounds pass (assertions unchanged): R3, closed in 99ebcac (was FAULT (low)). The 300-character
+  // name is now refused by the film rule before the file system sees it; EISDIR still reaches fsError.
+  it('a refused write no longer tells the model the absolute path of the workspace on the host (R3, closed in 99ebcac; was FAULT (low))', async () => {
     fs.mkdirSync(path.join(h.workspace, 'film'), { recursive: true });
     const calls = [
       { name: 'write_file', input: { path: 'film', content: 'x' } },
@@ -366,40 +368,42 @@ describe('runner-verify: tool arguments', () => {
     expect(texts.filter((t) => t.includes(h.root)).map((t) => t.slice(0, 120))).toEqual([]);
   });
 
-  it('FAULT (low) the agent can make folders about 2,000 deep under film/; Node\'s recursive rmSync (lib/projects\' turn clean-up) then throws RangeError and the folder stays on the worker\'s disk', async () => {
+  // Rewritten in the fix-rounds pass: R2, closed in 99ebcac (was FAULT (low)). write_file asks the film rule first, which
+  // refuses folders deeper than lib/projects keeps (8), so nothing is made; lib/projects' clean-up no longer throws either.
+  it('the agent can no longer make folders deeper than lib/projects keeps under film/: a 2,100-deep write is refused with the rule and makes no folder; the workspace is removed cleanly (R2, closed in 99ebcac)', async () => {
     fs.mkdirSync(path.join(h.workspace, 'film'), { recursive: true });
-    // Each write makes the folders it needs; the first fails at PATH_MAX but leaves every folder it made.
+    let reply = '';
     h.model.push(
       { tools: [{ name: 'write_file', input: { path: `film/${'d/'.repeat(2100)}x.js`, content: 'x' } }] },
-      { tools: [{ name: 'ask_creator', input: { question: 'q' } }] },
+      (req) => { reply = lastToolResults(req)[0].text; return { tools: [{ name: 'ask_creator', input: { question: 'q' } }] }; },
     );
     const r = await turn(h, { kind: 'idea', text: 'x', wants: 'video' });
     expect(r.outcome.kind).toBe('question');
-    let depth = 0;
-    for (let d = path.join(h.workspace, 'film'); fs.existsSync(path.join(d, 'd')); d = path.join(d, 'd')) depth += 1;
+    expect(reply).toMatch(/^Not written: .*folders nested more than 8 deep/s);
+    expect(fs.existsSync(path.join(h.workspace, 'film', 'd'))).toBe(false);
     let threw: string | null = null;
     try { fs.rmSync(h.workspace, { recursive: true, force: true }); } catch (e) { threw = `${(e as Error).name}: ${(e as Error).message}`; }
-    // clean up for the harness whatever happened
-    execFileSync('find', [h.root, '-depth', '-delete']);
     fs.mkdirSync(path.join(h.root, 'scratch'), { recursive: true });
-    expect({ depth: depth > 8 ? 'deeper than lib/projects copies (8)' : depth, threw }).toEqual({ depth: 'deeper than lib/projects copies (8)', threw: null });
+    expect(threw).toBeNull();
   });
 });
 
 describe('runner-verify: paths', () => {
-  it('RISK case, unicode look-alikes, trailing dots and spaces, NUL, newlines: nothing lands outside film/, no media name is written', async () => {
+  // Rewritten in the fix-rounds pass: 99ebcac's film rule (plain ASCII names, kept extensions) now refuses at write time
+  // the fullwidth dots, the trailing dot and space and the newline that were written before (and then not kept).
+  it('case, unicode look-alikes, trailing dots and spaces, NUL, newlines: nothing lands outside film/, no media name is written, and a name the store would not keep is refused at write time', async () => {
     const calls = [
       { name: 'write_file', input: { path: 'Film/x.js', content: 'x' }, ok: false },
       { name: 'write_file', input: { path: 'FILM/x.js', content: 'x' }, ok: false },
       { name: 'write_file', input: { path: 'film\u2215..\u2215voice\u2215x.js', content: 'x' }, ok: false },  // division slash: one name, not under film/
-      { name: 'write_file', input: { path: 'film/\uff0e\uff0e/x.js', content: 'x' }, ok: true },              // fullwidth dots: a name
+      { name: 'write_file', input: { path: 'film/\uff0e\uff0e/x.js', content: 'x' }, ok: false },              // fullwidth dots: not a plain name
       { name: 'write_file', input: { path: 'film/x.js\u0000.txt', content: 'x' }, ok: false },
       { name: 'write_file', input: { path: 'film/x.MP4', content: 'x' }, ok: false },
-      { name: 'write_file', input: { path: 'film/x.mp4.', content: 'x' }, ok: true },
-      { name: 'write_file', input: { path: 'film/x.mp4 ', content: 'x' }, ok: true },
+      { name: 'write_file', input: { path: 'film/x.mp4.', content: 'x' }, ok: false },
+      { name: 'write_file', input: { path: 'film/x.mp4 ', content: 'x' }, ok: false },
       { name: 'write_file', input: { path: './film/./y.js', content: 'x' }, ok: true },
       { name: 'write_file', input: { path: 'film//z.js', content: 'x' }, ok: true },
-      { name: 'write_file', input: { path: 'film/a\nb.js', content: 'x' }, ok: true },
+      { name: 'write_file', input: { path: 'film/a\nb.js', content: 'x' }, ok: false },
       { name: 'write_file', input: { path: ' film/x.js', content: 'x' }, ok: false },
       { name: 'write_file', input: { path: 'film/../voice/narration.words.json', content: '[]' }, ok: false },
       { name: 'write_file', input: { path: 'c:/x.js', content: 'x' }, ok: false },

@@ -261,7 +261,8 @@ function postRaw(base: string, tok: string, body: Buffer, hold = false): Promise
 }
 
 describe('gateway fourth pass: large bodies, the event loop and memory (a gateway in its own process)', () => {
-  it('FAULT (low): eight request bodies of one creator sent at once, each 62 MiB of escaped quotes in one message (valid JSON, inside every bound), hold the gateway\'s event loop for seconds: another creator\'s stream, a ping every 20 ms, waits 2 to 4 s between two events (measured 2.4 and 4.0 s; one such body alone: about 0.9 s, a top-level object of 500,000 escaped keys about 1.3 s). Nothing bounds how many bodies are scanned and parsed at once (REQ-TECH-72 "passes a streamed reply through as it arrives")', async () => {
+  // Retitled in the fix-rounds pass: passes since fe411a6 (large bodies checked in worker threads); assertions unchanged.
+  it('G4-2, closed in fe411a6 (was FAULT (low)): eight request bodies of one creator sent at once, each 62 MiB of escaped quotes in one message (valid JSON, inside every bound), hold the gateway\'s event loop for seconds: another creator\'s stream, a ping every 20 ms, waits 2 to 4 s between two events (measured 2.4 and 4.0 s; one such body alone: about 0.9 s, a top-level object of 500,000 escaped keys about 1.3 s). Nothing bounds how many bodies are scanned and parsed at once (REQ-TECH-72 "passes a streamed reply through as it arrives")', async () => {
     const c = await startChild();
     try {
       const body = Buffer.from(`{"model":"claude-sonnet-5-5","max_tokens":5,"messages":[{"role":"user","content":"${'\\"'.repeat(31 * MiB)}"}]}`);
@@ -282,7 +283,9 @@ describe('gateway fourth pass: large bodies, the event loop and memory (a gatewa
     }
   }, 120_000);
 
-  it('FAULT (medium): request bodies still arriving are held in memory with no bound per creator or in all: 24 connections of one creator, each sending 63 MiB of a 64 MiB body and then waiting (Node lets a request take 5 minutes), take the gateway\'s resident memory up by about 1.5 GiB; at that rate about 30 such connections exhaust a 2 GiB container and the process is killed with every other creator\'s call in flight cut and left open, paid and not deducted (REQ-PROD-58; G3-1\'s harm by another road)', async () => {
+  // Retitled in the fix-rounds pass: passes since fe411a6 (bodies take their bytes from per-creator and total budgets
+  // before they are read); assertions unchanged.
+  it('G4-1, closed in fe411a6 (was FAULT (medium)): request bodies still arriving were held in memory with no bound per creator or in all: 24 connections of one creator, each sending 63 MiB of a 64 MiB body and then waiting (Node lets a request take 5 minutes), take the gateway\'s resident memory up by about 1.5 GiB; at that rate about 30 such connections exhaust a 2 GiB container and the process is killed with every other creator\'s call in flight cut and left open, paid and not deducted (REQ-PROD-58; G3-1\'s harm by another road)', async () => {
     const c = await startChild();
     try {
       const before = (await c.mem()).rssMiB;

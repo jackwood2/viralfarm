@@ -82,7 +82,8 @@ async function runOnce(expected: string) {
 }
 
 describe('pause between a paid render and its delivery', () => {
-  it('FAULT (medium): a final rendered and paid for, then a pause before delivery: after the resume the final is gone and must be rendered and paid for again', async () => {
+  // Rewritten in the fix-rounds pass (was FAULT (medium) P1): since 99ebcac an undelivered final is kept across the pause.
+  it('a final rendered and paid for, then a pause before delivery: after the resume the agent is told the final is back and delivers it without a second render; it is then the one video kept and the kept final is dropped (P1, closed in 99ebcac)', async () => {
     const { creatorId } = await creatorWithCredits(t.pool, 40);
     const { projectId } = await createProject(t.pool, { creatorId });
     expect(await send(projectId, creatorId, { kind: 'idea', text: 'A heron fishing at dusk', wants: 'video' })).toMatchObject({ ok: true });
@@ -101,20 +102,23 @@ describe('pause between a paid render and its delivery', () => {
 
     await purchaseCredits(t.pool, { creatorId, microCredits: 500 * CREDIT, hasPaidPlan: true, verified: true, idempotencyKey: `buy-${randomUUID()}` });
     expect(await send(projectId, creatorId, { kind: 'resume' })).toMatchObject({ ok: true });
-    let deliverReply = '';
+    const kept = (await t.pool.query(`select sha256, storage_key from project_files where project_id = $1 and kind = 'final_render' and deleted_at is null`, [projectId])).rows;
+    expect(kept).toHaveLength(1);
+    let told = '';
     model.push(
-      // the agent, told credits were added, delivers the final it already made and saw
-      tool('deliver_video', { summary: 'The heron at dusk.' }),
-      (req) => { deliverReply = lastToolResults(req)[0].text; return tool('render_final', { beats }); },
-      tool('deliver_video', { summary: 'The heron at dusk.' }),
+      // the agent, told credits were added and that its final is back, delivers it
+      (req) => { told = JSON.stringify(req.body.messages); return tool('deliver_video', { summary: 'The heron at dusk.' }); },
     );
     await runOnce('video');
-    // What happened (recorded for the report): the first deliver was refused because the paid final did not survive
-    // the pause (renders/ is discarded with the workspace at every turn's end, a pause included).
-    console.log(`[verify] deliver after resume answered: ${deliverReply.split('\n')[0]}`);
-    console.log(`[verify] renders charged for one delivered final: ${renderCharges}`);
-    // One final was asked for and delivered: it should be paid for once.
+    expect(model.remaining()).toBe(0);
+    expect(told).toContain('The final rendered before the pause is in renders/final.mp4');
+    // One final was asked for and delivered: it was paid for once.
     expect(renderCharges).toBe(1);
+    const files = (await t.pool.query(`select kind, sha256, storage_key, deleted_at, purged_at from project_files where project_id = $1 and kind in ('video', 'final_render') order by created_at`, [projectId])).rows;
+    const live = files.filter((f) => f.deleted_at === null);
+    expect(live.map((f) => [f.kind, f.sha256])).toEqual([['video', kept[0].sha256]]);
+    expect(await store.has(kept[0].storage_key)).toBe(false);   // the kept final's object is gone
+    expect(await store.list(`projects/${projectId}/renders`)).toEqual([]);
   }, 180_000);
 });
 

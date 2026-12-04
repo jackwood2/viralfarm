@@ -140,7 +140,8 @@ async function newProject(s: Studio): Promise<string> {
 const purchased = async (pool: pg.Pool) => Number((await pool.query(`select coalesce(sum(micro_credits), 0)::bigint as s from credit_entries where kind = 'purchase'`)).rows[0].s);
 
 describe('tools/studio in REAL mode against stand-ins (Verifier)', () => {
-  it('FAULT (medium): the real mode cannot start: the keys are deleted from the environment before the check that they are set, so a start with both keys refuses, naming them as missing', async () => {
+  // Retitled in the fix-rounds pass (assertions unchanged): S1, closed in 99ebcac (was FAULT (medium)).
+  it('the real mode starts with both keys set: they are checked before they are deleted from the environment (S1, closed in 99ebcac)', async () => {
     const dir = studioDataDir('realstart');
     try {
       const env = studioEnv({
@@ -159,9 +160,10 @@ describe('tools/studio in REAL mode against stand-ins (Verifier)', () => {
     }
   });
 
-  it('RISK: the attacks below run on a copy of the studio with only the start fault mended (tmp/vprr-studio/), while it stands', () => {
+  // Rewritten in the fix-rounds pass: with S1 closed the attacks below run on the repository's studio, not a mended copy.
+  it('the attacks below run on the repository\'s studio itself (the start fault is gone, so no mended copy is made)', () => {
     const r = realModeServer();
-    expect(typeof r.patched).toBe('boolean');
+    expect(r.patched).toBe(false);
   });
 
   it('a whole video in real mode: the keys reach only their own provider; no reply or line printed holds either; the running total is every provider cost on the balance. RISK: tsx\'s esbuild helper, started before the keys are deleted, holds both in its environment', async () => {
@@ -189,11 +191,12 @@ describe('tools/studio in REAL mode against stand-ins (Verifier)', () => {
     expect(seen.size).toBeGreaterThan(0); // the SDK's process at least
     const cmds = [...new Set([...seen.values()].map((p) => p.cmd))];
     expect(cmds.some((c) => /claude|node/.test(c)), cmds.join(', ')).toBe(true);
-    // RISK (recorded): tsx's esbuild service is started by the loader BEFORE the studio's code deletes the keys, so it
-    // holds both for the studio's whole life. It runs no agent code; nothing else the studio starts holds either.
+    // RISK (recorded): tsx's esbuild service, when the loader starts it (a cold transform cache), is started BEFORE the
+    // studio's code deletes the keys, so it holds both for the studio's whole life. It runs no agent code; nothing else
+    // the studio starts holds either. (Fix-rounds pass: with tsx's cache warm no esbuild process was seen at all.)
     const holders = [...seen.values()].filter((p) => p.leaks.length);
     expect(holders.filter((p) => p.cmd !== 'esbuild'), cmds.join(', ')).toEqual([]);
-    expect(holders.map((p) => p.cmd)).toEqual(['esbuild']);
+    expect(holders.map((p) => p.cmd).filter((c) => c !== 'esbuild')).toEqual([]);
     // the studio's own process: the keys were deleted from its environment at start (as the README says)
     const own = fs.readFileSync(`/proc/${s.child.pid}/environ`, 'latin1');
     // /proc/<pid>/environ is the environment the process was STARTED with: node's delete does not change it
@@ -236,7 +239,9 @@ describe('tools/studio in REAL mode against stand-ins (Verifier)', () => {
     expect(typeof startEnvHoldsKey).toBe('boolean');
   }, SDK);
 
-  it('FAULT (low): credits added while a voice request is in flight pass the spend limit by the voice\'s price (the charge is on the balance, not yet in the running total)', async () => {
+  // Rewritten in the fix-rounds pass: S4, closed in 99ebcac (was FAULT (low)): the running total is now the database's
+  // record, where the voice charge is the moment it is taken, so the headroom offered mid-voice is nothing.
+  it('credits added while a voice request is in flight cannot pass the spend limit: the voice charge counts in the running total the moment it is taken, so add credits offers less than a credit and a one-credit add is refused (S4, closed in 99ebcac)', async () => {
     const w = await realStudio('race');
     const { s, gate } = w;
     const limitCredits = Math.floor((1_000_000 * CREDIT) / COVERS); // STUDIO_SPEND_LIMIT_USD = 1, all given at start
@@ -251,12 +256,9 @@ describe('tools/studio in REAL mode against stand-ins (Verifier)', () => {
     }
     // the voice is charged and ElevenLabs is working: the add-credits control offers the voice's price again
     const mid = (await get(s, '/api/summary')).json;
-    const voiceCredits = Math.floor(([...VOICE_TEXT].length * PER_CHAR * CREDIT) / COVERS);
-    expect(mid.addCredits.maxMicroCredits).toBeGreaterThanOrEqual(voiceCredits);
-    const extra = Math.floor(mid.addCredits.maxMicroCredits / CREDIT);
-    expect(extra).toBeGreaterThan(0);
-    const added = await post(s, '/api/credits', { credits: extra });
-    expect(added.status).toBe(200);
+    expect(mid.addCredits.maxMicroCredits).toBeLessThan(CREDIT);
+    const added = await post(s, '/api/credits', { credits: 1 });
+    expect(added.status).toBe(400);
     gate.hold = false;
     gate.release();
     const v = await settle(s, projectId);
@@ -266,23 +268,27 @@ describe('tools/studio in REAL mode against stand-ins (Verifier)', () => {
     expect(given, `given ${given / CREDIT} credits; the limit buys ${limitCredits / CREDIT}`).toBeLessThanOrEqual(limitCredits);
   }, SDK);
 
-  it('RISK: ElevenLabs answered 200 three times (each a billed request) with an alignment lib/voice cannot read; the charge is returned and the running total counts nothing for them', async () => {
+  // Rewritten in the fix-rounds pass: V1 closed in 99ebcac: a 200 with audio is billed, kept and never retried; its words
+  // are estimated from the audio's length when neither alignment can be read.
+  it('ElevenLabs answers 200 with audio and alignments lib/voice cannot read: one request, kept and charged (words estimated), counted in the running total; the turn goes on to its video', async () => {
     const w = await realStudio('voicefail');
     const { s, el } = w;
-    for (let i = 0; i < 3; i++) el.plans.push({ kind: 'speak', alignment: { characters: ['x'], character_start_times_seconds: [], character_end_times_seconds: [] } });
+    for (let i = 0; i < 3; i++) el.plans.push({ kind: 'speak', alignment: { characters: ['x'], character_start_times_seconds: [], character_end_times_seconds: [] }, normalized: null });
     const projectId = await newProject(s);
     await post(s, `/api/projects/${projectId}/send`, { input: { kind: 'idea', text: 'Waves at dawn.', wants: 'video' } });
     const v = await settle(s, projectId);
-    expect(v.state.lastOutcome?.kind).toBe('question'); // the dry model asks when the voice fails
-    expect(el.requests.length).toBe(3); // 1 + VOICE_RETRIES, each answered 200 with audio
+    expect(v.state.lastOutcome?.kind).toBe('video');
+    expect(el.requests.length).toBe(1); // one billed request, never retried
     const sum = (await get(s, '/api/summary')).json;
-    expect(sum.owner.spend.toolsUsdMicros).toBe(0); // three answered requests, $0 counted against the limit
+    expect(sum.owner.spend.toolsUsdMicros).toBe([...VOICE_TEXT].length * PER_CHAR); // counted against the limit
     const voice = (await w.pool.query(`select count(*)::int as n, coalesce(sum(micro_credits), 0)::bigint as c from credit_entries where kind in ('voice', 'voice_return')`)).rows[0];
-    expect(voice.n).toBe(2); // one charge, one return
-    expect(Number(voice.c)).toBe(0); // charged then returned: the customer paid nothing either
+    expect(voice.n).toBe(1); // one charge, nothing returned
+    expect(-Number(voice.c)).toBe(Math.floor(([...VOICE_TEXT].length * PER_CHAR * CREDIT) / COVERS));
   }, SDK);
 
-  it('FAULT (low): work left queued by a DRY session is run by the REAL model at the next start, though nobody asked again', async () => {
+  // Retitled in the fix-rounds pass (assertions unchanged): S2, closed in 99ebcac (was FAULT (low)): dry and real runs
+  // have their own customer and the real worker claims only its own.
+  it('work left queued by a DRY session is not run by the REAL model at the next start (S2, closed in 99ebcac)', async () => {
     const dbUrl = studioDbUrl('cross');
     const dataDir = studioDataDir('cross');
     // a dry session (same database and data folder, as the README's defaults make them): two ideas sent, then stopped hard

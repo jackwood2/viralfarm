@@ -1,5 +1,6 @@
 // Verifier's attacks on lib/screening (REQ-PROD-58, 62, 68; REQ-TECH-70): the screening call's money, its credential,
-// and what a creator's text can do to the verdict. The real GatewayScreener and ScreeningCharger, the real lib/gateway,
+// and what a creator's text can do to the verdict. The real GatewayScreener and lib/credits' CreditsCharger (since 99ebcac
+// the screener's run credential carries kind 'screening'; lib/screening's own charger is gone), the real lib/gateway,
 // lib/credits and lib/projects on Postgres; the model is the scripted stand-in upstream (no real provider call). What a
 // real model decides on a hostile input is NOT judged here: with a scripted model only the structure can be.
 //
@@ -11,7 +12,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { CreditsCharger, balance, chargePendingModelCalls, raiseOpenModelCalls, settleModelCallByHand } from '../lib/credits';
 import { createGateway, type Gateway, type GatewayLogEntry } from '../lib/gateway';
 import { createProject, sendInput, LocalDirProjectStore } from '../lib/projects';
-import { GatewayScreener, ScreeningCharger, readVerdict } from '../lib/screening';
+import { GatewayScreener, readVerdict } from '../lib/screening';
 import { startUpstream, send, ANTHROPIC_HEADERS, requestBody, type Upstream } from './helpers/gateway';
 import { scriptModel, allText, type ScriptedModel } from './helpers/runner-upstream';
 import { createLedgerTestDb, type LedgerTestDb } from './helpers/ledger-db';
@@ -27,7 +28,7 @@ let gatewayUrl: string;
 let model: ScriptedModel;
 let store: LocalDirProjectStore;
 let screener: GatewayScreener;
-let charger: ScreeningCharger;
+let charger: CreditsCharger;
 let root: string;
 const logs: GatewayLogEntry[] = [];
 
@@ -35,7 +36,7 @@ beforeAll(async () => {
   t = await createLedgerTestDb('screenverify');
   up = await startUpstream();
   model = scriptModel(up, MODEL);
-  charger = new ScreeningCharger(t.pool, new CreditsCharger(t.pool, { env: PROJECT_ENV }), { env: PROJECT_ENV });
+  charger = new CreditsCharger(t.pool, { env: PROJECT_ENV });
   gw = createGateway({ upstreamBaseUrl: up.url, providerApiKey: 'sk-ant-screen-verify-key', charger, log: (e) => logs.push(e), closeRetryDelaysMs: [5, 5, 5] });
   gatewayUrl = (await gw.listen(0, '127.0.0.1')).url;
   root = tempDir('screenverify');
@@ -52,11 +53,12 @@ async function setup(credits = 100) {
   return { creatorId, projectId };
 }
 const screeningCharged = async (projectId: string) => -(await t.pool.query(`select coalesce(sum(micro_credits), 0)::bigint::text as s from credit_entries where project_id = $1 and kind = 'screening'`, [projectId])).rows[0].s;
-const calls = async (projectId: string) => (await t.pool.query(`select call_id, outcome, cost_usd_micros::int as cost, entry_id from project_screening_calls where project_id = $1 order by opened_at`, [projectId])).rows;
+const calls = async (projectId: string) => (await t.pool.query(`select call_id, kind, outcome, cost_usd_micros::int as cost, entry_id from credit_model_calls where project_id = $1 and kind = 'screening' order by opened_at`, [projectId])).rows;
 
 describe('lib/screening: provider cost that never reaches the creator', () => {
-  it('FAULT (medium): a screening call whose deduction fails for a few seconds is abandoned WITH its measured cost and is never charged: the C3-1 sweep and the hand-settle tool know only model calls', async () => {
+  it('a screening call whose deduction fails for a few seconds is abandoned with its measured cost and then charged exactly once, as screening and naming the project, however the sweep, the hand settlement and a late close race (SC1 as fixed in 99ebcac)', async () => {
     const { creatorId, projectId } = await setup();
+    const before = await balance(t.pool, creatorId);
     // The database refuses the screening charge (a blip, as in C3-1) for as long as the gateway's close retries last.
     await t.pool.query(`create or replace function public.vverify_refuse_screening() returns trigger language plpgsql as $$
       begin if new.kind = 'screening' then raise exception 'test: the database refused the write'; end if; return new; end $$`);
@@ -70,35 +72,48 @@ describe('lib/screening: provider cost that never reaches the creator', () => {
       await t.pool.query(`drop trigger vverify_refuse_screening on public.credit_entries; drop function public.vverify_refuse_screening()`);
     }
     const [c] = await calls(projectId);
-    expect(c).toMatchObject({ outcome: 'abandoned' });
+    expect(c).toMatchObject({ kind: 'screening', outcome: 'abandoned', entry_id: null });
     expect(c.cost).toBeGreaterThan(0);                         // the provider's cost is known and on the record
-    // The database is back. Everything the team has for C3-1:
-    await chargePendingModelCalls(t.pool, { env: PROJECT_ENV });
-    await expect(settleModelCallByHand(t.pool, { callId: c.call_id, costUsdMicros: c.cost, settledBy: 'team', reason: 'abandoned screening call' }, { env: PROJECT_ENV })).rejects.toThrow();
-    // ViralFarm absorbs no provider cost (REQ-PROD-58): the creator must carry the screening call's measured cost.
+    // The database is back: the sweep twice, the hand settlement and a late close from a restarted charger, at once.
+    const late = new CreditsCharger(t.pool, { env: PROJECT_ENV });
+    const outcomes = await Promise.all([
+      chargePendingModelCalls(t.pool, { env: PROJECT_ENV }).then(() => 'ok', (e) => e?.code ?? String(e)),
+      chargePendingModelCalls(t.pool, { env: PROJECT_ENV }).then(() => 'ok', (e) => e?.code ?? String(e)),
+      settleModelCallByHand(t.pool, { callId: c.call_id, costUsdMicros: c.cost, settledBy: 'team', reason: 'abandoned screening call' }, { env: PROJECT_ENV }).then(() => 'ok', (e) => e?.code ?? String(e)),
+      late.closeCall({ callId: c.call_id, costUsdMicros: c.cost, usage: { model: MODEL, inputTokens: 1, outputTokens: 1, cacheReadInputTokens: 0, cacheWrite5mInputTokens: 0, cacheWrite1hInputTokens: 0 } as never, providerRequestId: null, confirmed: true }).then(() => 'ok', (e) => e?.code ?? String(e)),
+    ]);
+    expect(outcomes.filter((o) => o !== 'ok' && o !== 'already_settled')).toEqual([]);
+    // ViralFarm absorbs no provider cost (REQ-PROD-58): the creator carries the screening call's measured cost, once.
     expect(await screeningCharged(projectId)).toBe(expectedMicroCredits(c.cost, COVERS));
+    expect(await balance(t.pool, creatorId)).toBe(before - expectedMicroCredits(c.cost, COVERS));
+    const [after] = await calls(projectId);
+    expect(['charged_late', 'charged_by_hand']).toContain(after.outcome);
   });
 
-  it('FAULT (medium): a screening call left open (the gateway stopped between forwarding it and settling it) is never raised to the team (REQ-TECH-70): raiseOpenModelCalls reads only credit_model_calls', async () => {
+  it('a screening call left open (the gateway stopped between forwarding it and settling it) is raised to the team by raiseOpenModelCalls (SC2 as fixed in 99ebcac)', async () => {
     const { creatorId, projectId } = await setup();
     const callId = randomUUID();
     const inputId = randomUUID();
-    // what the gateway does before it forwards a screening request; then the process dies
-    await charger.openCall({ callId, creatorId, projectId, runId: `screening:${inputId}:1`, model: MODEL });
+    // what the gateway does before it forwards a screening request (the screener's credential carries kind screening); then the process dies
+    await charger.openCall({ callId, creatorId, projectId, runId: `screening:${inputId}:1`, model: MODEL, kind: 'screening' });
     const raised = await raiseOpenModelCalls(t.pool, { now: new Date(Date.now() + 24 * 3_600_000), env: { ...PROJECT_ENV, OPEN_MODEL_CALL_ALERT_MINUTES: '90' } });
     const any = (await t.pool.query(`select count(*)::int as n from alerts where detail::text like $1`, [`%${callId}%`])).rows[0].n;
     expect(raised.map((a) => a.callId).concat(any ? [callId] : [])).toContain(callId);
   });
 
-  it('RISK: a run id that only looks like a screening run is refused before anything is forwarded (no provider cost); an ended screening credential is refused', async () => {
+  it('a run id that only looks like a screening run, issued without the kind, is an ordinary model call: forwarded and charged as model, never as screening (the kind, set only by issueRunCredential, decides); an ended screening credential is refused', async () => {
     const { creatorId, projectId } = await setup();
     const before = up.requests.length;
     const forged = gw.issueRunCredential({ creatorId, projectId, runId: 'screening:not-an-input:1' });
+    model.push({ text: 'hello' });
     const r1 = await send(gatewayUrl, { headers: ANTHROPIC_HEADERS(forged), body: requestBody(MODEL, false) });
-    expect(r1.status).toBeGreaterThanOrEqual(400);
+    await gw.settled();
     gw.endRun(forged);
-    expect(up.requests.length).toBe(before);
-    // the screener's own credential ends with its request
+    expect(r1.status).toBe(200);
+    expect(up.requests.length).toBe(before + 1);
+    const kinds = (await t.pool.query(`select kind from credit_entries where project_id = $1`, [projectId])).rows.map((r) => r.kind);
+    expect(kinds).toEqual(['model']);
+    // the screener's own credential ends with its request, and its call is kind screening
     let token = '';
     const spy = new GatewayScreener({ gateway: { issueRunCredential: (x) => (token = gw.issueRunCredential(x)), endRun: (x) => gw.endRun(x) }, gatewayUrl, env: { SCREEN_MODEL: MODEL } });
     model.push(verdict('allowed', 'ok'));
@@ -106,7 +121,8 @@ describe('lib/screening: provider cost that never reaches the creator', () => {
     await gw.settled();
     const r2 = await send(gatewayUrl, { headers: ANTHROPIC_HEADERS(token), body: requestBody(MODEL, false) });
     expect(r2.status).toBe(401);
-    expect(up.requests.length).toBe(before + 1);
+    expect(up.requests.length).toBe(before + 2);
+    expect((await calls(projectId)).map((c) => c.kind)).toEqual(['screening']);
   });
 
 });

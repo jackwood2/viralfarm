@@ -183,7 +183,7 @@ class SlowVideoStore extends LocalDirProjectStore implements ProjectStore {
 }
 
 describe('a worker that loses its lease while its video is being stored', () => {
-  it('FAULT (low): leaves an mp4 object in storage that nothing records and no sweep removes (two video files kept)', async () => {
+  it('a worker fenced out while it stores its video leaves no unrecorded mp4: one video object, the recorded one (P4, closed in 99ebcac; was FAULT (low))', async () => {
     const { creatorId } = await creatorWithCredits(t.pool, 100);
     const { projectId } = await createProject(t.pool, { creatorId });
     const slow = new SlowVideoStore(path.join(root, 'slow-store'));
@@ -229,7 +229,13 @@ describe('a worker that loses its lease while its video is being stored', () => 
 void randomUUID;
 
 describe('a worker that learns it lost its lease while its agent is working', () => {
-  it('RISK: its agent goes on for up to about 1.5 s after the worker knows: the request in flight, then a burst (each charged to the creator for discarded work; the run credential is ended only when the run returns)', async () => {
+  // Rewritten in the fix-rounds pass (was RISK: a burst of up to 18 requests after the worker knew): since 99ebcac the
+  // runner ends the run credential in the abort handler.
+  it('once the worker knows it lost its lease, its agent sends no further request (the run credential ended at the abort); the request already in flight is still read and charged once', async () => {
+    // Steps an earlier test in this file left unused would be taken by this turn: spent here, straight at the stand-in.
+    while (model.remaining() > 0) {
+      await fetch(`${up.url}/v1/messages`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: MODEL, max_tokens: 1, messages: [{ role: 'user', content: 'drain' }] }) }).then((r) => r.arrayBuffer()).catch(() => undefined);
+    }
     const { creatorId } = await creatorWithCredits(t.pool, 400);
     const { projectId } = await createProject(t.pool, { creatorId });
     const e = { ...env, PROJECT_LEASE_MS: '1500' };
@@ -269,8 +275,11 @@ describe('a worker that learns it lost its lease while its agent is working', ()
     console.log(`[verify] request times after the steal (ms): ${times.join(',')}; runOnce returned at ${returnedAt} ms with ${atReturn} requests; lease.lost logged at ${lostLog?.at} ms (worker clock)`);
     console.log(`[verify] stolen lease: outcome ${JSON.stringify((r as { outcome?: string }).outcome)}; lease.lost logged ${leaseLostLogged}; model requests in all ${after} (2 before the steal); steps left ${model.remaining()}`);
     expect(leaseLostLogged).toBe(true);
-    // Bounded in time, not in requests: with an instant model many requests fit; with a real one, about one.
-    expect(times[times.length - 1] - (lostLog!.at as number)).toBeLessThan(3000);
-    expect(after).toBeGreaterThan(2);
+    expect(times).toEqual([]);                           // not one request after the steal reached the provider
+    expect(after).toBe(2);
+    // the one in flight when the lease was lost was billed by the provider: it is on the balance, once
+    const charges = (await t.pool.query(`select count(*)::int as n from credit_entries where project_id = $1 and kind = 'model'`, [projectId])).rows[0].n;
+    const calls = (await t.pool.query(`select outcome from credit_model_calls where project_id = $1`, [projectId])).rows.map((x) => x.outcome);
+    expect({ charges, calls }).toEqual({ charges: 2, calls: ['charged', 'charged'] });
   }, 120_000);
 });

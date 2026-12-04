@@ -63,7 +63,8 @@ describe('tools/studio: the spending walls (Verifier)', () => {
     for (const c of [0, -5, 1.5, '10', 1e300, Number.MAX_SAFE_INTEGER, null]) expect((await post(s, '/api/credits', { credits: c })).status).toBe(400);
   }, 120_000);
 
-  it('FAULT (low): with spend.json gone (the data folder cleaned, as `git clean -X` or `rm -rf tmp` would), a restart forgets what the database records as spent: the limit counts from zero again and add credits offers the whole limit', async () => {
+  // Retitled in the fix-rounds pass (assertions unchanged): S3, closed in 99ebcac (was FAULT (low)).
+  it('with spend.json gone (the data folder cleaned, as `git clean -X` or `rm -rf tmp` would), a restart still counts what the database records as spent: the limit holds and add credits offers nothing (S3, closed in 99ebcac)', async () => {
     const w = await world('forget', { STUDIO_SPEND_LIMIT_USD: '0.03', STUDIO_START_CREDITS: undefined });
     let s = await w.start();
     const p = (await post(s, '/api/projects', { title: 'x' })).json.projectId;
@@ -133,12 +134,14 @@ describe('tools/studio: the spending walls (Verifier)', () => {
     }
   });
 
-  it('RISK: a real start is accepted without AGENT_MAX_OUTPUT_TOKENS, the one setting that bounds how far the last request passes the limit (unset, the CLI asks for 128,000 output tokens)', () => {
+  // Rewritten in the fix-rounds pass: was a RISK; 99ebcac makes AGENT_MAX_OUTPUT_TOKENS required for a real start.
+  it('a real start is refused without AGENT_MAX_OUTPUT_TOKENS, the one setting that bounds how far the last request passes the limit, naming it', () => {
     const source = studioEnv({ dbUrl: 'postgres://x@127.0.0.1:1/never_made', dataDir: '/nonexistent', over: {
       VOICE_MODEL: 'm', VOICE_ID: 'v', VOICE_USD_MICROS_PER_CHARACTER: '1', VOICE_RETRIES: '0', VOICE_MAX_CHARACTERS: '100', AGENT_MAX_OUTPUT_TOKENS: undefined,
     } });
-    const cfg = readConfig(['--port', '0'], source); // a plain object as the source: the start fault (studio-verify-real) does not apply
-    expect(cfg.dry).toBe(false);
-    expect(cfg.runnerSettings.AGENT_MAX_OUTPUT_TOKENS).toBeUndefined();
+    expect(() => readConfig(['--port', '0'], source)).toThrow(/not set[^\n]*AGENT_MAX_OUTPUT_TOKENS/);
+    // with it set the same source starts (the dry run does not need it)
+    expect(readConfig(['--port', '0'], { ...source, AGENT_MAX_OUTPUT_TOKENS: '8000' }).runnerSettings.AGENT_MAX_OUTPUT_TOKENS).toBe('8000');
+    expect(readConfig(['--dry', '--port', '0'], source).dry).toBe(true);
   });
 });

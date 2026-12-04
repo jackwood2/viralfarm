@@ -40,7 +40,9 @@ describe('what the agent is told it wrote, against what is kept', () => {
   });
   afterAll(async () => { await gw?.close(); await up?.close(); });
 
-  it('FAULT (medium): film files write_file accepts and reports as written (a .ts module, a non-ASCII name, a file over CODE_MAX_FILE_BYTES) are silently not kept: the next turn does not have them', async () => {
+  // Rewritten in the fix-rounds pass (was FAULT (medium) P2): since 99ebcac write_file refuses, with the reason, what the
+  // copy-out would not keep, so what the agent is told was written is what the next turn has.
+  it('film files the store would not keep (a .ts module, a non-ASCII name, a file over CODE_MAX_FILE_BYTES) are refused by write_file with the reason; what was answered "Wrote" is exactly what the next turn has (P2, closed in 99ebcac)', async () => {
     const env = { ...PROJECT_ENV };   // CODE_MAX_FILE_BYTES 4096 (a test value)
     const store = new LocalDirProjectStore(path.join(root, 'store-w'));
     const sessions = new PostgresSessionRecordStore(t.pool);
@@ -73,14 +75,18 @@ describe('what the agent is told it wrote, against what is kept', () => {
     await gw.settled();
     console.log(`[verify] next turn lists: ${JSON.stringify(listing)}`);
     expect(model.errors).toEqual([]);
-    // Every reply said "Wrote ..." with no warning; every file should then be there next turn (or the agent told).
-    for (const r of replies) expect(r).toMatch(/^Wrote /);
-    for (const p of Object.keys(files)) expect(listing, p).toContain(p);
+    // The entry is written; the three the store would drop are refused at write time, saying why.
+    expect(replies[0]).toMatch(/^Wrote /);
+    expect(replies[1]).toMatch(/^Not written: film\/scene\.ts would not be kept: "\.ts" is not a kind of film file kept/);
+    expect(replies[2]).toMatch(/^Not written: film\/Renard-é\.js would not be kept: "Renard-é\.js" is not a plain name/);
+    expect(replies[3]).toMatch(/^Not written: film\/big\.js would not be kept: 5003 bytes, over the limit of 4096 per file/);
+    expect(listing).toContain('film/film.js');
+    for (const p of ['film/scene.ts', 'film/Renard-é.js', 'film/big.js']) expect(listing, p).not.toContain(p);
   }, 180_000);
 });
 
 describe('reference pictures', () => {
-  it('FAULT (low): a "picture" within REFERENCE_MAX_PIXELS is stored as sent, whatever its length and content: 1 x 1 PNG header then 20 MB of anything', async () => {
+  it('a "picture" that is a 1 x 1 PNG header then 20 MB of anything is refused, nothing stored (P3, closed in 99ebcac; was FAULT (low))', async () => {
     const { creatorId } = await creatorWithCredits(t.pool, 10);
     const { projectId } = await createProject(t.pool, { creatorId });
     const store = new LocalDirProjectStore(path.join(root, 'store-ref'));
@@ -98,7 +104,9 @@ describe('reference pictures', () => {
     expect(stored).toBeNull();
   }, 60_000);
 
-  it('RISK: a small PNG declaring a huge picture (a decompression bomb) is decoded in full by ffmpeg on the control plane before being reduced: its memory is recorded', async () => {
+  // Rewritten in the fix-rounds pass: 99ebcac refuses a picture declaring more than MAX_DECODE_PIXELS (50 million) before
+  // ffmpeg is run (and runs ffmpeg with -max_pixels). Was RISK (759 MB of ffmpeg memory).
+  it('a small PNG declaring a huge picture (12,000 x 12,000, a decompression bomb) is refused before ffmpeg runs: nothing decoded, nothing stored', async () => {
     // 12,000 x 12,000 RGBA of zeros: about 576 MB decoded, about 0.6 MB as a file
     const zlib = await import('node:zlib');
     const W = 12_000, H = 12_000;
@@ -133,6 +141,9 @@ describe('reference pictures', () => {
     const kb = fs.existsSync(memFile) ? Number(fs.readFileSync(memFile, 'utf8').trim().split('\n').pop()) : NaN;
     console.log(`[verify] bomb of ${png.length} bytes declaring ${W}x${H}: ${r}; ffmpeg peak memory ${Math.round(kb / 1024)} MB; ${Date.now() - t0} ms`);
     expect(png.length).toBeLessThan(2_000_000);
+    expect(r).toMatch(/^refused: the picture declares 12000 x 12000 pixels/);
+    expect(Number.isNaN(kb)).toBe(true);                 // ffmpeg never ran
+    expect(await store.list(`projects/${projectId}/references`)).toEqual([]);
   }, 120_000);
 });
 
