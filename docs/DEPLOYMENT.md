@@ -77,7 +77,8 @@ Filled in as parts are built. None may be committed; `.env` is ignored by git.
 | `AGENT_<STAGE>_MAX_ROUNDS`, `AGENT_<STAGE>_MAX_TOKENS`, `AGENT_MODEL`, `PRICE_*` | the agent's ceilings and prices (`REQ-PROD-48`) | placeholders; prices are from `docs/evidence/provider-prices.md`, not yet spot-checked |
 | `MIN_VIDEO_SECONDS`, `MAX_VIDEO_SECONDS` | timeline validation, the render | 15 and 90, proposed |
 | `ENCODE_QP`, `DRAFT_SCALE`, `DRAFT_FPS`, `SYNC_TOLERANCE_MS`, `PAGE_READY_TIMEOUT`, `FRAME_TIMEOUT` | the render (`worker/config.mjs`) | placeholders; `ENCODE_QP` decides the file size (`docs/DECISIONS-PENDING.md` 32) |
-| `JOB_CPUS`, `JOB_MEMORY_MB`, `JOB_PIDS`, `JOB_*_DISK_MB`, `JOB_SHM_MB`, `JOB_MAX_SECONDS`, `WORKER_IMAGE` | the job container's limits (`lib/host/config.ts`) | placeholders |
+| `JOB_CPUS`, `JOB_MEMORY_MB`, `JOB_PIDS`, `JOB_*_DISK_MB`, `JOB_SHM_MB`, `JOB_MAX_SECONDS`, `JOB_WORK_FILES`, `JOB_COPY_OUT_MAX_MB`, `JOB_COPY_OUT_MAX_FILE_MB`, `WORKER_IMAGE` | the job container's limits (`lib/host/config.ts`). Each limit can be set for one stage as `JOB_<STAGE>_<NAME>` (for example `JOB_RENDER_CPUS`), which wins over the plain name | placeholders. Measured: the 7-second sample's final render took 488 s and 3.1 GiB on 2 processors, so the render stage needs more than the defaults (`docs/DECISIONS-PENDING.md` 47) |
+| `AUDIO_START`, `DRAFT_MATCH_MAX`, `MIN_FRAME_WIDTH`, `TIME_CHECK_FULL` | the render (`worker/config.mjs`) | `AUDIO_START` is decision 42; the rest are placeholders |
 | `ALERT_WEBHOOK_URL` and the intervals in `lib/ops/config.ts` | the scheduler | no address chosen; a webhook address is itself a secret |
 | `ENGINE_BROWSER` | the engine's page opener | `chrome` on a developer machine, `swiftshader` inside the worker image |
 | An Anthropic API key, a voice provider key, Stripe keys, the posting provider's key, Supabase keys | not read by any code yet | to be named when each part is built |
