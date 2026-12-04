@@ -1,0 +1,99 @@
+// The check stage's look inside the film's page (REQ-TECH-56), run in the job's container: the film is code an
+// agent wrote, so its page is only ever opened there. The script is handed to `node` on its standard input (the
+// container's file system is read-only outside the work folder, and nothing of the control plane's goes into the
+// work folder the film is served from). It uses the engine's own page opener and its per-frame report
+// (`renderAt`: the named things' boxes and the lettering drawn, engine/README.md), and prints one line of JSON.
+//
+// Every `step` seconds over the whole film it poses the frame without drawing (cheap) and records the things;
+// inside the `draw` windows (the hook beat) it draws the frame, which is what reports the lettering. At every
+// sample it also measures where the page's two canvases are, since the render captures the page's top-left
+// frame-sized rectangle: a film that moves, shrinks, enlarges, hides or covers its canvases changes what is
+// captured without any error.
+import type { JobContainer } from '../host';
+
+export interface ProbeThing {
+  name: string;
+  frac: number;
+  box: [number, number, number, number] | null;
+  size: number;
+  min: number;
+  safe: boolean;
+  big: boolean;
+  ok: boolean;
+}
+export interface ProbeSample {
+  t: number;
+  shot: string;
+  drawn: boolean;
+  things: ProbeThing[];
+  letters: { kind: string; text: string; box: number[] }[];
+  /** Problems with where the picture is on the page; empty when it fills the captured frame exactly. */
+  geometry: string[];
+}
+export interface ProbeResult {
+  film: string;
+  end: number;
+  scale: number;
+  frame: { width: number; height: number };
+  renderer: string;
+  samples: ProbeSample[];
+}
+
+/** The script run in the container (ES module, read from standard input). Arguments: film, scale, step, draw windows. */
+export const PROBE_SCRIPT = String.raw`
+import { openPage, framePixels } from '/app/engine/tools/page.mjs';
+const [film, scaleArg, stepArg, windowsArg] = process.argv.slice(2);
+const scale = Number(scaleArg), step = Number(stepArg), windows = JSON.parse(windowsArg);
+const frame = framePixels(scale);
+const p = await openPage({ film, scale });
+try {
+  const end = await p.page.evaluate(() => window.filmEnd);
+  const inWindow = (t) => windows.some(([a, b]) => t >= a - 1e-9 && t < b);
+  const samples = [];
+  for (let i = 0; i * step < end - 1e-9; i++) {
+    const t = Math.round(i * step * 10000) / 10000;
+    const s = await p.page.evaluate(([t, draw, fw, fh]) => {
+      const r = window.renderAt({ t, noDraw: !draw });
+      const geometry = [];
+      const near = (a, b) => Math.abs(a - b) < 0.75;
+      for (const id of ['stage', 'c', 'o']) {
+        const el = document.getElementById(id);
+        if (!el) { geometry.push('#' + id + ' is gone from the page'); continue; }
+        const b = el.getBoundingClientRect(), cs = getComputedStyle(el);
+        if (!(near(b.left, 0) && near(b.top, 0) && near(b.width, fw) && near(b.height, fh))) {
+          geometry.push('#' + id + ' covers x ' + b.left.toFixed(1) + ' y ' + b.top.toFixed(1) + ' w ' + b.width.toFixed(1) + ' h ' + b.height.toFixed(1) + ', not the frame (0, 0, ' + fw + ' x ' + fh + ')');
+        }
+        if (cs.display === 'none' || cs.visibility !== 'visible' || Number(cs.opacity) < 1) geometry.push('#' + id + ' is hidden or see-through (display ' + cs.display + ', visibility ' + cs.visibility + ', opacity ' + cs.opacity + ')');
+      }
+      for (const fx of [0.05, 0.5, 0.95]) for (const fy of [0.05, 0.5, 0.95]) {
+        const el = document.elementFromPoint(fx * fw, fy * fh);
+        if (!el || el.id !== 'o') geometry.push('at (' + Math.round(fx * fw) + ', ' + Math.round(fy * fh) + ') the top element is ' + (el ? el.tagName.toLowerCase() + (el.id ? '#' + el.id : '') : 'nothing') + ', not the picture');
+      }
+      return { t, shot: r.shot, drawn: r.drawn, things: r.things, letters: r.letters, geometry };
+    }, [t, inWindow(t), frame.width, frame.height]);
+    if (p.blocked.length || p.failed.length) throw new Error('the film asked for something outside its folder: ' + JSON.stringify([...p.blocked, ...p.failed]).slice(0, 300));
+    samples.push(s);
+  }
+  process.stdout.write(JSON.stringify({ film, end, scale, frame, renderer: p.renderer, samples }) + '\n');
+} finally {
+  await p.close();
+}
+`;
+
+/** Runs the probe on the film at `film` (a URL path such as /job/film.js) in the container. */
+export async function probeFilm(
+  c: JobContainer,
+  opts: { film: string; scale: number; step: number; drawWindows: [number, number][]; timeoutMs: number },
+): Promise<ProbeResult> {
+  const r = await c.run(['node', '--input-type=module', '-', opts.film, String(opts.scale), String(opts.step), JSON.stringify(opts.drawWindows)], {
+    timeoutMs: opts.timeoutMs, stdin: PROBE_SCRIPT, cwd: '/app',
+  });
+  if (r.timedOut) throw new Error(`the page probe took longer than ${opts.timeoutMs} ms`);
+  if (r.exitCode !== 0) throw new Error(`the page probe failed (exit ${r.exitCode}): ${r.stderr.trim().split('\n').slice(-3).join(' ')}`);
+  const line = r.stdout.trim().split('\n').pop() ?? '';
+  try {
+    return JSON.parse(line) as ProbeResult;
+  } catch {
+    throw new Error('the page probe printed no result');
+  }
+}
