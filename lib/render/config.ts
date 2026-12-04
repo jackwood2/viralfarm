@@ -6,8 +6,17 @@
 //                                  lib/host, with the worker image's software renderer and no network. The production
 //                                  path. `local-gpu-test-only`: TEST-ONLY, the film is rendered ON THIS MACHINE with the
 //                                  system Chrome on the graphics card, with NO container: the agent's code runs
-//                                  unsandboxed (README). Any other value throws; so does `local-gpu-test-only` when
+//                                  unsandboxed (README). `sandbox-gpu`: the same job container as `sandbox`, with
+//                                  the machine's NVIDIA card given to it (lib/host's `gpu` option) and the GPU worker
+//                                  image (worker/Dockerfile.gpu); the render refuses to draw in software. Selected by
+//                                  that exact value only. Any other value throws; so does `local-gpu-test-only` when
 //                                  NODE_ENV is `production`.
+//   RENDER_GPU_IMAGE               sandbox-gpu only, and required there (no default): the GPU worker image, e.g. the
+//                                  tag built from worker/Dockerfile.gpu. Ignored in the other modes.
+//   RENDER_GPU_DEVICES             sandbox-gpu only: `all` (default) or one card's index.
+//   RENDER_GPU_RENDERER            sandbox-gpu only: comma-separated substrings, one of which the browser's WebGL renderer
+//                                  string must contain (default `NVIDIA`); a software renderer is refused whatever this
+//                                  says. Handed to the worker as ENGINE_GPU_RENDERER and checked again on the record.
 //   RENDER_BLOCK_SECONDS           whole seconds >= 1. A block of running time is charged before it starts (REQ-PROD-61).
 //                                  Its value is open (REQ-PROD-61's Source).
 //   RENDER_USD_MICROS_PER_SECOND   whole millionths of a dollar >= 0: what one second of the renderer's running time
@@ -22,10 +31,15 @@ import { loadPipelineConfig, type PipelineConfig } from '../pipeline/config';
 import { config as workerConfigFromProcess, CONFIG_NAMES, type Config as WorkerConfig } from '../../worker/index.mjs';
 
 export type Env = Record<string, string | undefined>;
-export type RenderMode = 'sandbox' | 'local-gpu';
+export type RenderMode = 'sandbox' | 'sandbox-gpu' | 'local-gpu';
 
 /** The one value that selects the unsandboxed mode. Deliberately long, so it is never typed by accident. */
 export const LOCAL_GPU_MODE_VALUE = 'local-gpu-test-only';
+/** The one value that selects the sandboxed graphics-card mode. */
+export const SANDBOX_GPU_MODE_VALUE = 'sandbox-gpu';
+
+/** The sandbox-gpu mode's own settings (null in the other modes, whatever RENDER_GPU_* say). */
+export interface GpuRenderConfig { image: string; devices: string; renderers: string[] }
 
 export class RenderConfigError extends Error {
   constructor(message: string) { super(message); this.name = 'RenderConfigError'; }
@@ -33,6 +47,8 @@ export class RenderConfigError extends Error {
 
 export interface RenderConfig {
   mode: RenderMode;
+  /** Set in sandbox-gpu mode only. */
+  gpu: GpuRenderConfig | null;
   blockSeconds: number;
   usdMicrosPerSecond: number;
   /** usdMicrosPerSecond x blockSeconds: one block's provider cost, millionths of a dollar. */
@@ -74,15 +90,30 @@ export function workerEnv(env: Env): Record<string, string> {
 export function renderMode(env: Env): RenderMode {
   const raw = (env.RENDER_MODE ?? '').trim();
   if (raw === '' || raw === 'sandbox') return 'sandbox';
+  if (raw === SANDBOX_GPU_MODE_VALUE) return 'sandbox-gpu';
   if (raw === LOCAL_GPU_MODE_VALUE) {
     if ((env.NODE_ENV ?? '').trim() === 'production') throw new RenderConfigError(`RENDER_MODE=${LOCAL_GPU_MODE_VALUE} runs agent-written code unsandboxed on this machine; it is refused when NODE_ENV is production`);
     return 'local-gpu';
   }
-  throw new RenderConfigError(`RENDER_MODE must be sandbox (or unset) or ${LOCAL_GPU_MODE_VALUE}; got "${raw}"`);
+  throw new RenderConfigError(`RENDER_MODE must be sandbox (or unset), ${SANDBOX_GPU_MODE_VALUE} or ${LOCAL_GPU_MODE_VALUE}; got "${raw}"`);
+}
+
+/** The sandbox-gpu settings; throws naming a missing or malformed one. */
+export function gpuRenderConfig(env: Env): GpuRenderConfig {
+  const image = (env.RENDER_GPU_IMAGE ?? '').trim();
+  if (!image) throw new RenderConfigError(`RENDER_GPU_IMAGE is not set: RENDER_MODE=${SANDBOX_GPU_MODE_VALUE} needs the GPU worker image (worker/Dockerfile.gpu); it has no default`);
+  if (!/^[a-z0-9][a-z0-9._\/:@-]{0,254}$/.test(image)) throw new RenderConfigError(`RENDER_GPU_IMAGE is not an image reference: "${image}"`);
+  const devices = (env.RENDER_GPU_DEVICES ?? '').trim() || 'all';
+  if (!/^(all|\d{1,2})$/.test(devices)) throw new RenderConfigError(`RENDER_GPU_DEVICES must be all or one card's index; got "${devices}"`);
+  const raw = (env.RENDER_GPU_RENDERER ?? '').trim();
+  const renderers = raw ? raw.split(',').map((x) => x.trim()).filter(Boolean) : ['NVIDIA'];
+  if (!renderers.length || renderers.some((x) => !/^[A-Za-z0-9 ._()-]{2,64}$/.test(x))) throw new RenderConfigError(`RENDER_GPU_RENDERER must be comma-separated names of graphics cards (letters, digits, spaces, . _ ( ) -); got "${raw}"`);
+  return { image, devices, renderers };
 }
 
 export function readRenderConfig(env: Env = process.env): RenderConfig {
   const mode = renderMode(env);
+  const gpu = mode === 'sandbox-gpu' ? gpuRenderConfig(env) : null;
   const blockSeconds = whole(env, 'RENDER_BLOCK_SECONDS', 1, 24 * 3600);
   const usdMicrosPerSecond = whole(env, 'RENDER_USD_MICROS_PER_SECOND', 0);
   const lookMaxFrames = whole(env, 'LOOK_MAX_FRAMES', 1, 20);
@@ -90,5 +121,5 @@ export function readRenderConfig(env: Env = process.env): RenderConfig {
   try { pipeline = loadPipelineConfig(env); worker = workerConfig(env); } catch (e) { throw new RenderConfigError((e as Error).message); }
   const blockUsdMicros = usdMicrosPerSecond * blockSeconds;
   if (!Number.isSafeInteger(blockUsdMicros)) throw new RenderConfigError('RENDER_USD_MICROS_PER_SECOND x RENDER_BLOCK_SECONDS is too large');
-  return { mode, blockSeconds, usdMicrosPerSecond, blockUsdMicros, lookMaxFrames, pipeline, worker };
+  return { mode, gpu, blockSeconds, usdMicrosPerSecond, blockUsdMicros, lookMaxFrames, pipeline, worker };
 }

@@ -34,7 +34,7 @@
 //  10. Limits can differ by stage (a render needs more processors, memory and time than an agent's tools).
 export * from './types';
 export { hostConfig, assertValidLimits, copyOutLimits, STAGE_NAME, type HostConfig } from './config';
-export { DockerHost, startArgs, checkImage } from './docker';
+export { DockerHost, startArgs, checkImage, gpuArgs, checkGpuRuntime } from './docker';
 export { findSecret, assertNoSecrets, assertSafeEnv, controlPlaneSecrets, SECRET_NAME } from './secrets';
 export { packTar, unpackTarStrict, safeRelativeName, StrictTarStream, type CopyOutLimits, type EntrySink } from './tar';
 export { readFolder, saveFiles, openSafeFile } from './files';

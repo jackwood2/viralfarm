@@ -47,6 +47,19 @@ export interface StartOptions {
    * processors, memory and time than an agent's tools. `limits` still overrides both.
    */
   stage?: string;
+  /**
+   * Give the container the machine's NVIDIA graphics card (RENDER_MODE=sandbox-gpu). Absent (the default): no card,
+   * and the `docker run` arguments are exactly what they are without this option. Present: `--gpus` and a mask over
+   * the driver daemon's socket are added (./docker.ts, gpuArgs) and nothing else about the container changes. A
+   * machine without the NVIDIA container runtime or without the card fails `start` with `gpu-unavailable`; it never
+   * starts a container without the card instead.
+   */
+  gpu?: GpuOptions;
+}
+
+export interface GpuOptions {
+  /** Which card: `all` (the default) or one card's index, e.g. `0`. */
+  devices?: string;
 }
 
 export interface RunOptions {
@@ -152,6 +165,7 @@ export type HostErrorCode =
   | 'secret-refused'
   | 'allow-list-unsupported'
   | 'start-failed'
+  | 'gpu-unavailable'
   | 'gone'
   | 'copy-in-failed'
   | 'copy-out-refused'

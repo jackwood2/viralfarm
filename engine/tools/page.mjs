@@ -74,6 +74,14 @@ export function launchOptions(mode = process.env.ENGINE_BROWSER || 'chrome') {
   if (mode === 'swiftshader') {
     return { headless: true, args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist', '--no-sandbox'] };
   }
+  if (mode === 'gpu') {
+    // the Chromium bundled with Playwright on the graphics card, through ANGLE on OpenGL ES (EGL): for the worker image
+    // started with the card (worker/Dockerfile.gpu, lib/host's `gpu` option). Measured 2026-12-04 in that container:
+    // without --use-angle=gl-egl headless Chromium draws in SwiftShader even with the card present; without the card
+    // these flags fall back to Mesa's llvmpipe with no error. So the caller must check the renderer string
+    // (worker/page.mjs does, and refuses anything that is not the card).
+    return { headless: true, args: ['--enable-gpu', '--ignore-gpu-blocklist', '--use-gl=angle', '--use-angle=gl-egl', '--no-sandbox'] };
+  }
   if (mode === 'chrome') {
     const args = ['--enable-gpu', '--ignore-gpu-blocklist'];
     if (process.platform === 'darwin') args.push('--use-angle=metal');
@@ -83,7 +91,7 @@ export function launchOptions(mode = process.env.ENGINE_BROWSER || 'chrome') {
     if (process.platform === 'linux') args.push('--use-gl=angle', '--use-angle=gl-egl');
     return { channel: 'chrome', headless: true, args };
   }
-  throw new Error(`ENGINE_BROWSER must be "chrome" or "swiftshader", not "${mode}"`);
+  throw new Error(`ENGINE_BROWSER must be "chrome", "swiftshader" or "gpu", not "${mode}"`);
 }
 
 /**

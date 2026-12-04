@@ -1,7 +1,9 @@
 // Where a film is rendered: a "box" with a work folder the render's commands run in. Two kinds, one interface:
 //
 //   SandboxBox   the per-job container through lib/host (REQ-TECH-41 to 43): the worker image, its software renderer
-//                (SwiftShader), no network, a user without rights, limits; files go in and out through the host.
+//                (SwiftShader), no network, a user without rights, limits; files go in and out through the host. In
+//                RENDER_MODE=sandbox-gpu the same container with the graphics card given to it (lib/host's `gpu`)
+//                and the GPU worker image (worker/Dockerfile.gpu).
 //   LocalBox     TEST-ONLY (RENDER_MODE=local-gpu-test-only): a folder under the repository's tmp/ on THIS machine and
 //                commands run here, with the system Chrome on the graphics card. NO SANDBOX: the film is code an agent
 //                wrote, and it runs in a browser on this machine with this user's rights (the engine's page fence
@@ -15,7 +17,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { ContainerLimits, JobContainer, RunOptions, RunResult, WorkerHost } from '../host';
+import type { ContainerLimits, GpuOptions, JobContainer, RunOptions, RunResult, WorkerHost } from '../host';
 
 /** The repository's root on this machine (lib/render/ is two levels down). */
 export const REPO_ROOT = path.resolve(path.dirname(typeof __filename === 'string' ? __filename : fileURLToPath(import.meta.url)), '..', '..');
@@ -55,8 +57,8 @@ export class SandboxBox implements RenderBox {
     this.urlRoot = c.workDir.slice(IMAGE_ROOT.length);
     this.asContainer = c;
   }
-  static async start(host: WorkerHost, o: { jobId: string; namePrefix: string; image?: string; env?: Record<string, string>; limits?: Partial<ContainerLimits> }): Promise<SandboxBox> {
-    const c = await host.start({ jobId: o.jobId, namePrefix: o.namePrefix, stage: 'render', ...(o.image ? { image: o.image } : {}), ...(o.env ? { env: o.env } : {}), ...(o.limits ? { limits: o.limits } : {}) });
+  static async start(host: WorkerHost, o: { jobId: string; namePrefix: string; image?: string; env?: Record<string, string>; limits?: Partial<ContainerLimits>; gpu?: GpuOptions }): Promise<SandboxBox> {
+    const c = await host.start({ jobId: o.jobId, namePrefix: o.namePrefix, stage: 'render', ...(o.image ? { image: o.image } : {}), ...(o.env ? { env: o.env } : {}), ...(o.limits ? { limits: o.limits } : {}), ...(o.gpu ? { gpu: o.gpu } : {}) });
     try { return new SandboxBox(c); } catch (e) { await c.destroy(); throw e; }
   }
   get name(): string { return this.c.name; }

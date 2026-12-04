@@ -19,7 +19,7 @@ export class RenderError extends Error {
   details?: unknown;
 }
 
-export type Mode = 'chrome' | 'swiftshader';
+export type Mode = 'chrome' | 'swiftshader' | 'gpu';
 export interface RenderOptions {
   film: string; first: number; count: number; scale?: number; fps?: number; out: string; mode?: Mode;
   pageReadyTimeout?: number; frameTimeout?: number; timeCheckFrames?: number; timeCheckRandom?: number;

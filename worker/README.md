@@ -282,7 +282,8 @@ unless `skipSync: true` is passed.
 | `DRAFT_MATCH_MAX`, `DRAFT_MATCH_LOCAL_MAX`, `DRAFT_MATCH_FRAMES` | 3, 30, 4 | the draft-against-full-size limits at scale 0.5, whole-frame mean and 3 × 3-block mean; frames compared per segment (`REQ-TECH-39`) |
 | `MIN_FRAME_WIDTH` | 64 | the smallest frame a scale may give; smaller is `bad-input` before a browser starts |
 | `AUDIO_START` | `trim-priming-silent-start` | decision 42: also `late-21ms`, `edit-list` |
-| `ENGINE_BROWSER` | `chrome` (`swiftshader` in the image) | which browser draws; in `swiftshader` mode the browser's renderer string must say SwiftShader |
+| `ENGINE_BROWSER` | `chrome` (`swiftshader` in the image, `gpu` in the GPU image) | which browser draws; in `swiftshader` mode the browser's renderer string must say SwiftShader; in `gpu` mode (Playwright's Chromium, ANGLE on OpenGL ES/EGL) it must name one of `ENGINE_GPU_RENDERER` and nothing that is software, on every page |
+| `ENGINE_GPU_RENDERER` | `NVIDIA` | `gpu` mode: comma-separated substrings, one of which the renderer string must contain |
 
 ## The encode: where it departs from the research note, and why
 
@@ -324,3 +325,16 @@ docker run --rm --init --shm-size=2g viralfarm-worker node worker/render.mjs --f
 ```
 
 What is pinned and how is in the Dockerfile's header. Run the build from the repository root.
+
+**The GPU image** (`RENDER_MODE=sandbox-gpu`): `worker/Dockerfile.gpu` is this Dockerfile with `ENGINE_BROWSER=gpu`
+and its own marker line, nothing installed besides (the base image already has GLVND's libEGL and the Vulkan loader;
+the driver's libraries come from the host's NVIDIA container toolkit at start). Run it with the card
+(lib/host's `gpu` option, `--gpus all,capabilities=graphics`):
+
+```
+docker build -f worker/Dockerfile.gpu -t viralfarm-worker:gpu-test .
+```
+
+Without the card the browser falls back to Mesa's llvmpipe with no error; `gpu` mode refuses that renderer. The
+identity also hashes the NVIDIA driver's graphics libraries when present, so segments drawn with different drivers
+are not joined. Measurements: `docs/research/render-gpu-container-2026-12-04.md`.

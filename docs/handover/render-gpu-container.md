@@ -1,6 +1,6 @@
 # Handover: the job container on the graphics card (`RENDER_MODE=sandbox-gpu`)
 
-Status: IN PROGRESS (Implementer, 2026-12-04). Updated after each finished step.
+Status: DONE by the Implementer (2026-12-04), uncommitted, awaiting the Orchestrator and a Verifier. Results: `docs/research/render-gpu-container-2026-12-04.md`.
 
 ## The task (stands alone)
 
@@ -29,7 +29,7 @@ driver 595.84, RTX 2060 6 GB.
 the toolkit injects the driver's user-space libraries (`libEGL_nvidia.so.0`, `libGLESv2_nvidia.so.2`,
 `libGLX_nvidia.so.0`, `libnvidia-glcore`, `libnvidia-eglcore`, ... at 595.84), `/usr/share/glvnd/egl_vendor.d/10_nvidia.json`,
 `/etc/vulkan/icd.d/nvidia_icd.json` and the EGL external-platform files. Device nodes added: `/dev/nvidia0`,
-`/dev/nvidiactl`, `/dev/nvidia-modeset`, `/dev/nvidia-uvm`, `/dev/nvidia-uvm-tools`, `/dev/nvidia-caps/`.
+`/dev/nvidiactl`, `/dev/nvidia-modeset`, `/dev/nvidia-uvm`, `/dev/nvidia-uvm-tools` (and `/dev/nvidia-caps/`, seen only when the probe ran as root).
 No library had to be added to the image.
 
 By hand, hardened as lib/host does (`--network none --user 1001:1001 --read-only --cap-drop ALL
@@ -57,7 +57,7 @@ without it). `--gpus` makes the toolkit run as a prestart hook in "legacy" mode 
 `--gpus all,capabilities=graphics` both gave exactly the same mounts as the default (libcuda, nvidia-smi, nvoptix,
 the Xorg driver modules too). Narrowing it needs a host-side toolkit setting (not done; no sudo).
 - devices: `/dev/nvidia0`, `/dev/nvidiactl`, `/dev/nvidia-modeset`, `/dev/nvidia-uvm`, `/dev/nvidia-uvm-tools`,
-  `/dev/nvidia-caps/`, and the card's DRM nodes `/dev/dri/card1`, `/dev/dri/renderD128` (the job user can open them:
+  and the card's DRM nodes `/dev/dri/card1`, `/dev/dri/renderD128` (the job user can open them:
   the toolkit adds groups 44 `video` and 992 `render` to the process);
 - files: the driver's libraries, binaries (`nvidia-smi`, `nvidia-persistenced`, `nvidia-cuda-mps-*`,
   `nvidia-debugdump`), firmware, the EGL/GLVND/Vulkan JSON files, `/proc/driver/nvidia/params`;
@@ -71,31 +71,89 @@ the Xorg driver modules too). Narrowing it needs a host-side toolkit setting (no
 - A card that does not exist: `--gpus device=7` fails at `docker run` with `nvidia-container-cli: device error: 7:
   unknown device`; `--device nvidia.com/gpu=7` with `unresolvable CDI devices`.
 
-## Code state
+## Code state (uncommitted; `npm run typecheck` clean as of this update)
 
-(Nothing changed yet when this was first written; the tree typechecks as it was.)
+Done, typechecks:
+- `engine/tools/page.mjs`: new `ENGINE_BROWSER` mode `gpu` = Playwright's bundled Chromium, headless, args
+  `--enable-gpu --ignore-gpu-blocklist --use-gl=angle --use-angle=gl-egl --no-sandbox`. `chrome` and `swiftshader`
+  unchanged; only the error text for an unknown mode names `gpu` too.
+- `worker/page.mjs`: exports `SOFTWARE_RENDERERS`, `DEFAULT_GPU_RENDERERS` (`NVIDIA`), `gpuRenderers()`
+  (reads `ENGINE_GPU_RENDERER`, comma-separated), `gpuRendererProblem(renderer, accepted)`. In `gpu` mode `openFilm`
+  refuses (`RenderError('renderer')`) a renderer naming software or none of the accepted substrings, and so does every
+  `fresh()` page. Other modes unchanged.
+- `worker/identity.mjs`: graphics part also hashes `libnvidia-glcore/eglcore/glsi/gpucomp/glvkspirv/tls` (none exist
+  in the software image).
+- `worker/index.d.mts`: `Mode` gains `'gpu'`.
+- `worker/Dockerfile.gpu` (+ `.dockerignore`): `worker/Dockerfile` plus a header, `ENV ENGINE_BROWSER=gpu` instead of
+  `swiftshader`, marker text names `Dockerfile.gpu`. `worker/Dockerfile` itself NOT changed.
+- `lib/host/types.ts`: `StartOptions.gpu?: GpuOptions` (`{ devices?: 'all' | '<index>' }`), error code `gpu-unavailable`.
+- `lib/host/docker.ts`: `gpuArgs(gpu)` -> `--gpus all,capabilities=graphics` (or `device=N,...`) and
+  `--tmpfs /run/nvidia-persistenced:ro,nosuid,nodev,noexec,size=1k,mode=0555`, appended after the `-e` env args,
+  before `--entrypoint`; `startArgs(..., stage?, gpu?)` adds them only when `gpu` is given. `checkGpuRuntime()`
+  (`docker info` Runtimes must include `nvidia`, else `gpu-unavailable`); a failed `docker run` with gpu whose
+  stderr looks like a GPU error becomes `gpu-unavailable`. Exported from `lib/host/index.ts`.
+- `lib/render/config.ts`: `RenderMode` adds `sandbox-gpu` (exact value `sandbox-gpu` only); `RenderConfig.gpu`
+  (null in other modes) from `RENDER_GPU_IMAGE` (required, no default), `RENDER_GPU_DEVICES` (default all),
+  `RENDER_GPU_RENDERER` (default NVIDIA). Unknown-mode message still starts `RENDER_MODE must be`.
+- `lib/render/box.ts`: `SandboxBox.start` passes `gpu` through. `lib/render/renderer.ts`: sandbox-gpu starts the box
+  with the GPU image, `gpu`, and start env `ENGINE_BROWSER=gpu`, `ENGINE_GPU_RENDERER=...`; `finish()` refuses
+  (`error`) if the record's mode is not `gpu` or its renderer fails `gpuRendererProblem`. `lib/render/index.ts`
+  exports the new names.
 
-Plan: `engine/tools/page.mjs` gains mode `gpu` (bundled Chromium + the gl-egl flags; default unchanged);
-`worker/page.mjs` refuses in `gpu` mode a renderer that names software or none of `ENGINE_GPU_RENDERER`'s substrings
-(default `NVIDIA`); `worker/Dockerfile.gpu` = `worker/Dockerfile` with `ENGINE_BROWSER=gpu` and its own marker;
-`lib/host` `StartOptions.gpu` (off by default) adds `--gpus <devices>` and `NVIDIA_DRIVER_CAPABILITIES`, with a
-preflight for the nvidia runtime and a clear start failure; `lib/render` mode `sandbox-gpu` (exact value only),
-`RENDER_GPU_IMAGE` required in that mode, control-plane check of the recorded renderer.
+- `tests/render-gpu-container.spec.ts`: written; its 5 Docker-free tests pass (`-t "reached only"`); the 3 Docker+GPU
+  tests (isolation, missing card, sandbox-gpu draft through lib/render on Postgres) not yet run.
+- `docs/research/render-gpu-container-2026-12-04.md`: started, IN PROGRESS (sections 1, 2, part of 4 written).
 
-## Remaining, in order
+- README notes written: `worker/README.md` (ENGINE_BROWSER/ENGINE_GPU_RENDERER rows, "The GPU image"),
+  `lib/render/README.md` (settings rows, a sandbox-gpu section, "Not built" line).
+- Picture check DONE (research section 3): all 105 frames inside the limits (0.5: 1.83 / 16.3; 0.25: 3.41 / 32.9).
+- Two and three at once DONE (research section 5): all fine, no lost contexts, ~1.2 GB card memory each, no slowdown.
+- Modal notes DONE (research section 6).
 
-1. Isolation checks of `--gpus` (mounts, devices, capabilities, no X/Wayland/docker socket/home).
-2. Code as planned above; typecheck.
-3. Build `viralfarm-worker:gpu-test`; picture check; two and three at once.
-4. Measurements; research file; tests; README notes.
+Not done yet: whole draft+final timings through lib/render at 2/4/8 cores (script: scratchpad `measure.mts`, run
+with `DATABASE_URL` = vitest.config.ts's local test URL, `npx tsx measure.mts <cpus> <concurrency> draft,final
+sandbox-gpu`); running the Docker part of the spec; tests/render-tool.spec.ts; final typecheck. Picture-check script: scratchpad `pic.mjs` = req-tech-39's measureScript over frames 0-104.
+
+## Whole-film timings (lib/render, sandbox-gpu; research section 4)
+
+Draft / final of the sample, running time: 2 cores / 2 browsers 105.0 / 292.5 s; 4/2 97.5 / 274.0 s; 8/4 81.7 / 226.9 s;
+8/8 80.5 / 223.4 s. Card busy 5-8 %, memory peak ~3.2 GB at 4 browsers. 60-second film, draft + final, linear
+projection: 44 min (8/4) to 57 min (2/2).
+
+## Tests run at the end
+
+- `tests/render-gpu-container.spec.ts`: 8 passed (8).
+- `tests/render-tool.spec.ts`: 24 passed (24).
+- `tests/req-tech-42.spec.ts`: 6 passed, 1 FAILED, not from this work: the image `viralfarm-worker:test` holds
+  `node_modules/@anthropic-ai/claude-agent-sdk/*.mjs|js` and `jose/dist/webapi/key/import.js`, which match the
+  credential guard's shapes and are not in that test's allow-list (the package files are not this task's).
+- `npm run typecheck`: clean.
+
+## Remaining (not this task's, or not done)
+
+- Nothing of the brief left undone except: a real 15- and 60-second film not rendered (projections only); the
+  x264 encode not separated from the totals; nothing tried on Modal.
 
 ## Measurements so far
 
-None yet beyond the renderer strings.
+- One 30-frame full-size segment (frames 60-89) via `worker/render.mjs` in the hardened GPU container, 8 cores:
+  totalMs 42.6 s, checkMs 9.2 s (SwiftShader 4 cores in worker/README.md: 69.6 s).
+- Per frame, frames 60-89, `renderAt` call vs capture (`still()`: GPU finish + read-back + PNG encode), GPU container:
+
+| cores | full: draw / capture ms | 0.5: draw / capture ms |
+|---|---|---|
+| 2 | 279 / 659 | 274 / 191 |
+| 4 | 282 / 650 | 269 / 187 |
+| 8 | 281 / 656 | 268 / 187 |
+
+  Cores make no difference to drawing; the full-size capture (PNG encode of 1080x1920) is 70 % of a frame. The draw
+  time does not shrink with scale either (CPU-side work in renderAt: motion-blur sub-frames, posing, lettering?).
 
 ## Images and containers created
 
-None kept. The by-hand probes used `docker run --rm` on `viralfarm-worker:test` (read only; not rebuilt).
+- `viralfarm-worker:gpu-test` (rebuilt 22:4x after the README edit, identity 3508946b307fb734; built from `worker/Dockerfile.gpu`; rebuild after any change in `engine/` or `worker/`:
+  `docker build -f worker/Dockerfile.gpu -t viralfarm-worker:gpu-test .`; remove: `docker rmi viralfarm-worker:gpu-test`).
+- No containers left (all runs `--rm`). `viralfarm-worker:test` untouched (still 217bf28b2811).
 
 ## Traps
 

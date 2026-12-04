@@ -42,7 +42,10 @@ export function measuredParts(inImage = fs.existsSync(IMAGE_ID_FILE)) {
   const browsers = process.env.PLAYWRIGHT_BROWSERS_PATH || '/ms-playwright';
   parts.push(['browser', named(browsers, ['chromium'])]);
   parts.push(['fonts', ['/usr/share/fonts', '/etc/fonts', '/opt/viralfarm/fontconfig', ...named(lib, ['libfontconfig', 'libfreetype', 'libharfbuzz'])]]);
-  parts.push(['graphics', [...named(lib, ['libGL', 'libEGL', 'libgallium', 'libvulkan', 'libLLVM', 'libglapi', 'libgbm']), path.join(lib, 'dri')]]);
+  // libnvidia-*: in a container started with the graphics card (worker/Dockerfile.gpu) the NVIDIA driver's graphics
+  // libraries are put in by the host's container toolkit and decide the pixels; none exists in the software image, so
+  // they change nothing there. (libEGL_nvidia, libGLESv2_nvidia and libGLX_nvidia are already under libGL / libEGL.)
+  parts.push(['graphics', [...named(lib, ['libGL', 'libEGL', 'libgallium', 'libvulkan', 'libLLVM', 'libglapi', 'libgbm', 'libnvidia-glcore', 'libnvidia-eglcore', 'libnvidia-glsi', 'libnvidia-gpucomp', 'libnvidia-glvkspirv', 'libnvidia-tls']), path.join(lib, 'dri')]]);
   parts.push(['ffmpeg', ['/usr/bin/ffmpeg', ...named(lib, ['libavcodec', 'libavformat', 'libavfilter', 'libavutil', 'libswscale', 'libswresample', 'libpostproc', 'libx264'])]]);
   return parts;
 }

@@ -16,7 +16,10 @@ No product value has a default; a missing or malformed one throws, naming it, wh
 
 | Name | Meaning |
 |---|---|
-| `RENDER_MODE` | `sandbox` (or unset): production. `local-gpu-test-only`: TEST-ONLY, below. Anything else throws. |
+| `RENDER_MODE` | `sandbox` (or unset): production. `sandbox-gpu`: the same container with the graphics card, below. `local-gpu-test-only`: TEST-ONLY, below. Anything else throws. |
+| `RENDER_GPU_IMAGE` | `sandbox-gpu` only, required there: the GPU worker image (`worker/Dockerfile.gpu`). Ignored in the other modes. |
+| `RENDER_GPU_DEVICES` | `sandbox-gpu` only: `all` (default) or one card's index. |
+| `RENDER_GPU_RENDERER` | `sandbox-gpu` only: comma-separated substrings, one of which the WebGL renderer must contain (default `NVIDIA`). Software is refused whatever it says. |
 | `RENDER_BLOCK_SECONDS` | Whole seconds of running time in one block. Open (REQ-PROD-61). |
 | `RENDER_USD_MICROS_PER_SECOND` | What a second of the renderer costs ViralFarm, millionths of a dollar. A block's price is this × the block. |
 | `LOOK_MAX_FRAMES` | The most frames one `look_at_frames` returns (1 to 20). lib/runner's tool schema uses it. |
@@ -64,6 +67,17 @@ the check limits) and lib/host's (`JOB_RENDER_CPUS`, `JOB_RENDER_MEMORY_MB`, ...
 the final each way: every image is model input the creator pays for; the whole picture, the hook text and the
 captions stay legible). A time past the end gives the last frame. At most `LOOK_MAX_FRAMES` a request. No credits.
 
+## `RENDER_MODE=sandbox-gpu`: the job container on the graphics card
+
+The same job container as `sandbox` (no network, read-only root, the same user, limits and mounts, the image checks),
+started with lib/host's `gpu` option (`--gpus <devices>,capabilities=graphics` and a mask over the host's
+`nvidia-persistenced` socket; nothing else) from `RENDER_GPU_IMAGE`, with `ENGINE_BROWSER=gpu` and
+`ENGINE_GPU_RENDERER` set for every command in it. Selected only by that exact value. It never falls back to software:
+a machine without NVIDIA's container runtime or without the card fails at start (`gpu-unavailable`, the render fails
+with nothing drawn); the worker refuses any renderer string that names software or none of the accepted cards, on the
+run's page and every fresh page; and the control plane checks the record's renderer and mode again. What `--gpus` adds
+to the container, and the measurements: `docs/research/render-gpu-container-2026-12-04.md`.
+
 ## TEST-ONLY: `RENDER_MODE=local-gpu-test-only`
 
 **In this mode the agent's film code runs UNSANDBOXED on the machine that runs the tool**: in the system Chrome, on the
@@ -90,4 +104,4 @@ no resource limits. It exists to render fast on a developer's machine with a gra
 - An exact bound on unpaid running time: the next block's charge is made at the boundary, while the render runs; if it
   is refused, the render ran for one database round trip and the stop into a block nobody paid for.
 - Measured token cost of one 360 × 640 frame (no evidence file yet; measure before tuning the size).
-- The graphics-card path inside a container (a GPU passed into the job container): not tried.
+- The graphics-card path on a hosted service (Modal): not tried; see the research file's notes.

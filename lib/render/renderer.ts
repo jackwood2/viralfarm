@@ -25,11 +25,11 @@ import { probeFilm, type ProbeResult } from '../pipeline/probe';
 import { WORKSPACE } from '../projects/types';
 import type { CheckReport, RenderRequest, RenderResult, Renderer, TechnicalFault } from '../runner/tools';
 import { resolveInside, WorkspaceError } from '../runner/workspace';
-import { isRenderOutput } from '../../worker/page.mjs';
+import { gpuRendererProblem, isRenderOutput } from '../../worker/page.mjs';
 import { runInBlocks, type BlockEvent, type Clock, type RunningRender } from './blocks';
 import { IMAGE_ROOT, LocalBox, SandboxBox, type RenderBox } from './box';
 import { expected, technicalFaults, videoReports, type Word } from './checks';
-import { readRenderConfig, workerEnv, type Env, type RenderConfig } from './config';
+import { readRenderConfig, workerEnv, type Env, type RenderConfig, type RenderMode } from './config';
 import { DRIVER_SCRIPT, parseDriverOutput, type DriverResult, type DriverSpec } from './driver';
 
 type Db = Parameters<typeof chargeUpfront>[0];
@@ -39,7 +39,7 @@ export interface RenderLogEntry { level: 'info' | 'warn' | 'error'; event: strin
 
 /** What one render did, for the host's records, the tests and the measurements. */
 export interface RenderInfo {
-  renderId: string; kind: 'draft' | 'final'; mode: 'sandbox' | 'local-gpu'; unsandboxed: boolean;
+  renderId: string; kind: 'draft' | 'final'; mode: RenderMode; unsandboxed: boolean;
   outcome: 'video' | 'technical' | 'credits' | 'error';
   blocks: number; costMicroCredits: number; runningMs: number; blockEvents: BlockEvent[];
   renderer: string | null; frames: number | null; filmSeconds: number | null;
@@ -98,7 +98,7 @@ export class RenderTool implements Renderer {
   private readonly env: Env;
   private readonly log: (e: RenderLogEntry) => void;
   private host: WorkerHost | null;
-  readonly mode: 'sandbox' | 'local-gpu';
+  readonly mode: RenderMode;
 
   constructor(private readonly o: RenderToolOptions) {
     this.env = o.env ?? process.env;
@@ -261,6 +261,15 @@ export class RenderTool implements Renderer {
           this.host ??= new DockerHost();
           // the render container's limits as the render's own settings give them (JOB_RENDER_*, then JOB_*: lib/host)
           box = await SandboxBox.start(this.host, { jobId: `render-${job.id.slice(0, 8)}`, namePrefix: p.containerPrefix, image: p.workerImage, limits: hostConfig(this.env, 'render').limits });
+        } else if (cfg.mode === 'sandbox-gpu') {
+          this.host ??= new DockerHost();
+          // the same container with the card (lib/host's gpu option) and the GPU image; every command in it (the driver
+          // and lib/pipeline's probe) draws in gpu mode and refuses a renderer that is not an accepted card
+          const g = cfg.gpu!;
+          box = await SandboxBox.start(this.host, {
+            jobId: `render-${job.id.slice(0, 8)}`, namePrefix: p.containerPrefix, image: g.image, limits: hostConfig(this.env, 'render').limits,
+            gpu: { devices: g.devices }, env: { ENGINE_BROWSER: 'gpu', ENGINE_GPU_RENDERER: g.renderers.join(',') },
+          });
         } else {
           box = new LocalBox(`r-${job.id}`, boxEnv);
         }
@@ -313,6 +322,11 @@ export class RenderTool implements Renderer {
     }
     if (!out.file || !out.probe) return { ok: false, refused: 'error', message: `${tag}the render gave no video` };
     info.renderer = String(d.record.renderer ?? '');
+    // sandbox-gpu: the worker refused software already; the record is checked again here, on the control plane
+    if (cfg.mode === 'sandbox-gpu') {
+      const why = d.record.mode !== 'gpu' ? `the render ran in browser mode "${String(d.record.mode)}", not gpu` : gpuRendererProblem(info.renderer, cfg.gpu!.renderers);
+      if (why) return { ok: false, refused: 'error', message: `the ${job.kind} was not drawn on the graphics card (RENDER_MODE=sandbox-gpu never falls back to software; ViralFarm's fault): ${why}` };
+    }
     info.frames = d.record.frames ?? null;
     info.filmSeconds = out.probe.end;
     const p = cfg.pipeline;

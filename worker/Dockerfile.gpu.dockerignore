@@ -1,0 +1,7 @@
+# Build context for worker/Dockerfile.gpu: the same as worker/Dockerfile.dockerignore (only what the image needs).
+*
+!package.json
+!package-lock.json
+!engine
+!worker
+worker/**/*.partial.mp4

@@ -38,6 +38,8 @@
 //   -e HOME=/tmp              the user's home in the image is read-only; fontconfig and Chromium write caches.
 //   --ulimit core=0           no core dumps (they could hold anything the process held).
 //   --hostname job            the control plane's host name is not leaked.
+//   (gpu option only)         `--gpus ...` and a mask over the driver daemon's socket, nothing else: see gpuArgs below.
+//                             Off unless StartOptions.gpu is given; without it these arguments are not there at all.
 //   sleep <maxSeconds>        the main process: when the total time is up it ends, the container stops, every
 //                             process in it dies and --rm deletes it, whether or not the control plane is alive.
 //
@@ -54,7 +56,7 @@ import { openSafeFile, realDestination } from './files';
 import { assertNoSecrets, assertSafeEnv, SECRET_NAME } from './secrets';
 import { packTar, StrictTarStream, type EntrySink } from './tar';
 import {
-  HostError, type ContainerLimits, type CopyOutOptions, type CopyOutResult, type CopyOutToResult, type FileSet, type JobContainer, type SavedFile,
+  HostError, type ContainerLimits, type CopyOutOptions, type CopyOutResult, type CopyOutToResult, type FileSet, type GpuOptions, type JobContainer, type SavedFile,
   type RunOptions, type RunResult, type StartOptions, type WorkerHost,
 } from './types';
 
@@ -135,8 +137,36 @@ const JOB_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const NAME_PREFIX = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,40}$/;
 const IMAGE = /^[a-z0-9][a-z0-9._\/:@-]{0,254}$/;
 
-/** The `docker run` arguments for a job's container. Exported so a test can read exactly what is passed. */
-export function startArgs(name: string, jobId: string, image: string, limits: ContainerLimits, cfg: HostConfig, env: [string, string][], stage?: string): string[] {
+/** `all` or one card's index. */
+const GPU_DEVICES = /^(all|\d{1,2})$/;
+
+/**
+ * The arguments the `gpu` option adds to `docker run`, and nothing else changes (RENDER_MODE=sandbox-gpu; measured
+ * 2026-12-04 with Docker 29 and NVIDIA Container Toolkit 1.19.1, docs/research/render-gpu-container-2026-12-04.md):
+ *   --gpus <all | device=N>,capabilities=graphics
+ *       the NVIDIA runtime hook puts in the card's device nodes (/dev/nvidia0, /dev/nvidiactl, /dev/nvidia-modeset,
+ *       /dev/nvidia-uvm, /dev/nvidia-uvm-tools, and the card's DRM nodes under /dev/dri), the
+ *       driver's user-space libraries, tools and configuration files (read-only binds), and adds the groups `video`
+ *       and `render` to the process so the job's user can open those nodes. It adds NO Linux capability (all stay
+ *       dropped), no network interface, no host socket but the one masked below, nothing from the host's home, X or
+ *       Wayland. `capabilities=graphics` states what is needed; this toolkit version injects its whole driver set
+ *       anyway (measured: the same mounts with and without it).
+ *   --tmpfs /run/nvidia-persistenced:ro,...,size=1k
+ *       the hook also binds the host's nvidia-persistenced socket (world-writable) into the container; a job could
+ *       talk to that host daemon. An empty read-only folder over it hides it (measured: connect fails, ENOENT) and
+ *       drawing does not need it.
+ */
+export function gpuArgs(gpu: GpuOptions): string[] {
+  const devices = gpu.devices ?? 'all';
+  if (!GPU_DEVICES.test(devices)) throw new HostError('bad-input', `gpu.devices is "all" or one card's index, not ${JSON.stringify(devices)}`);
+  return ['--gpus', `${devices === 'all' ? 'all' : `device=${devices}`},capabilities=graphics`, '--tmpfs', '/run/nvidia-persistenced:ro,nosuid,nodev,noexec,size=1k,mode=0555'];
+}
+
+/**
+ * The `docker run` arguments for a job's container. Exported so a test can read exactly what is passed. Without
+ * `gpu` they are what they were before the option existed (tests/render-gpu-container.spec.ts compares).
+ */
+export function startArgs(name: string, jobId: string, image: string, limits: ContainerLimits, cfg: HostConfig, env: [string, string][], stage?: string, gpu?: GpuOptions): string[] {
   const [uid, gid] = cfg.user.split(':');
   const fsOpts = 'rw,nosuid,nodev,noexec';
   return [
@@ -163,6 +193,7 @@ export function startArgs(name: string, jobId: string, image: string, limits: Co
     '--workdir', cfg.workDir,
     '-e', 'HOME=/tmp',
     ...env.flatMap(([k, v]) => ['-e', `${k}=${v}`]),
+    ...(gpu ? gpuArgs(gpu) : []),
     '--entrypoint', 'sleep',
     image, String(limits.maxSeconds),
   ];
@@ -387,6 +418,16 @@ export async function checkImage(image: string): Promise<void> {
   assertNoSecrets(items.map(([where, text]) => [`${where} (image ${image})`, text]));
 }
 
+/** What `docker run --gpus` says when the card or the NVIDIA runtime is missing (measured, and Docker's own wording). */
+const GPU_START_ERROR = /nvidia|could not select device driver|unknown device|gpu|cdi device/i;
+
+/** The Docker daemon must have NVIDIA's container runtime for `--gpus` to give a container the card. */
+export async function checkGpuRuntime(): Promise<void> {
+  const r = await docker(['info', '--format', '{{json .Runtimes}}'], { timeoutMs: 30_000 });
+  if (r.code !== 0) throw new HostError('host-unavailable', `cannot ask the Docker daemon for its runtimes: ${r.stderr.toString().trim().slice(0, 300)}`);
+  if (!/"nvidia"/.test(r.stdout.toString())) throw new HostError('gpu-unavailable', 'this Docker daemon has no NVIDIA container runtime (NVIDIA Container Toolkit), so no container can be given the graphics card; a container with the card is never started without it');
+}
+
 export class DockerHost implements WorkerHost {
   readonly kind = 'docker-local';
 
@@ -407,16 +448,20 @@ export class DockerHost implements WorkerHost {
     const prefix = opts.namePrefix ?? 'vf-job-';
     if (!NAME_PREFIX.test(prefix)) throw new HostError('bad-input', `bad name prefix ${JSON.stringify(prefix)}`);
     const name = `${prefix}${opts.jobId}-${crypto.randomBytes(4).toString('hex')}`;
-    const args = startArgs(name, opts.jobId, image, limits, cfg, env, opts.stage);
+    if (opts.gpu !== undefined && (opts.gpu === null || typeof opts.gpu !== 'object')) throw new HostError('bad-input', 'gpu is { devices?: "all" | "<index>" } or absent');
+    const args = startArgs(name, opts.jobId, image, limits, cfg, env, opts.stage, opts.gpu);
     assertNoSecrets(args.map((a, i) => [`docker run argument ${i}`, a]));
 
     const v = await docker(['version', '--format', '{{.Server.Version}}'], { timeoutMs: 30_000 });
     if (v.code !== 0 || !v.stdout.toString().trim()) throw new HostError('host-unavailable', `the Docker daemon does not answer: ${v.stderr.toString().trim().slice(0, 300)}`);
+    if (opts.gpu) await checkGpuRuntime();
     await checkImage(image);
     const r = await docker(args, { timeoutMs: 120_000 });
     if (r.code !== 0) {
       await docker(['rm', '-f', '-v', name], { timeoutMs: 60_000 }).catch(() => undefined);
-      throw new HostError('start-failed', `docker run failed: ${r.stderr.toString().trim().slice(0, 500)}`);
+      const said = r.stderr.toString().trim().slice(0, 500);
+      if (opts.gpu && GPU_START_ERROR.test(said)) throw new HostError('gpu-unavailable', `the graphics card asked for (${args[args.indexOf('--gpus') + 1]}) is not available on this machine; a container with the card is never started without it. docker said: ${said}`);
+      throw new HostError('start-failed', `docker run failed: ${said}`);
     }
     return new DockerJobContainer(opts.jobId, name, limits, cfg, env);
   }

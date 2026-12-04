@@ -52,6 +52,30 @@ function expectedRenderer(mode) {
   return null;
 }
 
+/** Names in a WebGL renderer string that mean software drawing: never accepted in `gpu` mode, whatever the setting. */
+export const SOFTWARE_RENDERERS = /swiftshader|llvmpipe|lavapipe|softpipe|software|subzero|\bwarp\b/i;
+/** ENGINE_GPU_RENDERER's default: the substrings, one of which a `gpu` mode renderer must contain. */
+export const DEFAULT_GPU_RENDERERS = ['NVIDIA'];
+
+/** ENGINE_GPU_RENDERER (comma-separated substrings, compared without regard to case) as a list; the default if unset. */
+export function gpuRenderers(raw = process.env.ENGINE_GPU_RENDERER) {
+  const list = String(raw ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+  return list.length ? list : [...DEFAULT_GPU_RENDERERS];
+}
+
+/**
+ * Why `renderer` is not an accepted graphics card, or null if it is: in `gpu` mode (worker/Dockerfile.gpu) the
+ * browser can fall back to software with no error (no card: Mesa's llvmpipe; wrong flags: SwiftShader), so the
+ * renderer string must name one of `accepted` and nothing that is software.
+ */
+export function gpuRendererProblem(renderer, accepted = gpuRenderers()) {
+  const r = String(renderer ?? '');
+  if (!r) return 'the page reports no WebGL renderer';
+  if (SOFTWARE_RENDERERS.test(r)) return `the browser is drawing in software ("${r}"), not on the graphics card`;
+  if (!accepted.some((a) => r.toLowerCase().includes(a.toLowerCase()))) return `the browser is drawing with "${r}", which names none of the accepted graphics cards (ENGINE_GPU_RENDERER: ${accepted.join(', ')})`;
+  return null;
+}
+
 /**
  * Opens the film at `scale`. Returns { page, browser, renderer, browserVersion, end, shots, kinds, width,
  * height, blocked, loaded, pageLog, said(), check(), fresh(), close() }. Throws a RenderError if the page
@@ -96,6 +120,7 @@ export async function openFilm({ film, mode = process.env.ENGINE_BROWSER || 'chr
     const want = expectedRenderer(mode);
     if (!p.renderer) throw new RenderError('renderer', 'the page has no WebGL renderer');
     if (want && !want.test(p.renderer)) throw new RenderError('renderer', `the browser is drawing with "${p.renderer}", not the renderer this mode needs (${want})`);
+    if (mode === 'gpu') { const why = gpuRendererProblem(p.renderer); if (why) throw new RenderError('renderer', `${why}: gpu mode never falls back to software`); }
     const info = await page.evaluate(() => ({ end: window.filmEnd, shots: window.shotTimes, kinds: window.shotKinds || {} }));
     let seenThrown = thrown.length;
     const check = () => {
@@ -120,6 +145,13 @@ export async function openFilm({ film, mode = process.env.ENGINE_BROWSER || 'chr
       }
       seenThrown = thrown.length;
       check();
+      // in gpu mode every fresh page's renderer is checked too: a graphics process that crashed and came back in
+      // software would otherwise draw the time check's frames in software, unnoticed
+      if (mode === 'gpu') {
+        const r2 = await q.page.evaluate(() => window.engineRenderer).catch(() => null);
+        const why = gpuRendererProblem(r2);
+        if (why) { await q.close(); throw new RenderError('renderer', `a fresh page: ${why}: gpu mode never falls back to software`); }
+      }
       return { page: q.page, close: q.close, check, said };
     };
     return { page, browser: p.browser, renderer: p.renderer, browserVersion: p.browser.version(), end: info.end, shots: info.shots, kinds: info.kinds,
