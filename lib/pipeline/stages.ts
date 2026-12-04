@@ -17,8 +17,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  totalTokens, validateTimeline, validateTimelineText,
-  type AgentConfig, type AgentRunner, type AgentStage, type GuideSource, type RunEnd, type Timeline, type UsageReport,
+  containerTools, localFolderTools, mirroredTools, pricingForStage, totalTokens, validateTimeline, validateTimelineText,
+  type AgentConfig, type AgentRunner, type AgentStage, type AgentTools, type CallRecord, type Ceilings, type GuideSource, type RunEnd,
+  type StageInputs, type Timeline, type UsageReport,
 } from '../agent';
 import type { FileSet, WorkerHost } from '../host';
 import { readFolder } from '../host';
@@ -29,7 +30,7 @@ import {
 } from './checks';
 import type { PipelineConfig } from './config';
 import { copyIn, renderInContainer, throwIfAborted, withJobContainer, filmUrl } from './container';
-import { agentCost, combineCosts, computeCost, type StageCost } from './costs';
+import { agentCallsCost, agentCost, combineCosts, computeCost, type StageCost } from './costs';
 import { errorText, type Log } from './log';
 import { probeFilm } from './probe';
 import { beatSpans, renderBeats, validateScene, type RenderBeat, type SceneDeclaration } from './scene';
@@ -107,16 +108,33 @@ export function filesHash(files: FileSet): string {
 // The agent
 // ---------------------------------------------------------------------------------------------
 
-async function runAgent(ctx: StageContext, stage: AgentStage, workDir: string, ceilings = ctx.agentConfig.ceilings[stage]): Promise<{ end: RunEnd; cost: StageCost }> {
+/**
+ * Runs the agent for a stage. The worker's abort signal goes to the runner (a lost claim stops it), and so does a
+ * beforePaidCall that refuses any call once the claim is lost; the model and its tiers, the stage's typed inputs,
+ * and the tools it acts through (in the job's container when the stage has one, else the local work folder, where
+ * commands are refused). The cost is priced per call at the tier each call was billed at (lib/agent).
+ */
+async function runAgent(
+  ctx: StageContext, stage: AgentStage, workDir: string, ceilings: Ceilings = ctx.agentConfig.ceilings[stage],
+  extra: { inputs?: StageInputs; tools?: AgentTools } = {},
+): Promise<{ end: RunEnd; cost: StageCost }> {
   let last: UsageReport = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, rounds: 0 };
+  const calls: CallRecord[] = [];
   const slot = ctx.costs.length;
   ctx.costs.push(NO_COST);
   const end = await ctx.agent.run({
     stage, workDir, guide: ctx.guide, ceilings,
-    onUsage: (u) => { last = u; ctx.costs[slot] = agentCost(u, ctx.agentConfig); },
+    pricing: pricingForStage(stage, ctx.agentConfig, ceilings),
+    inputs: extra.inputs,
+    tools: extra.tools ?? localFolderTools(workDir, { signal: ctx.signal }),
+    signal: ctx.signal,
+    beforePaidCall: () => (ctx.signal.aborted ? { ok: false, reason: 'the worker no longer holds the claim' } : { ok: true }),
+    onUsage: (u) => { last = u; if (!calls.length) ctx.costs[slot] = agentCost(u, ctx.agentConfig); },
+    onCall: (c) => { calls.push(c); ctx.costs[slot] = agentCallsCost(calls, ctx.agentConfig); },
   });
   last = end.usage;
-  const cost = agentCost(last, ctx.agentConfig);
+  // a runner that reports its calls is priced per call; one written before calls existed, from its usage
+  const cost = end.calls ? agentCallsCost(end.calls, ctx.agentConfig) : agentCost(last, ctx.agentConfig);
   ctx.costs[slot] = cost;
   ctx.log({ level: 'info', component: 'pipeline.agent', ...ids(ctx), message: 'agent run ended', outcome: end.outcome.kind, rounds: last.rounds, tokens: totalTokens(last), costMicros: cost.costMicros });
   return { end, cost };
@@ -143,15 +161,17 @@ function agentDir(ctx: StageContext, name: string): string {
 
 export const screen: StageRunner = async (ctx) => {
   const dir = agentDir(ctx, 'screen');
-  writeAll(dir, pick(await ctx.store.get(inputRef(ctx.job.id)), ['idea.txt']));
-  const { end, cost } = await runAgent(ctx, 'screen', dir);
+  const idea = pick(await ctx.store.get(inputRef(ctx.job.id)), ['idea.txt']);
+  writeAll(dir, idea);
+  const { end, cost } = await runAgent(ctx, 'screen', dir, undefined, { inputs: { stage: 'screen', idea: idea.get('idea.txt')?.toString('utf8') ?? '' } });
   return notResult(end, cost) ?? { kind: 'finished', files: new Map([['screen.json', jsonBuffer({ passed: true })]]), cost };
 };
 
 export const timeline: StageRunner = async (ctx) => {
   const dir = agentDir(ctx, 'timeline');
-  writeAll(dir, pick(await ctx.store.get(inputRef(ctx.job.id)), ['idea.txt']));
-  const { end, cost } = await runAgent(ctx, 'timeline', dir);
+  const idea = pick(await ctx.store.get(inputRef(ctx.job.id)), ['idea.txt']);
+  writeAll(dir, idea);
+  const { end, cost } = await runAgent(ctx, 'timeline', dir, undefined, { inputs: { stage: 'timeline', idea: idea.get('idea.txt')?.toString('utf8') ?? '' } });
   const other = notResult(end, cost);
   if (other) return other;
   const out = end.outcome.kind === 'result' ? end.outcome.output : '';
@@ -167,7 +187,7 @@ export const sceneCode: StageRunner = async (ctx) => {
   const tl = await loadTimeline(ctx.store, ctx.job, ctx.config.timelineBounds);
   const dir = agentDir(ctx, 'scene');
   fs.writeFileSync(path.join(dir, 'timeline.json'), jsonBuffer(tl));
-  const { end, cost } = await runAgent(ctx, 'scene_code', dir);
+  const { end, cost } = await runAgent(ctx, 'scene_code', dir, undefined, { inputs: { stage: 'scene_code', timeline: tl } });
   const other = notResult(end, cost);
   if (other) return other;
   const film = without(readFolder(dir), INPUTS);
@@ -243,6 +263,9 @@ export const check: StageRunner = async (ctx) => {
   if (!draft) throw new Error('the render stage saved no draft.mp4');
   const ceilings = ctx.agentConfig.ceilings.check;
   const record: CheckRecord = { rounds: [], fixRounds: 0, passingDraftFilm: null, finalFilm: null, passingDraftRenderer: null, finalRenderer: null, finalChecks: [] };
+  // every agent call of every fix round, priced together and rounded once (lib/agent: callsCostMicros), so the
+  // stage's agent cost stays inside its worst case; a runner that reports no calls is priced from its usage
+  const agentCalls: CallRecord[] = [];
   const agentCosts: StageCost[] = [];
   let tokensUsed = 0;
   const local = agentDir(ctx, 'check');
@@ -256,7 +279,8 @@ export const check: StageRunner = async (ctx) => {
   ctx.costs.push(NO_COST);
   const total = (): StageCost => {
     ctx.costs[computeSlot] = compute();
-    return combineCosts([...agentCosts, ctx.costs[computeSlot]], 'check:agent+render-compute') ?? NO_COST;
+    const agent = agentCalls.length ? [agentCallsCost(agentCalls, ctx.agentConfig), ...agentCosts] : agentCosts;
+    return combineCosts([...agent, ctx.costs[computeSlot]], 'check:agent+render-compute') ?? NO_COST;
   };
 
   try {
@@ -286,8 +310,14 @@ export const check: StageRunner = async (ctx) => {
         writeAll(local, film);
         writeAll(local, pick(inputs.files, ['timeline.json', 'beats.json', 'words.json']));
         fs.writeFileSync(path.join(local, 'check-report.json'), jsonBuffer({ failures }));
-        const { end, cost } = await runAgent(ctx, 'check', local, { maxRounds: 1, maxTokens: Math.max(1, ceilings.maxTokens - tokensUsed) });
-        agentCosts.push(cost);
+        await copyIn(c, new Map([['check-report.json', jsonBuffer({ failures })]]), ctx.log, ids(ctx));
+        // the agent's tools act in this stage's container; what it writes is also kept in `local`, read back below
+        const tools = mirroredTools(localFolderTools(local, { signal: ctx.signal }), containerTools(c, { maxTimeoutMs: ctx.agentConfig.toolTimeoutMs ?? 120_000, signal: ctx.signal }));
+        const { end, cost } = await runAgent(ctx, 'check', local, { maxRounds: 1, maxTokens: Math.max(1, ceilings.maxTokens - tokensUsed) }, {
+          tools, inputs: { stage: 'check', timeline: inputs.tl, failures: failures.map((f) => ({ check: f.check, message: f.message })) },
+        });
+        if (end.calls) agentCalls.push(...end.calls);
+        else agentCosts.push(cost);
         tokensUsed += totalTokens(end.usage);
         const other = notResult(end, cost);
         if (other) return other.kind === 'refused' ? { ...other, cost: total() } : { kind: 'failed', error: (other as { error: string }).error, cost: total() };

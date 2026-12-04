@@ -1,0 +1,93 @@
+// The only request shape a runner can send to the model (REQ-TECH-53, REQ-PROD-44).
+//
+// The worst case bounds tokens at the standard, global prices of evidence 1.1. Some things a provider can be asked
+// for cost more than that, or cost something that is not tokens:
+//   fast mode                      dearer per token than the table (evidence 1.3: Opus 5.5 $8 / $40)
+//   US-only inference              1.1x on every token kind (evidence 1.3, `inference_geo: "us"`)
+//   web search                     $10 per 1,000 searches (evidence 1.4)
+//   code execution (Anthropic's)   $0.05 an hour per container past the free hours (evidence 1.4)
+//   Managed Agents session time    $0.08 per running hour (evidence 1.5)
+// None of them can be bounded by a token ceiling, so none can be expressed here. A request has exactly the fields
+// below, and `assertBoundableRequest` refuses at run time any other field at any level (TypeScript alone lets an
+// object with extra fields through). A real runner maps this shape to the provider's wire format field for field
+// and adds nothing: no `speed`, no `inference_geo`, no `service_tier`, no server tool (a tool here has no `type`,
+// so it is always sent as a client tool that runs in the job's container), no `container`, no `mcp_servers`.
+// The output limit is not the runner's to choose: `gatedModelCall` sets it (./budget.ts).
+
+/** A block of a message. `cache` asks for the prefix up to it to be cached for that long (both are inside the bound). */
+export type ContentBlock =
+  | { type: 'text'; text: string; cache?: '5m' | '1h' }
+  | { type: 'tool_use'; id: string; name: string; input: unknown }
+  | { type: 'tool_result'; toolUseId: string; content: string; isError?: boolean; cache?: '5m' | '1h' };
+
+export interface ModelMessage {
+  role: 'user' | 'assistant';
+  content: ContentBlock[];
+}
+
+/** A tool the model may call; it is run by the control plane in the job's container (./tools.ts). */
+export interface ClientTool {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+/** What a runner asks for. */
+export interface ModelCallRequest {
+  model: string;
+  system: string;
+  messages: ModelMessage[];
+  tools: ClientTool[];
+}
+
+/** What is sent: the request plus the output limit the gate gave it. */
+export interface SentModelCall extends ModelCallRequest {
+  maxOutputTokens: number;
+}
+
+const TOP = ['model', 'system', 'messages', 'tools'];
+const SENT = [...TOP, 'maxOutputTokens'];
+const MESSAGE = ['role', 'content'];
+const TOOL = ['name', 'description', 'inputSchema'];
+const BLOCK: Record<string, string[]> = {
+  text: ['type', 'text', 'cache'],
+  tool_use: ['type', 'id', 'name', 'input'],
+  tool_result: ['type', 'toolUseId', 'content', 'isError', 'cache'],
+};
+
+function only(o: unknown, allowed: string[], where: string): asserts o is Record<string, unknown> {
+  if (typeof o !== 'object' || o === null || Array.isArray(o)) throw new TypeError(`${where} must be an object`);
+  for (const k of Object.keys(o)) {
+    if (!allowed.includes(k)) throw new TypeError(`${where} has a field "${k}" the worst case cannot bound; a request may hold only ${allowed.join(', ')}`);
+  }
+}
+
+/** Throws unless `req` has exactly the shape above (with `sent`, also the output limit). */
+export function assertBoundableRequest(req: unknown, sent = false): asserts req is ModelCallRequest {
+  only(req, sent ? SENT : TOP, 'the request');
+  if (typeof req.model !== 'string' || !req.model) throw new TypeError('the request needs a model');
+  if (typeof req.system !== 'string') throw new TypeError('the request\'s system prompt must be text');
+  if (!Array.isArray(req.messages)) throw new TypeError('the request\'s messages must be a list');
+  if (!Array.isArray(req.tools)) throw new TypeError('the request\'s tools must be a list');
+  req.messages.forEach((m: unknown, i: number) => {
+    only(m, MESSAGE, `message ${i}`);
+    if (m.role !== 'user' && m.role !== 'assistant') throw new TypeError(`message ${i} has role "${String(m.role)}"`);
+    if (!Array.isArray(m.content)) throw new TypeError(`message ${i}'s content must be a list`);
+    m.content.forEach((b: unknown, j: number) => {
+      const type = (b as { type?: unknown })?.type;
+      const allowed = typeof type === 'string' ? BLOCK[type] : undefined;
+      if (!allowed) throw new TypeError(`message ${i} block ${j} has type "${String(type)}"; only text, tool_use and tool_result can be sent`);
+      only(b, allowed, `message ${i} block ${j}`);
+      const cache = (b as { cache?: unknown }).cache;
+      if (cache !== undefined && cache !== '5m' && cache !== '1h') throw new TypeError(`message ${i} block ${j} asks for a cache of "${String(cache)}"`);
+    });
+  });
+  req.tools.forEach((t: unknown, i: number) => {
+    only(t, TOOL, `tool ${i}`);
+    if (typeof t.name !== 'string' || !t.name) throw new TypeError(`tool ${i} needs a name`);
+  });
+  if (sent) {
+    const n = (req as { maxOutputTokens?: unknown }).maxOutputTokens;
+    if (!Number.isSafeInteger(n) || (n as number) < 1) throw new TypeError('the output limit must be a whole number of at least 1');
+  }
+}

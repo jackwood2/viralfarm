@@ -1,6 +1,6 @@
 // What each stage costs: the worst case reserved before it runs (REQ-PROD-44, 48; REQ-TECH-53, 59) and the
 // actual cost it reports when it ends (REQ-TECH-24, 47). Integer arithmetic on millionths of a dollar only.
-import { worstCaseForStage, type AgentConfig, type AgentStage, type ModelPrices, type UsageReport, type Timeline } from '../agent';
+import { callsCostMicros, worstCaseForStage, type AgentConfig, type AgentStage, type CallRecord, type ModelPrices, type UsageReport, type Timeline } from '../agent';
 import type { WorkerStage } from '../jobs';
 import type { PipelineConfig } from './config';
 import type { VoiceInterface } from './voice';
@@ -33,6 +33,18 @@ export function agentCost(usage: UsageReport, agent: AgentConfig, provider = `ag
   if (!prices) throw new Error(`no prices for model "${agent.model}"`);
   const tokens = usage.inputTokens + usage.outputTokens + usage.cacheReadTokens + usage.cacheWriteTokens;
   return { provider, unit: 'tokens', unitsUsed: tokens, costMicros: agentCostMicros(usage, prices) };
+}
+
+/**
+ * What an agent run cost, from its calls (lib/agent): each call at the tier its prompt was billed at, every token
+ * kind at its own rate (both cache-write durations apart), the exact sum rounded up once. A call whose answer never
+ * came back (the run was stopped) counts at its worst case. Never more than the stage's worst case.
+ */
+export function agentCallsCost(calls: CallRecord[], agent: AgentConfig, provider = `agent:${agent.model}`): StageCost {
+  const tokens = calls.reduce((s, c) => s + (c.usage
+    ? c.usage.inputTokens + c.usage.cacheReadTokens + c.usage.cacheWrite5mTokens + c.usage.cacheWrite1hTokens + c.usage.outputTokens
+    : c.promptTokens + c.maxOutputTokens), 0);
+  return { provider, unit: 'tokens', unitsUsed: tokens, costMicros: callsCostMicros(calls) };
 }
 
 /** The container's running time at the PLACEHOLDER compute rate, never above `bound`. */
