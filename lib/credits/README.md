@@ -106,9 +106,10 @@ direct SQL writer alike; through a pool the loser is refused for lack of cover.
   (naming it, `expires_entry_id`; zero if nothing is left). Idempotent. `expireDuePurchases(db, {now?})` does it
   for every creator with a purchase due; lib/ops runs it on its scheduler (`expire_due_purchases`, every 5
   minutes). Before it runs, `balance`, `canSpend`, `balanceParts` and the upfront cover check already leave the
-  lot out, and nothing is drawn from it, so the entry changes nothing a creator can observe. **Not covered**: the
-  `credit_balances` view (what a creator's own client reads) is a plain sum and shows such a lot until the
-  sweep's entry, at most one sweep interval.
+  lot out, and nothing is drawn from it, so the entry changes nothing a creator can observe. So does the
+  `credit_balances` view a creator's own client reads (below). The expiry instant has **one definition**, the
+  migration's SQL function `credits_read.purchase_expires_at(created_at, months)`: the insert trigger, the view and
+  this library (`buckets.ts` `purchaseExpiresAtSql`) all call it.
 - `balanceParts(db, creator)` — how the balance is made up: `{balanceMicroCredits, planMicroCredits,
   boughtMicroCredits, deficitMicroCredits, purchases}` (balance = plan + bought − deficit). For the team and
   the payment side; the creator sees one number.
@@ -134,9 +135,20 @@ order (exact, append-only; checked against the sum every time):
 - **A `rollover_expiry` takes plan credits only.** A **`purchase_expiry`** takes what is left of its lot.
 - Refunds are plan credits (the cap counts them; they expire at the turn of a creator without a plan).
 
-Cost: each turn, purchase expiry and `balanceParts` reads all of one creator's entries, and so do `balance`
-and `canSpend` while a purchase of the creator is past its expiry and not yet expired (at most one sweep
-interval).
+Cost: each turn, purchase expiry and `balanceParts` reads all of one creator's entries, and so do `balance`,
+`canSpend` and a read of the creator's `credit_balances` row while a purchase of the creator is past its expiry and
+not yet expired (at most one sweep interval).
+
+The three sweeps (`charge_pending_model_calls`, `expire_due_purchases`, `raise_open_model_calls`) run in the
+scheduler process `tools/ops/run-scheduler.ts` (with lib/ops' own three tasks; `DATABASE_URL` and the settings
+above from its environment; two copies at once are safe).
+
+**The `credit_balances` view** (fourth report's RISK: it was a plain sum, showing an expired purchase until the
+sweep) is the sum of the creator's entries less `credits_read.due_unexpired(creator, now())`: what is left of
+purchases past their expiry instant with no expiry entry yet, by the rules above. That function is a line-by-line
+port of `derive()` to PL/pgSQL (SECURITY INVOKER, so the reader's row-level security applies; it returns 0 after one
+indexed check when nothing is due). **Change one, change the other**: `tests/req-mon-14.spec.ts` checks the view
+equals `balance()` on 40 random histories, before and after the sweep.
 
 ## The gateway's Charger (`charger.ts`)
 
@@ -151,6 +163,8 @@ interval).
   row settled `charged` (exact) or `charged_floor` (a floor: also an `alerts` row of kind
   `model_call_floor` with the reason). The same settlement again does nothing; another one for a settled
   call throws `already_settled`.
+- `raise({kind: 'gateway_spill_rejected', detail})` — an `alerts` row the gateway raises when a line of its spill
+  file fails its keyed checksum (lib/gateway's `spillKey`): the line is not settled, the team looks.
 - `abandonCall({callId, reason, measured?})` — the row settled `abandoned` with nothing deducted, the
   measured cost and usage kept on it when given, and an `alerts` row of kind `model_call_abandoned`. A
   call already settled is left as it is.
@@ -199,7 +213,10 @@ reads `credit_model_calls` (it holds the provider cost); `service_role` may sele
 
 A creator (Supabase `authenticated`) may read, of their own entries only, the columns `id, creator_id,
 project_id, kind, micro_credits, billing_month, returns_entry_id, refund_reason, created_at` (column
-grants), and their row of the `credit_balances` view. Not the provider cost, either rate, who gave a
+grants), plus `expires_entry_id` and `expires_after_months` (which purchase an expiry closes, and how long a
+purchase lasts: the view needs them), and their row of the `credit_balances` view. Schema `credits_read` holds only
+the view's two functions (`purchase_expires_at`, `due_unexpired`); `authenticated` and `service_role` may use and
+execute them; `credits_private` stays closed to every API role. Not the provider cost, either rate, who gave a
 refund, or the key. Only the server writes: `service_role` may select and insert; no API role may update,
 delete or truncate, and triggers refuse update, delete and truncate to every connection, the owner
 included (a plain `TRUNCATE credit_entries` is refused by Postgres before the trigger, because

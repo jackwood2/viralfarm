@@ -16,7 +16,7 @@
 //
 // A run credential may carry a kind (lib/gateway issueRunCredential({ kind })): `screening` calls are charged as kind
 // screening, everything else as model, in the same table, under the same key model_call:<call id>.
-import type { CallKind, Charger, CloseCall, MeasuredCall } from '../gateway/types';
+import type { CallKind, Charger, CloseCall, GatewayAlert, MeasuredCall } from '../gateway/types';
 import { atomically as atomicallyAt, int, RC, type Db, type Tx } from './db';
 import { readSetting, type Env } from './config';
 import { CreditsError } from './errors';
@@ -166,6 +166,20 @@ export class CreditsCharger implements Charger {
    * Settles the call as abandoned (nothing deducted) and raises it. `measured`, when given (a deduction that failed
    * every retry), is kept on the row: its cost and usage. A call already settled is left as it is.
    */
+  /**
+   * Raises to the team something the gateway found that is not one call's settlement: an alerts row of the alert's kind
+   * (gateway_spill_rejected: a spill line whose keyed checksum did not hold, so it was not settled). Only ids, the
+   * claimed cost and the reason are kept, never a key or a credential.
+   */
+  async raise(alert: GatewayAlert): Promise<void> {
+    if (alert?.kind !== 'gateway_spill_rejected') throw new CreditsError(`unknown gateway alert kind ${String(alert?.kind).slice(0, 60)}`, 'invalid');
+    const detail: Record<string, string | number | null> = {};
+    for (const [k, v] of Object.entries(alert.detail ?? {})) {
+      if (/^[A-Za-z][A-Za-z0-9_]{0,40}$/.test(k) && (v === null || typeof v === 'number' || typeof v === 'string')) detail[k] = typeof v === 'string' ? v.slice(0, 300) : v;
+    }
+    await this.db.query(`insert into alerts (kind, detail) values ($1, $2::jsonb)`, [alert.kind, JSON.stringify(detail)]);
+  }
+
   async abandonCall(c: { callId: string; reason: string; measured?: MeasuredCall }): Promise<void> {
     const callId = uuid(c.callId, 'callId');
     const m = c.measured;

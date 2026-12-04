@@ -807,3 +807,163 @@ describe('REQ-TECH-70 (G3-1): a request body is bounded before it is parsed; a f
     }
   });
 });
+
+// ---------------------------------------------------------------------------------------------------------------
+// G4-1 of docs/verification/credits-gateway-4-2026-12-04.md: request bodies being received are bounded per request,
+// per creator and in all, and a body is not read until there is room for it.
+// ---------------------------------------------------------------------------------------------------------------
+describe('REQ-TECH-70 (G4-1): bytes of request bodies being received are bounded per request, per creator and in all; nothing is buffered before the credential is checked', () => {
+  /** A raw request: headers declaring `declared` bytes (or chunked), then `first` bytes of body; the rest held back. */
+  function hold(base: string, token: string | null, opts: { declared?: number; first?: number; chunked?: boolean } = {}) {
+    const u = new URL('/v1/messages', base);
+    const s = net.connect(Number(u.port), u.hostname);
+    let out = '';
+    s.on('data', (d) => { out += d.toString('latin1'); });
+    s.on('error', () => {});
+    const closed = new Promise<void>((r) => s.on('close', () => r()));
+    const lines = ['POST /v1/messages HTTP/1.1', `Host: ${u.host}`, 'content-type: application/json', 'anthropic-version: 2023-06-01'];
+    if (token) lines.push(`x-api-key: ${token}`);
+    if (opts.chunked) lines.push('transfer-encoding: chunked'); else lines.push(`content-length: ${opts.declared ?? 0}`);
+    s.write(lines.join('\r\n') + '\r\n\r\n');
+    const first = opts.first ?? 0;
+    if (first > 0) s.write(opts.chunked ? `${first.toString(16)}\r\n${'a'.repeat(first)}\r\n` : 'a'.repeat(first));
+    return {
+      socket: s,
+      /** The status line's code once a reply has begun, else null. */
+      status: () => (/^HTTP\/1\.1 (\d{3})/.exec(out)?.[1] ? Number(/^HTTP\/1\.1 (\d{3})/.exec(out)![1]) : null),
+      reply: () => out,
+      closed,
+      write: (data: string) => s.write(data),
+      destroy: () => s.destroy(),
+    };
+  }
+  const waitFor = async (f: () => boolean, ms = 5000) => { const end = Date.now() + ms; while (!f() && Date.now() < end) await sleep(10); return f(); };
+  const small = () => requestBody('claude-sonnet-5-5', false);
+
+  it('a body declaring more than maxRequestBytes is refused 413 (x-should-retry: false, Connection: close) before any of it is read; a body sent without a length is refused as soon as it passes the bound; a request with no valid credential is refused 401 and none of its body is held', async () => {
+    const g = createGateway({ upstreamBaseUrl: up.url, providerApiKey: KEY, charger, maxRequestBytes: 64 * 1024 });
+    const base = (await g.listen(0, '127.0.0.1')).url;
+    const token = g.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
+    try {
+      const big = hold(base, token, { declared: 64 * 1024 + 1 });
+      expect(await waitFor(() => big.status() !== null)).toBe(true);
+      expect(big.status()).toBe(413);
+      expect(big.reply()).toMatch(/x-should-retry: false/i);
+      expect(big.reply()).toMatch(/connection: close/i);
+      expect(JSON.parse(big.reply().slice(big.reply().indexOf('\r\n\r\n') + 4)).error.type).toBe('request_too_large');
+      await big.closed; // the gateway closed the connection: nothing more of the body is read
+      const chunked = hold(base, token, { chunked: true, first: 40 * 1024 });
+      chunked.write(`${(40 * 1024).toString(16)}\r\n${'a'.repeat(40 * 1024)}\r\n`);
+      expect(await waitFor(() => chunked.status() !== null)).toBe(true);
+      expect(chunked.status()).toBe(413);
+      const anon = hold(base, null, { declared: 50 * 1024 * 1024, first: 1024 });
+      const forged = hold(base, 'vfrun_forged', { declared: 50 * 1024 * 1024, first: 1024 });
+      expect(await waitFor(() => anon.status() !== null && forged.status() !== null)).toBe(true);
+      expect([anon.status(), forged.status()]).toEqual([401, 401]);
+      // not read: the gateway closes the connection after the 401 rather than taking the rest of the 50 MiB
+      expect(anon.reply()).toMatch(/connection: close/i);
+      await Promise.all([anon.closed, forged.closed]);
+      const st = g.stats();
+      // only the chunked body was ever held, and never more of it than the bound (the 413 came as it passed it)
+      expect(st.peakRequestBodyBytes).toBeGreaterThanOrEqual(40 * 1024);
+      expect(st.peakRequestBodyBytes).toBeLessThanOrEqual(64 * 1024);
+      expect(st.requestBodyBytes).toBe(0);
+      expect(st.bodiesRefused).toBe(2);
+      expect(up.requests).toHaveLength(0);
+      expect(charger.list()).toHaveLength(0);
+      for (const h of [chunked, anon, forged]) h.destroy();
+    } finally {
+      await g.close();
+    }
+  });
+
+  it('per creator: one creator\'s bodies still arriving hold at most requestBodyCreatorBytes; a further body of that creator is not read and waits for room, is let in when room is made, and is refused 429 (rate_limit_error, x-should-retry: false: the probe found the SDK does not retry it) past requestBodyWaitMs; another creator is served meanwhile; past requestBodyTotalBytes all creators wait', async () => {
+    const MiB = 1024 * 1024;
+    const g = createGateway({
+      upstreamBaseUrl: up.url, providerApiKey: KEY, charger,
+      maxRequestBytes: MiB, requestBodyCreatorBytes: 2 * MiB, requestBodyTotalBytes: 3 * MiB, requestBodyWaitMs: 400,
+    });
+    const base = (await g.listen(0, '127.0.0.1')).url;
+    const tA = g.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
+    const tB = g.issueRunCredential({ creatorId: 'bob', projectId: 'q' });
+    up.handle(jsonReply(messageJson('claude-sonnet-5-5', wireUsage({ input: 10, output: 1 }))));
+    try {
+      // alice: two bodies of 1 MiB declared, half sent, the rest held back: 2 MiB taken, her bound
+      const a1 = hold(base, tA, { declared: MiB, first: MiB / 2 });
+      const a2 = hold(base, tA, { declared: MiB, first: MiB / 2 });
+      expect(await waitFor(() => g.stats().requestBodyBytes === 2 * MiB)).toBe(true);
+      // a third body of alice's waits, nothing of it read, and is refused 429 after the wait
+      const t0 = Date.now();
+      const a3 = send(base, { headers: ANTHROPIC_HEADERS(tA), body: small() });
+      await sleep(100);
+      expect(g.stats().bodiesWaiting).toBe(1);
+      // bob is served meanwhile
+      expect((await send(base, { headers: ANTHROPIC_HEADERS(tB), body: small() })).status).toBe(200);
+      const r3 = await a3;
+      expect(r3.status).toBe(429);
+      expect(Date.now() - t0).toBeGreaterThanOrEqual(380);
+      expect(r3.headers['x-should-retry']).toBe('false');
+      expect(JSON.parse(r3.body.toString()).error.type).toBe('rate_limit_error');
+      // a fourth waits, and is let in as soon as one of alice's held bodies goes away
+      const a4 = send(base, { headers: ANTHROPIC_HEADERS(tA), body: small() });
+      await sleep(100);
+      expect(g.stats().bodiesWaiting).toBe(1);
+      a1.destroy();
+      expect((await a4).status).toBe(200);
+      // total: bob holds 1 MiB as well (alice 1 MiB + bob 1 MiB + ... ), then carol's body waits for the total
+      const b1 = hold(base, tB, { declared: MiB, first: 1000 });
+      const a5 = hold(base, tA, { declared: MiB, first: 1000 });
+      expect(await waitFor(() => g.stats().requestBodyBytes === 3 * MiB)).toBe(true);
+      charger.balances.set('carol', 1e9);
+      const tC = g.issueRunCredential({ creatorId: 'carol', projectId: 'r' });
+      const c1 = await send(base, { headers: ANTHROPIC_HEADERS(tC), body: small() });
+      expect(c1.status).toBe(429); // carol holds nothing, but all creators together are at requestBodyTotalBytes
+      for (const h of [a2, b1, a5]) h.destroy();
+      expect(await waitFor(() => g.stats().requestBodyBytes === 0)).toBe(true);
+      expect((await send(base, { headers: ANTHROPIC_HEADERS(tC), body: small() })).status).toBe(200);
+      await g.settled();
+      // nothing of a refused or abandoned body was forwarded or recorded
+      expect(up.requests.map((r) => r.body.toString())).toEqual([small(), small(), small()]);
+      expect(charger.list().map((c) => c.state)).toEqual(['closed', 'closed', 'closed']);
+    } finally {
+      await g.close();
+    }
+  });
+
+  it('a body that does not arrive within requestBodyTimeoutMs is refused 408 and its bytes are released; the bounds are checked when the gateway is made', async () => {
+    const g = createGateway({ upstreamBaseUrl: up.url, providerApiKey: KEY, charger, requestBodyTimeoutMs: 300 });
+    const base = (await g.listen(0, '127.0.0.1')).url;
+    const token = g.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
+    try {
+      const h = hold(base, token, { declared: 10_000, first: 5_000 });
+      expect(await waitFor(() => g.stats().requestBodyBytes === 10_000)).toBe(true);
+      expect(await waitFor(() => h.status() !== null, 3000)).toBe(true);
+      expect(h.status()).toBe(408);
+      expect(g.stats().requestBodyBytes).toBe(0);
+      h.destroy();
+    } finally {
+      await g.close();
+    }
+    const o = { upstreamBaseUrl: up.url, providerApiKey: KEY, charger };
+    expect(() => createGateway({ ...o, maxRequestBytes: 2048, requestBodyCreatorBytes: 1024 })).toThrow(/requestBodyCreatorBytes/);
+    expect(() => createGateway({ ...o, requestBodyCreatorBytes: 512 * 1024 * 1024, requestBodyTotalBytes: 256 * 1024 * 1024 })).toThrow(/requestBodyTotalBytes/);
+    expect(() => createGateway({ ...o, requestBodyWaitMs: 0 })).toThrow(/requestBodyWaitMs/);
+  });
+
+  it('close() refuses a body still waiting for room at once (503), not after its wait', async () => {
+    const MiB = 1024 * 1024;
+    const g = createGateway({ upstreamBaseUrl: up.url, providerApiKey: KEY, charger, maxRequestBytes: MiB, requestBodyCreatorBytes: MiB, requestBodyWaitMs: 60_000 });
+    const base = (await g.listen(0, '127.0.0.1')).url;
+    const token = g.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
+    const h = hold(base, token, { declared: MiB, first: 10 });
+    expect(await waitFor(() => g.stats().requestBodyBytes === MiB)).toBe(true);
+    const waiting = send(base, { headers: ANTHROPIC_HEADERS(token), body: small() });
+    expect(await waitFor(() => g.stats().bodiesWaiting === 1)).toBe(true);
+    const t0 = Date.now();
+    const closing = g.close({ graceMs: 200 });
+    expect((await waiting).status).toBe(503);
+    expect(Date.now() - t0).toBeLessThan(5_000);
+    h.destroy();
+    await closing;
+  });
+});

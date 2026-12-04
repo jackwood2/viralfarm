@@ -434,6 +434,69 @@ describe('REQ-PROD-58, REQ-TECH-70 (C3-1): a measured cost the database could no
       fs.rmSync(dir, { recursive: true, force: true });
     }
   }, 30_000);
+
+  it('the fourth report\'s RISK, spill lines trusted as written: with a spillKey each line carries a keyed checksum; a line edited (another cost), forged without the key, or written under another key is not settled, is kept in <spill>.rejected and raised to the team (an alerts row, a spill.rejected log line); the honest line is charged once; the file is owner-only (600), an existing wider one set to 600', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vf-spill-mac-'));
+    const spillFile = path.join(dir, 'settlements.jsonl');
+    const spillKey = 'test-spill-key-0123456789abcdef-0123456789';
+    const { flaky, down } = flakyPool(t.pool);
+    const { creatorId } = await newCreator(t.pool);
+    await buy(creatorId, 100 * CREDIT);
+    try {
+      // an existing file with a wider mode: the gateway's first append sets it to 600
+      fs.writeFileSync(spillFile, '', { mode: 0o644 });
+      fs.chmodSync(spillFile, 0o644);
+      // the balance check and the record on the database; every settlement while it is "down"
+      const real = new CreditsCharger(t.pool, { env: env() });
+      const settleDown = new CreditsCharger(flaky, { env: env() });
+      const split: Charger = { canSpend: (c) => real.canSpend(c), openCall: (c) => real.openCall(c), closeCall: (c) => settleDown.closeCall(c), abandonCall: (c) => settleDown.abandonCall(c) };
+      const g = createGateway({ upstreamBaseUrl: up.url, providerApiKey: KEY, charger: split, closeRetryDelaysMs: [5], spillFile, spillKey });
+      const gurl = (await g.listen(0, '127.0.0.1')).url;
+      const token = g.issueRunCredential({ creatorId, projectId: project() });
+      up.handle((req, res) => { down.until = Date.now() + 60_000; jsonReply(messageJson('claude-sonnet-5-5', SONNET_3000))(req, res); });
+      for (let i = 0; i < 3; i++) expect((await send(gurl, { headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-sonnet-5-5', false) })).status).toBe(200);
+      await g.settled();
+      await g.close();
+      expect(fs.statSync(spillFile).mode & 0o777).toBe(0o600);
+      const lines = fs.readFileSync(spillFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+      expect(lines).toHaveLength(3);
+      expect(lines.every((l) => typeof l.mac === 'string' && /^[0-9a-f]{64}$/.test(l.mac))).toBe(true);
+      expect(JSON.stringify(lines)).not.toContain(KEY);
+      expect(JSON.stringify(lines)).not.toContain(spillKey);
+      const [honest, edited, unsigned] = lines;
+      edited.close.costUsdMicros = 400_000; // someone who can write the file raises a cost
+      delete unsigned.mac; // a line forged without the key
+      fs.writeFileSync(spillFile, [honest, edited, unsigned].map((l) => JSON.stringify(l)).join('\n') + '\n');
+      down.until = 0;
+      const logs: { event: string; level: string }[] = [];
+      const g2 = createGateway({ upstreamBaseUrl: up.url, providerApiKey: KEY, charger: new CreditsCharger(t.pool, { env: env() }), spillFile, spillKey, log: (e) => logs.push(e) });
+      expect(await g2.replaySpill()).toEqual({ replayed: 1, failed: 0, dropped: 2 });
+      await g2.close();
+      const calls = await callsOf(creatorId);
+      expect(calls.map((c) => [c.call_id, c.outcome, c.cost])).toEqual(
+        expect.arrayContaining([[honest.close.callId, 'charged', 3000], [edited.close.callId, 'open', null], [unsigned.close.callId, 'open', null]]),
+      );
+      expect(await balance(t.pool, creatorId)).toBe(94 * CREDIT);
+      const rejected = fs.readFileSync(`${spillFile}.rejected`, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+      expect(rejected.map((l) => l.close.callId).sort()).toEqual([edited.close.callId, unsigned.close.callId].sort());
+      expect(fs.statSync(`${spillFile}.rejected`).mode & 0o777).toBe(0o600);
+      const raised = (await alertsFor(creatorId)).filter((a) => a.kind === 'gateway_spill_rejected');
+      expect(raised.map((a) => [a.detail.callId, a.detail.claimedCostUsdMicros]).sort()).toEqual([[edited.close.callId, 400_000], [unsigned.close.callId, 3000]].sort());
+      expect(logs.filter((l) => l.event === 'spill.rejected' && l.level === 'error')).toHaveLength(2);
+      // a line signed under another key is rejected too; the same honest line again deducts nothing more
+      const otherSigned = { ...honest, mac: honest.mac.replace(/^./, (c: string) => (c === '0' ? '1' : '0')) };
+      fs.writeFileSync(spillFile, JSON.stringify(otherSigned) + '\n' + JSON.stringify(honest) + '\n');
+      const g3 = createGateway({ upstreamBaseUrl: up.url, providerApiKey: KEY, charger: new CreditsCharger(t.pool, { env: env() }), spillFile, spillKey });
+      expect(await g3.replaySpill()).toEqual({ replayed: 1, failed: 0, dropped: 1 });
+      await g3.close();
+      expect(await balance(t.pool, creatorId)).toBe(94 * CREDIT);
+      // a key too short is refused when the gateway is made
+      expect(() => createGateway({ upstreamBaseUrl: up.url, providerApiKey: KEY, charger, spillFile, spillKey: 'short' })).toThrow(/spillKey/);
+    } finally {
+      down.until = 0;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
 });
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -486,6 +549,73 @@ describe('REQ-PROD-58, REQ-TECH-70: the charge-pending sweep and the open-call a
       ac.abort();
     } finally {
       await pool.end();
+    }
+  }, 60_000);
+
+  // The fourth report's RISK: nothing started the scheduler. tools/ops/run-scheduler.ts is that process; here two
+  // copies of it run as child processes against the test database, as two deployments would.
+  it('tools/ops/run-scheduler.ts, two copies at once: each logs every task\'s result, the pending charge is taken once, and each exits 0 on SIGTERM', async () => {
+    const { creatorId } = await newCreator(t.pool);
+    await buy(creatorId, 100 * CREDIT);
+    const pending = randomUUID();
+    await charger.openCall({ callId: pending, creatorId, projectId: project(), runId: 'r', model: 'claude-sonnet-5-5' });
+    await charger.abandonCall({ callId: pending, reason: 'the deduction failed 4 times', measured: { costUsdMicros: 3000, usage: USAGE_3000, providerRequestId: null, confirmed: true } });
+    const childEnv = {
+      ...process.env,
+      ...env(),
+      DATABASE_URL: t.url,
+      ALERT_WEBHOOK_URL: '',
+      SCHEDULER_POLL_MS: '100',
+      CHARGE_PENDING_INTERVAL_SECONDS: '1',
+      EXPIRE_PURCHASES_INTERVAL_SECONDS: '1',
+      RAISE_OPEN_MODEL_CALLS_INTERVAL_SECONDS: '1',
+    };
+    const copies = [0, 1].map(() => {
+      const proc = spawn(process.execPath, ['--import', 'tsx', path.join(process.cwd(), 'tools', 'ops', 'run-scheduler.ts')], { env: childEnv, stdio: ['ignore', 'pipe', 'pipe'] });
+      const lines: Record<string, unknown>[] = [];
+      let buf = '';
+      let err = '';
+      proc.stdout!.on('data', (d: Buffer) => {
+        buf += d.toString();
+        let i;
+        while ((i = buf.indexOf('\n')) >= 0) {
+          lines.push(JSON.parse(buf.slice(0, i)));
+          buf = buf.slice(i + 1);
+        }
+      });
+      proc.stderr!.on('data', (d: Buffer) => (err += d.toString()));
+      const exited = new Promise<number | null>((resolve) => proc.on('exit', (code) => resolve(code)));
+      return { proc, lines, exited, stderr: () => err };
+    });
+    try {
+      const TASKS = ['expire_leases', 'sweep_stale_jobs', 'deliver_alerts', 'charge_pending_model_calls', 'expire_due_purchases', 'raise_open_model_calls'];
+      const results = () => copies.flatMap((c) => c.lines.filter((l) => l.message === 'task result'));
+      const deadline = Date.now() + 30_000;
+      // every task run ok somewhere, and the 1-second credits tasks run at least three times between the two copies
+      while (
+        Date.now() < deadline &&
+        !(TASKS.every((name) => results().some((l) => l.task === name && l.outcome === 'ok')) &&
+          results().filter((l) => l.task === 'charge_pending_model_calls' && l.outcome === 'ok').length >= 3)
+      ) {
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      for (const c of copies) expect(c.lines[0], c.stderr()).toMatchObject({ message: 'scheduler started' });
+      for (const name of TASKS) expect(results().some((l) => l.task === name && l.outcome === 'ok'), name).toBe(true);
+      expect(results().filter((l) => l.outcome !== 'ok' && l.outcome !== 'busy')).toEqual([]);
+      const okCharges = results().filter((l) => l.task === 'charge_pending_model_calls' && l.outcome === 'ok');
+      expect(okCharges.length).toBeGreaterThanOrEqual(3);
+      expect(okCharges.map((l) => Number((l.summary as Record<string, unknown>).charged)).reduce((a, b) => a + b, 0)).toBe(1);
+      expect((await modelCall(t.pool, pending))!.outcome).toBe('charged_late');
+      expect(await balance(t.pool, creatorId)).toBe(94 * CREDIT);
+      // each copy wrote heartbeats under its own id
+      const ids = new Set((await taskRuns(t.pool)).filter((r) => r.task === 'charge_pending_model_calls').map((r) => r.scheduler_id));
+      for (const c of copies) expect(ids.has(String(c.lines[0].schedulerId))).toBe(true);
+    } finally {
+      for (const c of copies) c.proc.kill('SIGTERM');
+    }
+    for (const c of copies) {
+      expect(await c.exited, c.stderr()).toBe(0);
+      expect(c.lines.at(-1)).toMatchObject({ message: 'scheduler stopped' });
     }
   }, 60_000);
 

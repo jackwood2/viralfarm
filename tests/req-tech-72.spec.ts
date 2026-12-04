@@ -9,10 +9,16 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import zlib from 'node:zlib';
 import http from 'node:http';
+import readline from 'node:readline';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { spawn } from 'node:child_process';
 import { createGateway, type Gateway } from '../lib/gateway';
 import {
   startUpstream, FakeCharger, send, jsonReply, sseReply, messageJson, wireUsage, sseEvents, chop, rawValues,
-  ANTHROPIC_HEADERS, requestBody, OVERLOADED_BODY, type Upstream,
+  ANTHROPIC_HEADERS, requestBody, OVERLOADED_BODY, sleep, type Upstream,
 } from './helpers/gateway';
 
 let up: Upstream;
@@ -302,4 +308,143 @@ describe('REQ-TECH-72 (G3-2): what is held for slow clients is bounded per creat
       await g.close();
     }
   }, 60_000);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// The fourth report (docs/verification/credits-gateway-4-2026-12-04.md): G4-2, large bodies off the event loop; the
+// client write deadline while the provider streams.
+// ---------------------------------------------------------------------------------------------------------------
+describe('REQ-TECH-72 (G4-2): a stream is passed on as it arrives while other creators send the largest bodies; a client that stops reading is dropped while the provider still streams', () => {
+  it('8 bodies of the largest size (just under 64 MiB, escaped quotes: the costliest to scan) sent at once by one creator: another creator\'s stream, a ping every 20 ms, never waits more than 100 ms between two events, and the gateway\'s event loop is never held 100 ms; every body is answered 200 (a gateway in its own process)', async () => {
+    // The gateway in a process of its own, with a stand-in provider that discards request bodies as they arrive (the
+    // Verifier's child joins each 64 MiB body on the gateway's thread, about 36 ms a body, which is the test's cost, not
+    // the gateway's). Written to a temporary folder; it imports lib/gateway and the test helpers by absolute path.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vf-g42-'));
+    const childFile = path.join(dir, 'child.mts');
+    const imp = (rel: string) => JSON.stringify(pathToFileURL(path.resolve(rel)).href);
+    fs.writeFileSync(childFile, `
+      import http from 'node:http';
+      import { monitorEventLoopDelay } from 'node:perf_hooks';
+      const { createGateway } = await import(${imp('lib/gateway/index.ts')});
+      const { FakeCharger, sseEvents, wireUsage, messageJson, sleep } = await import(${imp('tests/helpers/gateway.ts')});
+      const up = http.createServer((req, res) => {
+        let n = 0;
+        req.on('data', (c) => { n += c.length; });
+        req.on('end', async () => {
+          if (n < 4096) {
+            res.writeHead(200, ['content-type', 'text/event-stream']);
+            for (const e of sseEvents('claude-sonnet-5-5', wireUsage({ input: 1000, output: 1 }), 100, { pings: 200 })) { if (res.destroyed) return; res.write(e); await sleep(20); }
+            res.end();
+          } else {
+            res.writeHead(200, ['content-type', 'application/json']);
+            res.end(messageJson('claude-sonnet-5-5', wireUsage({ input: 10, output: 1 })));
+          }
+        });
+      });
+      await new Promise((r) => up.listen(0, '127.0.0.1', r));
+      const charger = new FakeCharger({ alice: 1e12, bob: 1e12 });
+      const gw = createGateway({ upstreamBaseUrl: 'http://127.0.0.1:' + up.address().port, providerApiKey: 'sk-ant-test-72-child', charger });
+      const { url } = await gw.listen(0, '127.0.0.1');
+      const token = gw.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
+      const bobToken = gw.issueRunCredential({ creatorId: 'bob', projectId: 'q' });
+      const lag = monitorEventLoopDelay({ resolution: 10 });
+      lag.enable();
+      process.stdout.write(JSON.stringify({ url, token, bobToken }) + '\\n');
+      process.stdin.setEncoding('utf8');
+      process.stdin.on('data', (d) => {
+        if (!d.includes('mem')) return;
+        process.stdout.write(JSON.stringify({ lagMaxMs: Math.round(lag.max / 1e6), stats: gw.stats(), calls: charger.list().length }) + '\\n');
+        lag.reset();
+      });
+    `);
+    const proc = spawn(process.execPath, ['--import', 'tsx', childFile], { stdio: ['pipe', 'pipe', 'inherit'] });
+    const rl = readline.createInterface({ input: proc.stdout! });
+    const lines: string[] = [];
+    let waiter: ((l: string) => void) | null = null;
+    rl.on('line', (l) => { if (waiter) { const w = waiter; waiter = null; w(l); } else lines.push(l); });
+    const next = () => new Promise<string>((r) => { const l = lines.shift(); if (l !== undefined) r(l); else waiter = r; });
+    try {
+      const c = JSON.parse(await next()) as { url: string; token: string; bobToken: string };
+      const mem = async () => { proc.stdin!.write('mem\n'); return JSON.parse(await next()) as { lagMaxMs: number; stats: { bodiesCheckedOffThread: number; peakRequestBodyBytes: number } }; };
+      const post = (tok: string, body: Buffer) => new Promise<{ status: number; maxGapMs: number; events: number }>((resolve) => {
+        const u = new URL('/v1/messages', c.url);
+        const req = http.request({ host: u.hostname, port: u.port, method: 'POST', path: u.pathname, agent: false, headers: { 'x-api-key': tok, 'anthropic-version': '2023-06-01', 'content-type': 'application/json', 'content-length': String(body.length) } }, (res) => {
+          let last = 0;
+          let maxGapMs = 0;
+          let events = 0;
+          res.on('data', () => { const n = Date.now(); if (last) maxGapMs = Math.max(maxGapMs, n - last); last = n; events++; });
+          res.on('end', () => resolve({ status: res.statusCode ?? 0, maxGapMs, events }));
+          res.on('error', () => resolve({ status: -1, maxGapMs, events }));
+        });
+        req.on('error', () => resolve({ status: -2, maxGapMs: 0, events: 0 }));
+        req.end(body);
+      });
+      const MiB = 2 ** 20;
+      const head = '{"model":"claude-sonnet-5-5","max_tokens":5,"messages":[{"role":"user","content":"';
+      const tail = '"}]}';
+      const quotes = Math.floor((64 * MiB - head.length - tail.length) / 2);
+      const body = Buffer.from(head + '\\"'.repeat(quotes) + tail);
+      expect(body.length).toBeLessThanOrEqual(64 * MiB);
+      expect(body.length).toBeGreaterThan(64 * MiB - 8);
+      // the victim's stream starts first (200 pings, 20 ms apart: about 4 s)
+      const victim = post(c.bobToken, Buffer.from(requestBody('claude-sonnet-5-5', true)));
+      await sleep(200);
+      await mem();
+      const t0 = Date.now();
+      const bodies = Promise.all(Array.from({ length: 8 }, () => post(c.token, body)));
+      const v = await victim;
+      const during = await mem();
+      const rs = await bodies;
+      const after = await mem();
+      const seen = JSON.stringify({ victimMaxGapMs: v.maxGapMs, lagDuring: during.lagMaxMs, lagAfter: after.lagMaxMs, allBodiesMs: Date.now() - t0, stats: after.stats });
+      console.log(`G4-2: ${seen}`);
+      expect(v.status).toBe(200);
+      expect(v.events).toBeGreaterThan(50);
+      expect(v.maxGapMs, seen).toBeLessThan(100);
+      expect(during.lagMaxMs, seen).toBeLessThan(100);
+      expect(rs.map((r) => r.status)).toEqual(Array(8).fill(200));
+      expect(after.stats.bodiesCheckedOffThread).toBe(8);
+      expect(after.stats.peakRequestBodyBytes).toBeLessThanOrEqual(128 * MiB); // two at a time: the per-creator bound
+    } finally {
+      proc.kill('SIGKILL');
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 180_000);
+
+  it('the fourth report\'s RISK, closed: a client that takes nothing for clientStallMs is dropped WHILE the provider still streams (progress is what the socket has handed on, not what is queued for it); the reply is read to its end and charged once', async () => {
+    const evs = sseEvents('claude-sonnet-5-5', wireUsage({ input: 1000, output: 1 }), 100);
+    const filler = Buffer.from('event: ping\ndata: {"type": "ping"}\n\n'.repeat(1700)); // about 60 KB
+    let providerDoneAt = 0;
+    up.handle(async (_req, res) => {
+      res.writeHead(200, ['content-type', 'text/event-stream']);
+      res.write(evs[0]);
+      const end = Date.now() + 4000;
+      while (Date.now() < end) { res.write(filler); await sleep(10); }
+      for (const e of evs.slice(1)) res.write(e);
+      res.end();
+      providerDoneAt = Date.now();
+    });
+    const c = new FakeCharger({ alice: 1e12 });
+    const g = createGateway({ upstreamBaseUrl: up.url, providerApiKey: 'sk-ant-test-72', charger: c, clientStallMs: 500, clientBufferBytes: 256 * 2 ** 20, clientBufferCreatorBytes: 256 * 2 ** 20, clientBufferTotalBytes: 512 * 2 ** 20 });
+    const u = new URL('/v1/messages', (await g.listen(0, '127.0.0.1')).url);
+    const tok = g.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
+    const body = Buffer.from(requestBody('claude-sonnet-5-5', true));
+    const req = http.request({ host: u.hostname, port: u.port, method: 'POST', path: u.pathname, agent: false, headers: { 'x-api-key': tok, 'anthropic-version': '2023-06-01', 'content-type': 'application/json', 'content-length': String(body.length) } }, (res) => { res.pause(); });
+    req.on('error', () => {});
+    req.end(body);
+    const start = Date.now();
+    let droppedAt = 0;
+    try {
+      while (Date.now() - start < 6000) { await sleep(50); if (!droppedAt && g.stats().stalledClients === 1) droppedAt = Date.now(); }
+      await g.settled();
+      expect(droppedAt).toBeGreaterThan(0);
+      expect(droppedAt).toBeLessThan(providerDoneAt); // dropped while the provider was still sending
+      expect(droppedAt - start).toBeLessThan(3000); // about clientStallMs after the kernel's buffers filled
+      expect(g.stats().clientBufferedBytes).toBe(0);
+      expect(c.list().map((x) => [x.state, x.costUsdMicros])).toEqual([['closed', 3000]]);
+    } finally {
+      req.destroy();
+      await g.close();
+    }
+  }, 30_000);
 });

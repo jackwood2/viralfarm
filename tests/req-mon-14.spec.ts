@@ -15,7 +15,7 @@ import {
   rollover, startBillingMonth,
 } from '../lib/credits';
 import { createScheduler, creditsTasks, loadCreditsTaskConfig } from '../lib/ops';
-import { taskRuns, VirtualClock } from './helpers/ops-db';
+import { asRole, taskRuns, VirtualClock } from './helpers/ops-db';
 
 let t: LedgerTestDb;
 beforeAll(async () => (t = await createLedgerTestDb('cmon14')));
@@ -380,6 +380,119 @@ describe('REQ-MON-14 (C3-2): each purchase expires at its instant, in every bala
       ac.abort();
     } finally {
       await pool.end();
+    }
+  });
+});
+
+// The fourth report's RISK (docs/verification/credits-gateway-4-2026-12-04.md): the credit_balances view a creator's
+// client reads was a plain sum, showing a purchase past its expiry until the sweep. It now leaves it out at read time,
+// by the same rules as balance() (the migration's credits_read.due_unexpired, a port of buckets.ts derive()), on the
+// one definition of the expiry instant (credits_read.purchase_expires_at).
+describe('REQ-MON-14 (the fourth report): the credit_balances view leaves a purchase past its expiry out at the moment it is read', () => {
+  const DAY = 86_400_000;
+  const seen = (creatorId: string, userId: string) =>
+    asRole(t, 'authenticated', async (c) => Number((await c.query(`select micro_credits from credit_balances where creator_id = $1`, [creatorId])).rows[0]?.micro_credits ?? 0), userId);
+  const viewOf = async (creatorId: string) => Number((await t.pool.query(`select micro_credits from credit_balances where creator_id = $1`, [creatorId])).rows[0]?.micro_credits ?? 0);
+
+  it('a creator reading their own row sees the balance without the expired lot before the sweep, the same number after it, and the same as balance()', async () => {
+    const { creatorId, userId } = await newCreator(t.pool);
+    await give(creatorId, 7 * CREDIT);
+    const c = await t.connect();
+    try {
+      await c.query(`set session_replication_role = replica`);
+      await c.query(`insert into credit_entries (creator_id, kind, micro_credits, idempotency_key, created_at, expires_after_months) values ($1, 'purchase', $2, $3, $4, 12)`, [creatorId, 100 * CREDIT, key('old'), new Date(Date.now() - 400 * DAY)]);
+    } finally {
+      await c.end();
+    }
+    await buy(creatorId, 3 * CREDIT);
+    expect({ view: await seen(creatorId, userId), balance: await balance(t.pool, creatorId, { env: env() }) }).toEqual({ view: 10 * CREDIT, balance: 10 * CREDIT });
+    await expireDuePurchases(t.pool, {}, { env: env() });
+    expect({ view: await seen(creatorId, userId), balance: await balance(t.pool, creatorId, { env: env() }) }).toEqual({ view: 10 * CREDIT, balance: 10 * CREDIT });
+    // the one definition of the instant is on the UTC calendar from any session
+    for (const tz of ['Pacific/Honolulu', 'America/New_York']) {
+      const s2 = await t.connect({ timezone: tz });
+      try {
+        const { rows } = await s2.query(`select credits_read.purchase_expires_at('2027-03-01T05:00:00Z'::timestamptz, 12) as at`);
+        expect((rows[0].at as Date).toISOString(), tz).toBe('2028-03-01T05:00:00.000Z');
+      } finally {
+        await s2.end();
+      }
+    }
+  });
+
+  it('on 40 random histories (purchases of 1, 3 and 12 months, some long expired and some partly spent before their expiry, model and voice charges, voice returns, refunds, turns of the month, expiries written and not), the view equals balance() for every creator, before and after the sweep', async () => {
+    let seed = 1234567;
+    const rnd = (n: number) => { seed = (seed * 1103515245 + 12345) % 2 ** 31; return seed % n; };
+    const creators: string[] = [];
+    const c = await t.connect();
+    try {
+      await c.query(`set session_replication_role = replica`);
+      const ins = async (cols: string, vals: unknown[]) => {
+        const ph = vals.map((_, j) => `$${j + 1}`).join(', ');
+        return Number((await c.query(`insert into credit_entries (${cols}) values (${ph}) returning id`, vals)).rows[0].id);
+      };
+      const CHARGE_COLS = 'creator_id, project_id, kind, micro_credits, provider_cost_usd_micros, credit_covers_usd_micros, credits_per_usd, idempotency_key, created_at';
+      for (let k = 0; k < 40; k++) {
+        const { creatorId } = await newCreator(t.pool);
+        creators.push(creatorId);
+        const n = 10 + rnd(40);
+        let at = Date.now() - (300 + rnd(500)) * DAY;
+        const purchases: { id: number; amount: number; closed: boolean }[] = [];
+        const voices: { id: number; project: string; micro: number; cost: number; returned: boolean }[] = [];
+        let month = 0;
+        for (let i = 0; i < n; i++) {
+          at = Math.min(at + rnd(30) * DAY + rnd(DAY), Date.now() - 1000);
+          const when = new Date(at);
+          const roll = rnd(10);
+          if (roll <= 1) {
+            const amount = (1 + rnd(50)) * CREDIT + rnd(1000);
+            const id = await ins('creator_id, kind, micro_credits, idempotency_key, created_at, expires_after_months', [creatorId, 'purchase', amount, key('p'), when, [1, 3, 12][rnd(3)]]);
+            purchases.push({ id, amount, closed: false });
+          } else if (roll === 2) {
+            await ins('creator_id, kind, micro_credits, idempotency_key, created_at, refund_by, refund_reason', [creatorId, 'refund', (1 + rnd(20)) * CREDIT, key('r'), when, 'team', 'test']);
+          } else if (roll <= 5) {
+            const cost = 1 + rnd(20_000);
+            await ins(CHARGE_COLS, [creatorId, project(), 'model', -Math.ceil((cost * 1_000_000) / 500), cost, 500, 1000, key('m'), when]);
+          } else if (roll === 6) {
+            const cost = 1 + rnd(20_000);
+            const proj = project();
+            const micro = -Math.ceil((cost * 1_000_000) / 500);
+            const id = await ins(CHARGE_COLS, [creatorId, proj, 'voice', micro, cost, 500, 1000, key('v'), when]);
+            voices.push({ id, project: proj, micro, cost, returned: false });
+          } else if (roll === 7) {
+            const v = voices.find((x) => !x.returned);
+            if (!v) continue;
+            v.returned = true;
+            await ins(`${CHARGE_COLS}, returns_entry_id`, [creatorId, v.project, 'voice_return', -v.micro, -v.cost, 500, 1000, key('vr'), when, v.id]);
+          } else if (roll === 8) {
+            month++;
+            const bm = `20${10 + Math.floor(month / 12)}-${String((month % 12) + 1).padStart(2, '0')}`;
+            await ins('creator_id, kind, micro_credits, idempotency_key, created_at, billing_month, rollover_cap_micro_credits', [creatorId, 'rollover_expiry', -rnd(5) * CREDIT, key('ro'), when, bm, 0]);
+          } else {
+            const p = purchases.find((x) => !x.closed);
+            if (!p || rnd(2)) continue;
+            p.closed = true;
+            await ins('creator_id, kind, micro_credits, idempotency_key, created_at, expires_entry_id', [creatorId, 'purchase_expiry', -rnd(p.amount), key('pe'), when, p.id]);
+          }
+        }
+      }
+    } finally {
+      await c.end();
+    }
+    const before: number[] = [];
+    let due = 0;
+    for (const id of creators) {
+      const b = await balance(t.pool, id, { env: env() });
+      const sum = Number((await t.pool.query(`select coalesce(sum(micro_credits), 0)::bigint as s from credit_entries where creator_id = $1`, [id])).rows[0].s);
+      if (sum !== b) due++;
+      expect(await viewOf(id), id).toBe(b);
+      before.push(b);
+    }
+    expect(due).toBeGreaterThan(5); // the histories do hold purchases past their expiry with something left
+    await expireDuePurchases(t.pool, {}, { env: env() });
+    for (let i = 0; i < creators.length; i++) {
+      expect(await balance(t.pool, creators[i], { env: env() })).toBe(before[i]);
+      expect(await viewOf(creators[i])).toBe(before[i]);
     }
   });
 });

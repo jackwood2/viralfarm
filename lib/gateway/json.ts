@@ -20,13 +20,14 @@
 //
 // The scan does not validate the text: JSON.parse does, afterwards, on a text the scan has bounded. On text that is
 // not JSON the scan still ends, in time linear in the text.
+import { MAX_JSON_DEPTH as SHARED_DEPTH, MAX_JSON_VALUES as SHARED_VALUES, scanJson as scan } from './body-check.mjs';
 
 /**
  * Deepest nesting accepted. The Agent SDK's own bodies (docs/research/agent-sdk-gateway-probe-2026-12-04.md, section 1:
  * messages, content blocks, tool inputs, tool schemas, context_management) nest about a dozen levels; 64 leaves room
  * for a deep tool input or schema, and keeps the scan's stack and JSON.parse's recursion small.
  */
-export const MAX_JSON_DEPTH = 64;
+export const MAX_JSON_DEPTH: number = SHARED_DEPTH;
 /**
  * Most keys and values (each key, string, number, literal, object and array counts one) accepted in one body. A
  * conversation filling the 1M-token context window (docs/evidence/provider-prices.md 1.2) at a few hundred tokens per
@@ -34,7 +35,7 @@ export const MAX_JSON_DEPTH = 64;
  * JSON.parse builds to some tens of MB however the bytes are spent (64 MiB of "[{},{},..." would otherwise be 21
  * million objects).
  */
-export const MAX_JSON_VALUES = 1_000_000;
+export const MAX_JSON_VALUES: number = SHARED_VALUES;
 
 export interface JsonLimits {
   maxDepth?: number;
@@ -47,89 +48,13 @@ export type JsonScan =
   /** Refused before parsing: too deep, too many values, or a key whose escapes cannot be read (not JSON). */
   | { ok: false; reason: 'depth' | 'values' | 'invalid'; detail: string };
 
-type Frame = { obj: true; keys: Set<string>; expectKey: boolean; last: string } | { obj: false; index: number };
-
-/** The path of `key` in the object at the top of the stack, built only when needed (a duplicate was found). */
-function pathOf(stack: Frame[], key: string): string {
-  let p = '';
-  for (let d = 0; d < stack.length - 1; d++) {
-    const f = stack[d];
-    p = f.obj ? (p ? `${p}.${f.last}` : f.last) : `${p}[${f.index}]`;
-    if (p.length > 400) break;
-  }
-  return (p ? `${p}.${key}` : key).slice(0, 200);
-}
-
-/** One pass over the text: refused past the limits, else the first duplicated key (see the top of this file). */
+/**
+ * One pass over the text: refused past the limits, else the first duplicated key (see the top of this file). The
+ * implementation is in ./body-check.mjs, plain JavaScript, so that the gateway's worker thread for large bodies runs
+ * the very same code (G4-2 of docs/verification/credits-gateway-4-2026-12-04.md).
+ */
 export function scanJson(text: string, limits: JsonLimits = {}): JsonScan {
-  const maxDepth = limits.maxDepth ?? MAX_JSON_DEPTH;
-  const maxValues = limits.maxValues ?? MAX_JSON_VALUES;
-  const stack: Frame[] = [];
-  let values = 0;
-  let duplicate: string | null = null;
-  const n = text.length;
-  let i = 0;
-  /** Counts a key or value; false once past the bound. */
-  const count = () => ++values <= maxValues;
-  while (i < n) {
-    const ch = text.charCodeAt(i);
-    if (ch === 0x22 /* " */) {
-      // A string: find its closing quote, skipping escaped characters (each run of backslashes is read once).
-      let j = i + 1;
-      let escaped = false;
-      for (;;) {
-        const q = text.indexOf('"', j);
-        if (q === -1) return { ok: false, reason: 'invalid', detail: 'a string is not closed' };
-        let b = q - 1;
-        let slashes = 0;
-        while (b > i && text.charCodeAt(b) === 0x5c) { slashes++; b--; }
-        if (slashes % 2 === 0) { j = q; break; }
-        escaped = true;
-        j = q + 1;
-      }
-      if (!count()) return { ok: false, reason: 'values', detail: `more than ${maxValues} keys and values` };
-      const top = stack[stack.length - 1];
-      if (top && top.obj && top.expectKey) {
-        let raw = text.slice(i + 1, j);
-        if (escaped || raw.includes('\\')) {
-          try { raw = JSON.parse(text.slice(i, j + 1)) as string; } catch { return { ok: false, reason: 'invalid', detail: 'a key\'s escapes cannot be read' }; }
-        }
-        if (duplicate === null && top.keys.has(raw)) duplicate = pathOf(stack, raw);
-        top.keys.add(raw);
-        top.last = raw;
-        top.expectKey = false;
-      }
-      i = j + 1;
-      continue;
-    }
-    if (ch === 0x7b /* { */ || ch === 0x5b /* [ */) {
-      if (stack.length >= maxDepth) return { ok: false, reason: 'depth', detail: `nested deeper than ${maxDepth} levels` };
-      if (!count()) return { ok: false, reason: 'values', detail: `more than ${maxValues} keys and values` };
-      stack.push(ch === 0x7b ? { obj: true, keys: new Set(), expectKey: true, last: '' } : { obj: false, index: 0 });
-      i++;
-      continue;
-    }
-    if (ch === 0x7d /* } */ || ch === 0x5d /* ] */) { stack.pop(); i++; continue; }
-    if (ch === 0x2c /* , */) {
-      const top = stack[stack.length - 1];
-      if (top) { if (top.obj) top.expectKey = true; else top.index++; }
-      i++;
-      continue;
-    }
-    // A number or a literal (true, false, null) starts here: counted once, then skipped to its end.
-    if (ch === 0x2d /* - */ || (ch >= 0x30 && ch <= 0x39) || ch === 0x74 /* t */ || ch === 0x66 /* f */ || ch === 0x6e /* n */) {
-      if (!count()) return { ok: false, reason: 'values', detail: `more than ${maxValues} keys and values` };
-      i++;
-      while (i < n) {
-        const c = text.charCodeAt(i);
-        if (c === 0x2c || c === 0x7d || c === 0x5d || c === 0x22 || c === 0x7b || c === 0x5b || c === 0x3a || c === 0x20 || c === 0x0a || c === 0x0d || c === 0x09) break;
-        i++;
-      }
-      continue;
-    }
-    i++;
-  }
-  return { ok: true, duplicate };
+  return scan(text, limits);
 }
 
 /**

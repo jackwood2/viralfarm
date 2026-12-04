@@ -3,4 +3,4 @@
 export { createGateway, type Gateway } from './server';
 export { CREDIT_REFUSAL_MARKER, defaultCreditRefusal, isCreditRefusal } from './refusal';
 export { readUsage, costUsdMicros, isPricedModel, priceReading, unpriceableRequest, WEB_SEARCH_USD_MICROS_EACH, type UsageReading, type CostResult } from './usage';
-export type { Charger, CloseCall, MeasuredCall, ReportedUsage, CreditRefusal, GatewayLogEntry, GatewayOptions } from './types';
+export type { Charger, CloseCall, MeasuredCall, ReportedUsage, CreditRefusal, GatewayAlert, GatewayLogEntry, GatewayOptions } from './types';

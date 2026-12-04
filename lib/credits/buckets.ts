@@ -56,11 +56,11 @@ const CHARGES = new Set(['model', 'screening', 'voice', 'renderer']);
  * SQL for a purchase's expiry instant, given the alias of its row (`p`) and the parameter holding BOUGHT_CREDITS_MONTHS
  * (`$2`): created_at plus the months recorded on the purchase (the setting, for a purchase that recorded none: one
  * written around the insert trigger) ON THE UTC CALENDAR, whatever the session's TimeZone (timestamptz plus months is
- * computed on the session's calendar; RISK of docs/verification/credits-gateway-3-2026-12-04.md). The migration's
- * insert trigger uses the same expression.
+ * computed on the session's calendar; RISK of docs/verification/credits-gateway-3-2026-12-04.md). One definition: the
+ * migration's function credits_read.purchase_expires_at, which the insert trigger and the credit_balances view call too.
  */
 export const purchaseExpiresAtSql = (row: string, monthsParam: string) =>
-  `timezone('UTC', timezone('UTC', ${row}.created_at) + make_interval(months => coalesce(${row}.expires_after_months, ${monthsParam}::int)))`;
+  `credits_read.purchase_expires_at(${row}.created_at, coalesce(${row}.expires_after_months, ${monthsParam}::int))`;
 
 /** The creator's entries, oldest first by id, with each purchase's expiry time. */
 export async function loadEntries(tx: Tx, creatorId: string, boughtMonths: number): Promise<EntryRow[]> {

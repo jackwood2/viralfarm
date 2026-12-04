@@ -17,14 +17,16 @@
 import http from 'node:http';
 import https from 'node:https';
 import fs from 'node:fs';
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { AddressInfo, Socket } from 'node:net';
 import { loadPriceTable, type PriceEntry } from '../agent/prices';
 import { ReplyMeter, type Measured } from './meter';
 import { defaultCreditRefusal, gatewayError } from './refusal';
 import { isPricedModel, priceReading, unpriceableRequest, ZERO_USAGE } from './usage';
-import { MAX_JSON_DEPTH, MAX_JSON_VALUES, scanJson } from './json';
-import type { CallKind, Charger, CloseCall, CreditRefusal, GatewayLogEntry, GatewayOptions, MeasuredCall, ReportedUsage } from './types';
+import { MAX_JSON_DEPTH, MAX_JSON_VALUES } from './json';
+import { checkBody, type BodyVerdict } from './body-check.mjs';
+import { BodyCheckPool } from './body-pool';
+import type { CallKind, Charger, CloseCall, CreditRefusal, GatewayAlert, GatewayLogEntry, GatewayOptions, MeasuredCall, ReportedUsage } from './types';
 
 const MESSAGES = '/v1/messages';
 const COUNT_TOKENS = '/v1/messages/count_tokens';
@@ -63,8 +65,14 @@ interface Pending {
   nextAt: number;
 }
 
-/** One line of the spill file. */
-interface SpillLine { v: 1; at: string; creatorId: string; projectId: string; close: CloseCall }
+/** One line of the spill file. `mac`: the keyed checksum of the rest of the line, when the gateway has a spillKey. */
+interface SpillLine { v: 1; at: string; creatorId: string; projectId: string; close: CloseCall; mac?: string }
+
+/** A body waiting for room under the per-creator and total bounds on bodies being received (G4-1). */
+interface BodyWaiter { creatorId: string; bytes: number; grant(): void; cancel(): void }
+
+/** A body received in full, and the release of the bytes it holds under those bounds (idempotent). */
+interface ReadBody { body: Buffer; release(): void }
 
 /**
  * Variables kept from the `base` environment given to agentEnvironment: what a process needs to run, nothing that
@@ -94,9 +102,6 @@ const envForbidden = (k: string) => ENV_FORBIDDEN.some((r) => r.test(k));
 const ENV_SECRET_NAME = /(_KEY|_TOKEN|_SECRET)$|PASSWORD/i;
 /** Set on every agent environment, and not overridable (the probe, section 7 and "What this means"). */
 const ENV_FORCED = { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' } as const;
-
-/** Strict: throws on any byte sequence that is not UTF-8 (an overlong form, a lone continuation byte, a surrogate). */
-const UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 const hashToken = (t: string) => createHash('sha256').update(t).digest('hex');
 const clip = (s: string | undefined | null, n = 200) => (s == null ? null : s.slice(0, n));
@@ -155,7 +160,15 @@ export interface Gateway {
    * What the gateway holds for clients that read slowly (F1): bytes written to clients and not yet taken by them, now
    * and at the most, and how many clients were dropped for reading too slowly.
    */
-  stats(): { clientBufferedBytes: number; peakClientBufferedBytes: number; droppedClients: number; stalledClients: number; pendingSettlements: number; faults: number };
+  stats(): {
+    clientBufferedBytes: number; peakClientBufferedBytes: number; droppedClients: number; stalledClients: number; pendingSettlements: number; faults: number;
+    /** G4-1: bytes of request bodies held now (received, or reserved for a body of a declared length), and at the most. */
+    requestBodyBytes: number; peakRequestBodyBytes: number;
+    /** G4-1: bodies refused 413, 429 or 408 before being read in full; bodies now waiting for room. */
+    bodiesRefused: number; bodiesWaiting: number;
+    /** G4-2: large bodies checked in a worker thread so far. */
+    bodiesCheckedOffThread: number;
+  };
   /**
    * C3-1, the start-up step: settles (closeCall) every settlement in the spill file, and keeps in the file only those
    * that still fail. Safe to run again: closeCall is idempotent for the same settlement. Without a spill file, does
@@ -192,6 +205,20 @@ class ModelGateway implements Gateway {
   readonly #maxValues: number;
   readonly #pendingRetryMs: number;
   readonly #spillFile: string | undefined;
+  readonly #spillKey: Buffer | undefined;
+  readonly #bodyCreatorMax: number;
+  readonly #bodyTotalMax: number;
+  readonly #bodyWaitMs: number;
+  readonly #bodyTimeoutMs: number;
+  readonly #offThread: number;
+  readonly #pool: BodyCheckPool;
+  /** G4-1: bytes of request bodies held, in all and by creator; bodies waiting for room. */
+  #bodyHeld = 0;
+  #peakBodyHeld = 0;
+  #bodiesRefused = 0;
+  #offThreadChecked = 0;
+  readonly #bodyHeldBy = new Map<string, number>();
+  #bodyWaiters: BodyWaiter[] = [];
   #closing = false;
   #buffered = 0;
   #peakBuffered = 0;
@@ -227,6 +254,7 @@ class ModelGateway implements Gateway {
     const log = o.log ?? (() => {});
     this.#log = (e) => { try { log(e); } catch { /* a logger's fault is not the request's */ } };
     this.#maxRequest = o.maxRequestBytes ?? 64 * MiB;
+    if (!Number.isSafeInteger(this.#maxRequest) || this.#maxRequest < 1) throw new Error('gateway: maxRequestBytes must be a whole number of bytes, at least 1');
     this.#maxReplyCopy = o.maxReplyCopyBytes ?? 64 * MiB;
     this.#publicUrl = o.publicUrl;
     const ms = (v: number | undefined, d: number, what: string) => {
@@ -247,6 +275,18 @@ class ModelGateway implements Gateway {
     this.#pendingRetryMs = ms(o.pendingRetryMs, 15 * 60_000, 'pendingRetryMs');
     if (o.spillFile !== undefined && (typeof o.spillFile !== 'string' || o.spillFile === '')) throw new Error('gateway: spillFile must be a path');
     this.#spillFile = o.spillFile;
+    if (o.spillKey !== undefined && (typeof o.spillKey !== 'string' || o.spillKey.length < 32)) throw new Error('gateway: spillKey must be a secret of at least 32 characters');
+    this.#spillKey = o.spillKey === undefined ? undefined : Buffer.from(o.spillKey, 'utf8');
+    // G4-1: bytes of request bodies being received, per creator and in all.
+    this.#bodyCreatorMax = ms(o.requestBodyCreatorBytes, Math.max(128 * MiB, this.#maxRequest), 'requestBodyCreatorBytes');
+    this.#bodyTotalMax = ms(o.requestBodyTotalBytes, Math.max(256 * MiB, this.#bodyCreatorMax), 'requestBodyTotalBytes');
+    if (this.#bodyCreatorMax < this.#maxRequest) throw new Error('gateway: requestBodyCreatorBytes must be at least maxRequestBytes');
+    if (this.#bodyTotalMax < this.#bodyCreatorMax) throw new Error('gateway: requestBodyTotalBytes must be at least requestBodyCreatorBytes');
+    this.#bodyWaitMs = ms(o.requestBodyWaitMs, 30_000, 'requestBodyWaitMs');
+    this.#bodyTimeoutMs = ms(o.requestBodyTimeoutMs, 120_000, 'requestBodyTimeoutMs');
+    // G4-2: large bodies are checked in worker threads.
+    this.#offThread = ms(o.offThreadBodyBytes, MiB, 'offThreadBodyBytes');
+    this.#pool = new BodyCheckPool({ size: ms(o.bodyCheckWorkers, 2, 'bodyCheckWorkers') });
     this.#agent = up.protocol === 'https:' ? new https.Agent({ keepAlive: true }) : new http.Agent({ keepAlive: true });
     // The last line of defence (G3-1): nothing one request does may take the process down. Every callback the gateway
     // registers for a request runs inside #guard, and the handler's promise is caught here: a fault is logged
@@ -277,6 +317,8 @@ class ModelGateway implements Gateway {
   async close(opts: { graceMs?: number } = {}) {
     // Risk (c): calls in flight are let finish and charged, within the grace period; only then are they cut.
     this.#closing = true;
+    // Bodies waiting for room are refused now (503), not after their wait.
+    for (const w of this.#bodyWaiters.splice(0)) w.cancel();
     const s = this.#server;
     this.#server = null;
     const closed = s ? new Promise<void>((r) => s.close(() => r())) : Promise.resolve();
@@ -294,6 +336,7 @@ class ModelGateway implements Gateway {
     await this.#flushPending(true);
     for (const sock of this.#sockets) sock.destroy();
     await closed;
+    await this.#pool.close();
     this.#agent.destroy();
   }
 
@@ -301,6 +344,8 @@ class ModelGateway implements Gateway {
     return {
       clientBufferedBytes: this.#buffered, peakClientBufferedBytes: this.#peakBuffered, droppedClients: this.#dropped,
       stalledClients: this.#stalled, pendingSettlements: this.#pending.size, faults: this.#faults,
+      requestBodyBytes: this.#bodyHeld, peakRequestBodyBytes: this.#peakBodyHeld, bodiesRefused: this.#bodiesRefused,
+      bodiesWaiting: this.#bodyWaiters.length, bodiesCheckedOffThread: this.#offThreadChecked,
     };
   }
 
@@ -408,6 +453,15 @@ class ModelGateway implements Gateway {
     res.end(body);
   }
 
+  /**
+   * A refusal before the body is read (G4-1): the body is not read at all (no resume, so nothing more of it is taken
+   * from the socket than its own buffer), and the connection is closed after the reply, so the client cannot go on
+   * sending it.
+   */
+  #refuseUnread(res: http.ServerResponse, r: CreditRefusal) {
+    this.#reply(res, { ...r, headers: { ...r.headers, connection: 'close' } });
+  }
+
   async #handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     // Whether the client has gone: the connection closed before the reply was finished.
     const client = { gone: false };
@@ -423,8 +477,7 @@ class ModelGateway implements Gateway {
       pathname = u.pathname;
       search = u.search;
     } catch {
-      req.resume();
-      return this.#reply(res, gatewayError(400, 'invalid_request_error', 'malformed request target', false));
+      return this.#refuseUnread(res, gatewayError(400, 'invalid_request_error', 'malformed request target', false));
     }
 
     // The SDK's reachability check carries no credential (the probe, 1a). Answered quietly; nothing forwarded.
@@ -436,129 +489,275 @@ class ModelGateway implements Gateway {
     }
 
     if (this.#closing) {
-      req.resume();
-      return this.#reply(res, { ...gatewayError(503, 'api_error', 'the gateway is shutting down; try again', true), headers: { 'content-type': 'application/json', 'x-should-retry': 'true', connection: 'close' } });
+      return this.#refuseUnread(res, { ...gatewayError(503, 'api_error', 'the gateway is shutting down; try again', true), headers: { 'content-type': 'application/json', 'x-should-retry': 'true' } });
     }
 
     const run = this.#authenticate(req.rawHeaders);
     if (!run) {
-      req.resume();
       this.#log({ level: 'warn', event: 'request.refused', path: pathname, status: 401, reason: 'no valid run credential' });
-      return this.#reply(res, gatewayError(401, 'authentication_error', 'no valid run credential', false));
+      return this.#refuseUnread(res, gatewayError(401, 'authentication_error', 'no valid run credential', false));
     }
     if (pathname !== MESSAGES && pathname !== COUNT_TOKENS) {
-      req.resume();
-      return this.#reply(res, gatewayError(404, 'not_found_error', 'only POST /v1/messages and /v1/messages/count_tokens are served', false));
+      return this.#refuseUnread(res, gatewayError(404, 'not_found_error', 'only POST /v1/messages and /v1/messages/count_tokens are served', false));
     }
     if (req.method !== 'POST') {
-      req.resume();
-      return this.#reply(res, gatewayError(405, 'invalid_request_error', 'only POST is served', false));
+      return this.#refuseUnread(res, gatewayError(405, 'invalid_request_error', 'only POST is served', false));
     }
 
-    const body = await this.#readBody(req);
-    if (body === 'too-large') return this.#reply(res, gatewayError(413, 'request_too_large', 'the request body is too large', false));
-    if (body === 'aborted') return;
+    // G4-1: the body is read only once there is room for it under the per-creator and total bounds; the creator is
+    // known from the credential in the headers, so a body of a request with no valid credential is never buffered.
+    const read = await this.#readBody(req, run.creatorId);
+    if (typeof read === 'string') {
+      if (read === 'aborted') return;
+      this.#bodiesRefused++;
+      const why = read === 'too-large' ? `the body is larger than maxRequestBytes (${this.#maxRequest})`
+        : read === 'busy' ? (this.#closing ? 'the gateway is shutting down' : `no room within ${this.#bodyWaitMs} ms under the bounds on bodies being received (this creator ${this.#bodyCreatorMax}, all ${this.#bodyTotalMax} bytes)`)
+          : `the body did not arrive within ${this.#bodyTimeoutMs} ms`;
+      this.#log({ level: 'warn', event: 'request.refused', creatorId: run.creatorId, projectId: run.projectId, path: pathname, status: read === 'too-large' ? 413 : read === 'busy' ? 429 : 408, reason: why });
+      // Connection: close, so nothing more of the body is read; x-should-retry: false (the probe: it stops the SDK's
+      // retries of a status it would otherwise retry).
+      const r = read === 'too-large' ? gatewayError(413, 'request_too_large', `the request body is too large (more than ${this.#maxRequest} bytes); nothing was forwarded`, false)
+        : read === 'busy' && this.#closing ? gatewayError(503, 'api_error', 'the gateway is shutting down; try again', true)
+          : read === 'busy' ? gatewayError(429, 'rate_limit_error', 'too many request bodies are being received at once for this creator or in all; nothing was forwarded', false)
+            : gatewayError(408, 'request_timeout', 'the request body did not arrive in time; nothing was forwarded', false);
+      return this.#reply(res, { ...r, headers: { ...r.headers, connection: 'close' } });
+    }
+    let handedOff = false;
+    try {
+      let body = read.body;
+      if (pathname === COUNT_TOKENS) {
+        this.#log({ level: 'info', event: 'count_tokens.forwarded', creatorId: run.creatorId, projectId: run.projectId });
+        handedOff = true;
+        return this.#forward(req, res, client, pathname + search, body, null, run.creatorId, read.release);
+      }
 
-    if (pathname === COUNT_TOKENS) {
-      this.#log({ level: 'info', event: 'count_tokens.forwarded', creatorId: run.creatorId, projectId: run.projectId });
-      return this.#forward(req, res, client, pathname + search, body, null, run.creatorId);
+      // G3-1, the third report's RISKs, risk (a): ./body-check.mjs checkBody, the same function on both threads. G4-2: a
+      // large body is checked in a worker thread, so its decoding, scan and parse never hold the event loop.
+      const limits = { maxDepth: this.#maxDepth, maxValues: this.#maxValues };
+      let v: BodyVerdict;
+      if (body.length >= this.#offThread) {
+        try {
+          const r = await this.#pool.check(body, limits);
+          v = r.verdict;
+          body = r.body;
+          this.#offThreadChecked++;
+        } catch (e) {
+          this.#log({ level: 'error', event: 'request.unchecked', creatorId: run.creatorId, projectId: run.projectId, status: 503, reason: errText(e) });
+          return this.#reply(res, gatewayError(503, 'api_error', 'the request body could not be checked; nothing was forwarded', false));
+        }
+      } else v = checkBody(body, limits);
+      if (v.verdict === 'utf8') {
+        return this.#reply(res, gatewayError(400, 'invalid_request_error', 'the request body is not valid UTF-8; nothing was forwarded', false));
+      }
+      if (v.verdict === 'scan') {
+        this.#log({ level: 'warn', event: 'request.refused', creatorId: run.creatorId, projectId: run.projectId, status: 400, reason: `body ${v.detail}` });
+        return this.#reply(res, gatewayError(400, 'invalid_request_error', `the request body is ${v.detail}; nothing was forwarded`, false));
+      }
+      if (v.verdict === 'shape') {
+        return this.#reply(res, gatewayError(400, 'invalid_request_error', 'the request body must be a JSON object with a model', false));
+      }
+      // The third report's RISK: every top-level key of a Messages request is printable ASCII; one that is not ("ſpeed",
+      // which full Unicode case folding reads as "speed") is refused rather than judged by what a parser might fold it to.
+      if (v.verdict === 'odd_key') {
+        return this.#reply(res, gatewayError(400, 'invalid_request_error', `the request body has a top-level key that is not printable ASCII (${JSON.stringify(v.key)}); nothing was forwarded`, false));
+      }
+      // Risk (a): with no key given twice, the provider reads the same object the check reads (./json.ts), so the raw
+      // bytes are forwarded unchanged (REQ-TECH-72).
+      if (v.verdict === 'duplicate') {
+        this.#log({ level: 'warn', event: 'request.refused', creatorId: run.creatorId, projectId: run.projectId, model: clip(v.model, 100)!, status: 400, reason: `duplicate key ${v.path}` });
+        return this.#reply(res, gatewayError(400, 'invalid_request_error', `the request body gives the key ${JSON.stringify(v.path.slice(0, 100))} more than once; nothing was forwarded`, false));
+      }
+      const model = v.model;
+      if (!isPricedModel(model, this.#prices)) {
+        this.#log({ level: 'warn', event: 'request.refused', creatorId: run.creatorId, projectId: run.projectId, model: clip(model, 100)!, status: 400, reason: 'model not in the price table' });
+        return this.#reply(res, gatewayError(400, 'invalid_request_error', `model ${JSON.stringify(model.slice(0, 100))} has no price, so a call to it cannot be charged; nothing was forwarded`, false));
+      }
+      // W1: a request that asks for something the gateway cannot price is never forwarded. A 400 with x-should-retry:
+      // false, as for an unpriced model: such a request comes only from a misconfiguration of ours, never from a creator,
+      // so it must surface as a fault (the SDK re-sends a 400 up to five times with fewer betas, each refused here at no
+      // cost), not as a 402, which the host reads as "out of credits" and turns into a pause asking the creator to pay.
+      // unpriceableRequest reads only the fields kept by projectForCheck (./body-check.mjs), on every path.
+      const unpriceable = unpriceableRequest(v.check);
+      if (unpriceable) {
+        this.#log({ level: 'warn', event: 'request.refused', creatorId: run.creatorId, projectId: run.projectId, model: clip(model, 100)!, status: 400, reason: unpriceable });
+        return this.#reply(res, gatewayError(400, 'invalid_request_error', `the request asks for something the gateway cannot price: ${unpriceable}; nothing was forwarded or charged`, false));
+      }
+      handedOff = true;
+      return this.#admit(req, res, client, pathname + search, body, run, model, read.release);
+    } finally {
+      if (!handedOff) read.release();
     }
-
-    // G3-1: the text is scanned before JSON.parse sees it, in bounded memory and time (./json.ts): too deep or too many
-    // values is refused here, so no body can make the parse (or the scan) exhaust the process.
-    // The third report's RISK: a body that is not valid UTF-8 is refused, since a lenient decoder at the provider could
-    // read another text than the one checked here (an overlong "e" in a key read as "speed").
-    let text: string;
-    try { text = UTF8.decode(body); } catch {
-      return this.#reply(res, gatewayError(400, 'invalid_request_error', 'the request body is not valid UTF-8; nothing was forwarded', false));
-    }
-    const scan = scanJson(text, { maxDepth: this.#maxDepth, maxValues: this.#maxValues });
-    if (!scan.ok && scan.reason !== 'invalid') {
-      this.#log({ level: 'warn', event: 'request.refused', creatorId: run.creatorId, projectId: run.projectId, status: 400, reason: `body ${scan.detail}` });
-      return this.#reply(res, gatewayError(400, 'invalid_request_error', `the request body is ${scan.detail}; nothing was forwarded`, false));
-    }
-    let parsed: unknown;
-    if (scan.ok) { try { parsed = JSON.parse(text); } catch { parsed = undefined; } }
-    const model = isObj(parsed) ? parsed.model : undefined;
-    if (!isObj(parsed) || typeof model !== 'string' || model === '') {
-      return this.#reply(res, gatewayError(400, 'invalid_request_error', 'the request body must be a JSON object with a model', false));
-    }
-    // The third report's RISK: every top-level key of a Messages request is printable ASCII; one that is not ("ſpeed",
-    // which full Unicode case folding reads as "speed") is refused rather than judged by what a parser might fold it to.
-    const odd = Object.keys(parsed).find((k) => !/^[\x20-\x7e]+$/.test(k));
-    if (odd !== undefined) {
-      return this.#reply(res, gatewayError(400, 'invalid_request_error', `the request body has a top-level key that is not printable ASCII (${JSON.stringify(odd.slice(0, 40))}); nothing was forwarded`, false));
-    }
-    // Risk (a): with no key given twice, the provider reads the same object the check reads (./json.ts), so the raw
-    // bytes are forwarded unchanged (REQ-TECH-72).
-    const dup = scan.ok ? scan.duplicate : null;
-    if (dup !== null) {
-      this.#log({ level: 'warn', event: 'request.refused', creatorId: run.creatorId, projectId: run.projectId, model: clip(model, 100)!, status: 400, reason: `duplicate key ${dup}` });
-      return this.#reply(res, gatewayError(400, 'invalid_request_error', `the request body gives the key ${JSON.stringify(dup.slice(0, 100))} more than once; nothing was forwarded`, false));
-    }
-    if (!isPricedModel(model, this.#prices)) {
-      this.#log({ level: 'warn', event: 'request.refused', creatorId: run.creatorId, projectId: run.projectId, model: clip(model, 100)!, status: 400, reason: 'model not in the price table' });
-      return this.#reply(res, gatewayError(400, 'invalid_request_error', `model ${JSON.stringify(model.slice(0, 100))} has no price, so a call to it cannot be charged; nothing was forwarded`, false));
-    }
-    // W1: a request that asks for something the gateway cannot price is never forwarded. A 400 with x-should-retry:
-    // false, as for an unpriced model: such a request comes only from a misconfiguration of ours, never from a creator,
-    // so it must surface as a fault (the SDK re-sends a 400 up to five times with fewer betas, each refused here at no
-    // cost), not as a 402, which the host reads as "out of credits" and turns into a pause asking the creator to pay.
-    const unpriceable = unpriceableRequest(parsed);
-    if (unpriceable) {
-      this.#log({ level: 'warn', event: 'request.refused', creatorId: run.creatorId, projectId: run.projectId, model: clip(model, 100)!, status: 400, reason: unpriceable });
-      return this.#reply(res, gatewayError(400, 'invalid_request_error', `the request asks for something the gateway cannot price: ${unpriceable}; nothing was forwarded or charged`, false));
-    }
-
-    let allowed: boolean;
-    try { allowed = await this.#charger.canSpend(run.creatorId); } catch (e) {
-      this.#log({ level: 'error', event: 'balance.unreadable', creatorId: run.creatorId, projectId: run.projectId, reason: errText(e) });
-      return this.#reply(res, gatewayError(503, 'api_error', 'the credit balance could not be read', null));
-    }
-    if (!allowed) {
-      this.#log({ level: 'info', event: 'request.refused', creatorId: run.creatorId, projectId: run.projectId, model, reason: 'credit balance exhausted' });
-      return this.#reply(res, this.#refusal());
-    }
-    // A client that left while the balance was read: nothing is recorded or forwarded, so nothing is billed.
-    if (client.gone) {
-      this.#log({ level: 'info', event: 'request.dropped', creatorId: run.creatorId, projectId: run.projectId, model, reason: 'the client disconnected before the request was forwarded' });
-      return;
-    }
-
-    const callId = randomUUID();
-    const open = { callId, creatorId: run.creatorId, projectId: run.projectId, runId: run.runId, model };
-    try { await this.#charger.openCall(run.kind === undefined ? open : { ...open, kind: run.kind }); } catch (e) {
-      this.#log({ level: 'error', event: 'call.open_failed', callId, creatorId: run.creatorId, projectId: run.projectId, model, reason: errText(e) });
-      return this.#reply(res, gatewayError(503, 'api_error', 'the call could not be recorded', null));
-    }
-    const call: Call = { callId, run, model, started: Date.now() };
-    if (client.gone) {
-      // Recorded but never forwarded: settled at nothing.
-      return this.#close(call, { callId, costUsdMicros: 0, usage: ZERO_USAGE(model), providerRequestId: null, confirmed: true }, 0);
-    }
-    this.#log({
-      level: 'info', event: 'call.opened', callId, creatorId: run.creatorId, projectId: run.projectId, model,
-      clientSessionId: clip(rawGet(req.rawHeaders, 'x-claude-code-session-id')[0]),
-      clientAgentId: clip(rawGet(req.rawHeaders, 'x-claude-code-agent-id')[0]),
-    });
-    return this.#forward(req, res, client, pathname + search, body, call, run.creatorId);
   }
 
-  #readBody(req: http.IncomingMessage): Promise<Buffer | 'too-large' | 'aborted'> {
+  /** The balance check, the call's record, then the forward (REQ-PROD-62, REQ-TECH-70). Releases the body's bytes. */
+  async #admit(req: http.IncomingMessage, res: http.ServerResponse, client: { gone: boolean }, pathAndQuery: string, body: Buffer, run: Run, model: string, release: () => void): Promise<void> {
+    let handedOff = false;
+    try {
+      let allowed: boolean;
+      try { allowed = await this.#charger.canSpend(run.creatorId); } catch (e) {
+        this.#log({ level: 'error', event: 'balance.unreadable', creatorId: run.creatorId, projectId: run.projectId, reason: errText(e) });
+        return this.#reply(res, gatewayError(503, 'api_error', 'the credit balance could not be read', null));
+      }
+      if (!allowed) {
+        this.#log({ level: 'info', event: 'request.refused', creatorId: run.creatorId, projectId: run.projectId, model, reason: 'credit balance exhausted' });
+        return this.#reply(res, this.#refusal());
+      }
+      // A client that left while the balance was read: nothing is recorded or forwarded, so nothing is billed.
+      if (client.gone) {
+        this.#log({ level: 'info', event: 'request.dropped', creatorId: run.creatorId, projectId: run.projectId, model, reason: 'the client disconnected before the request was forwarded' });
+        return;
+      }
+
+      const callId = randomUUID();
+      const open = { callId, creatorId: run.creatorId, projectId: run.projectId, runId: run.runId, model };
+      try { await this.#charger.openCall(run.kind === undefined ? open : { ...open, kind: run.kind }); } catch (e) {
+        this.#log({ level: 'error', event: 'call.open_failed', callId, creatorId: run.creatorId, projectId: run.projectId, model, reason: errText(e) });
+        return this.#reply(res, gatewayError(503, 'api_error', 'the call could not be recorded', null));
+      }
+      const call: Call = { callId, run, model, started: Date.now() };
+      if (client.gone) {
+        // Recorded but never forwarded: settled at nothing.
+        return this.#close(call, { callId, costUsdMicros: 0, usage: ZERO_USAGE(model), providerRequestId: null, confirmed: true }, 0);
+      }
+      this.#log({
+        level: 'info', event: 'call.opened', callId, creatorId: run.creatorId, projectId: run.projectId, model,
+        clientSessionId: clip(rawGet(req.rawHeaders, 'x-claude-code-session-id')[0]),
+        clientAgentId: clip(rawGet(req.rawHeaders, 'x-claude-code-agent-id')[0]),
+      });
+      handedOff = true;
+      return this.#forward(req, res, client, pathAndQuery, body, call, run.creatorId, release);
+    } finally {
+      if (!handedOff) release();
+    }
+  }
+
+  // -------------------------------------------------------------------------------------------
+  // Request bodies being received (G4-1)
+  // -------------------------------------------------------------------------------------------
+
+  /**
+   * Reads a request body within the bounds (G4-1 of docs/verification/credits-gateway-4-2026-12-04.md):
+   *   - per request: a body declaring more than maxRequestBytes is refused before any of it is read ('too-large'); one
+   *     sent without a declared length, as soon as it passes it;
+   *   - per creator and in all: the bytes are taken from requestBodyCreatorBytes and requestBodyTotalBytes BEFORE they
+   *     are read: a body of a declared length takes all of it up front, then is read; a body without one takes each
+   *     chunk as it comes. Without room, nothing more is read (the request stays paused, so TCP holds the client back)
+   *     until room is made, for at most requestBodyWaitMs ('busy');
+   *   - in time: the whole body within requestBodyTimeoutMs of the start of reading ('timeout').
+   * The bytes stay taken until `release()`: the gateway calls it once the body has been handed to the provider's
+   * connection, or refused. Every refusal releases at once.
+   */
+  async #readBody(req: http.IncomingMessage, creatorId: string): Promise<ReadBody | 'too-large' | 'busy' | 'timeout' | 'aborted'> {
+    const cl = req.headers['content-length'];
+    const declared = cl !== undefined && /^[0-9]+$/.test(cl) ? Number(cl) : null;
+    if (declared !== null && declared > this.#maxRequest) return 'too-large';
+    let taken = 0;
+    const release = () => { if (taken) { const n = taken; taken = 0; this.#bodyGive(creatorId, n); } };
+    if (declared !== null && declared > 0) {
+      const got = await this.#bodyRoom(creatorId, declared, req);
+      if (got !== true) return got === 'gone' ? 'aborted' : 'busy';
+      taken = declared;
+    }
     return new Promise((resolve) => {
+      // A declared length is read straight into one buffer of that size (no copy at the end); its pages are touched
+      // only as bytes arrive. Otherwise the chunks are kept and joined at the end.
+      const whole = declared !== null ? Buffer.allocUnsafeSlow(declared) : null;
       const chunks: Buffer[] = [];
       let size = 0;
       let done = false;
-      const finish = (v: Buffer | 'too-large' | 'aborted') => { if (!done) { done = true; resolve(v); } };
-      req.on('data', (c: Buffer) => {
+      const finish = (v: ReadBody | 'too-large' | 'busy' | 'timeout' | 'aborted') => {
         if (done) return;
-        size += c.length;
-        if (size > this.#maxRequest) { finish('too-large'); req.resume(); return; }
-        chunks.push(c);
+        done = true;
+        clearTimeout(timer);
+        req.off('data', onData);
+        if (typeof v === 'string') { release(); chunks.length = 0; }
+        resolve(v);
+      };
+      const timer = setTimeout(this.#guard(() => finish('timeout')), this.#bodyTimeoutMs);
+      const onData = this.#guard((c: Buffer) => {
+        if (done) return;
+        if (size + c.length > this.#maxRequest) return finish('too-large');
+        if (whole) {
+          if (size + c.length > whole.length) return finish('too-large'); // cannot happen: the parser holds to the length
+          c.copy(whole, size);
+          size += c.length;
+          return;
+        }
+        // No declared length: room for this chunk first, else wait for it with nothing more read.
+        if (this.#bodyFits(creatorId, c.length)) {
+          this.#bodyTake(creatorId, c.length);
+          taken += c.length;
+          chunks.push(c);
+          size += c.length;
+          return;
+        }
+        req.pause();
+        void this.#bodyRoom(creatorId, c.length, req).then(this.#guard((got: boolean | 'gone') => {
+          if (done) { if (got === true) this.#bodyGive(creatorId, c.length); return; }
+          if (got !== true) return finish(got === 'gone' ? 'aborted' : 'busy');
+          taken += c.length;
+          chunks.push(c);
+          size += c.length;
+          req.resume();
+        }));
+      }, () => finish('aborted'));
+      req.on('data', onData);
+      req.on('end', () => {
+        if (done) return;
+        const body = whole ? (size === whole.length ? whole : whole.subarray(0, size)) : Buffer.concat(chunks, size);
+        chunks.length = 0;
+        finish({ body, release });
       });
-      req.on('end', () => finish(Buffer.concat(chunks)));
       req.on('error', () => finish('aborted'));
       req.on('close', () => { if (!req.complete) finish('aborted'); });
+    });
+  }
+
+  #bodyFits(creatorId: string, n: number): boolean {
+    return this.#bodyHeld + n <= this.#bodyTotalMax && (this.#bodyHeldBy.get(creatorId) ?? 0) + n <= this.#bodyCreatorMax;
+  }
+
+  #bodyTake(creatorId: string, n: number) {
+    this.#bodyHeld += n;
+    this.#bodyHeldBy.set(creatorId, (this.#bodyHeldBy.get(creatorId) ?? 0) + n);
+    if (this.#bodyHeld > this.#peakBodyHeld) this.#peakBodyHeld = this.#bodyHeld;
+  }
+
+  /** Gives bytes back, then lets in every waiting body that now fits, oldest first. */
+  #bodyGive(creatorId: string, n: number) {
+    this.#bodyHeld -= n;
+    const left = (this.#bodyHeldBy.get(creatorId) ?? 0) - n;
+    if (left > 0) this.#bodyHeldBy.set(creatorId, left); else this.#bodyHeldBy.delete(creatorId);
+    for (const w of [...this.#bodyWaiters]) {
+      if (!this.#bodyFits(w.creatorId, w.bytes)) continue;
+      this.#bodyWaiters.splice(this.#bodyWaiters.indexOf(w), 1);
+      this.#bodyTake(w.creatorId, w.bytes);
+      w.grant();
+    }
+  }
+
+  /**
+   * Takes `n` bytes for `creatorId` now if they fit, else waits for room for at most requestBodyWaitMs. Resolves true
+   * (taken), false (no room in time, or the gateway is closing) or 'gone' (the client left meanwhile).
+   */
+  #bodyRoom(creatorId: string, n: number, req: http.IncomingMessage): Promise<boolean | 'gone'> {
+    if (this.#closing) return Promise.resolve(false);
+    if (n > this.#bodyCreatorMax) return Promise.resolve(false);
+    if (this.#bodyFits(creatorId, n)) { this.#bodyTake(creatorId, n); return Promise.resolve(true); }
+    return new Promise((resolve) => {
+      let timer: NodeJS.Timeout;
+      const end = (v: boolean | 'gone') => {
+        clearTimeout(timer);
+        req.off('close', onClose);
+        const i = this.#bodyWaiters.indexOf(w);
+        if (i >= 0) this.#bodyWaiters.splice(i, 1);
+        resolve(v);
+      };
+      const onClose = () => end('gone');
+      const w: BodyWaiter = { creatorId, bytes: n, grant: () => end(true), cancel: () => end(false) };
+      timer = setTimeout(() => end(false), this.#bodyWaitMs);
+      req.once('close', onClose);
+      this.#bodyWaiters.push(w);
     });
   }
 
@@ -576,7 +775,7 @@ class ModelGateway implements Gateway {
    * connection closed) and the reply is still read to its end, measured and charged. So the stall deadline measures
    * only the provider's silence, and the call is settled when the provider's reply ends, whatever the client does.
    */
-  #forward(req: http.IncomingMessage, res: http.ServerResponse, client: { gone: boolean }, pathAndQuery: string, body: Buffer, call: Call | null, creatorId: string): Promise<void> {
+  #forward(req: http.IncomingMessage, res: http.ServerResponse, client: { gone: boolean }, pathAndQuery: string, body: Buffer, call: Call | null, creatorId: string, bodySent: () => void = () => {}): Promise<void> {
     const up = this.#upstream;
     const headers = ['Host', up.host, ...filterRaw(req.rawHeaders, DROP_FROM_REQUEST), 'x-api-key', this.#key, 'accept-encoding', 'identity', 'content-length', String(body.length)];
     const basePath = up.pathname.replace(/\/+$/, '');
@@ -597,7 +796,10 @@ class ModelGateway implements Gateway {
       const holder = this.#hold(creatorId, res, call);
 
       const stop = (reason: string) => cut(reason);
-      const done = () => { clearTimeout(stallTimer); clearTimeout(maxTimer); this.#forwards.delete(stop); };
+      // G4-1: the body's bytes count against the bounds on bodies until they are handed to the provider's connection.
+      let sentOnce = false;
+      const sent = () => { if (!sentOnce) { sentOnce = true; try { bodySent(); } catch { /* releasing never fails the call */ } } };
+      const done = () => { clearTimeout(stallTimer); clearTimeout(maxTimer); this.#forwards.delete(stop); sent(); };
 
       // The reply could not be read to its end: stop reading, tell the client if it is still there, abandon the call.
       const cut = (reason: string) => {
@@ -638,6 +840,7 @@ class ModelGateway implements Gateway {
         method: 'POST', path: basePath + pathAndQuery, headers, agent: this.#agent,
       });
       armStall();
+      upReq.once('finish', sent);
 
       upReq.on('response', g((r: http.IncomingMessage) => {
         upRes = r;
@@ -708,7 +911,11 @@ class ModelGateway implements Gateway {
     let stallTimer: NodeJS.Timeout | null = null;
     let released = false;
     let sentAtArm = 0;
-    const sent = () => res.socket?.bytesWritten ?? 0;
+    // What the client has taken, as far as the gateway can tell: bytes handed to the kernel. socket.bytesWritten counts
+    // bytes still queued in Node too, so it grows with every write while the provider streams, which made the deadline
+    // never fire while it did (the fourth report's RISK); less what is still queued, it grows only when the socket
+    // drains. Bytes in the kernel's buffer count as taken (a few MB on loopback).
+    const sent = () => { const sk = res.socket; return sk ? sk.bytesWritten - sk.writableLength : 0; };
     const release = () => {
       if (released) return;
       released = true;
@@ -973,13 +1180,59 @@ class ModelGateway implements Gateway {
     try { await run; } finally { if (this.#pendingRunning === run) this.#pendingRunning = null; }
   }
 
+  /** The keyed checksum of a spill line (all of it but `mac`, as JSON), or null without a spillKey. */
+  #mac(l: Omit<SpillLine, 'mac'>): string | null {
+    if (!this.#spillKey) return null;
+    return createHmac('sha256', this.#spillKey).update(JSON.stringify({ v: l.v, at: l.at, creatorId: l.creatorId, projectId: l.projectId, close: l.close })).digest('hex');
+  }
+
+  /** Whether a line read back carries the checksum the key gives it (always true without a key). */
+  #macHolds(l: SpillLine): boolean {
+    if (!this.#spillKey) return true;
+    const want = this.#mac(l)!;
+    return typeof l.mac === 'string' && l.mac.length === want.length && timingSafeEqual(Buffer.from(l.mac), Buffer.from(want));
+  }
+
   async #appendSpill(lines: SpillLine[]): Promise<void> {
-    const fh = await fs.promises.open(this.#spillFile!, 'a', 0o600);
+    await this.#appendText(this.#spillFile!, lines.map((l) => {
+      const { mac: _old, ...rest } = l;
+      const mac = this.#mac(rest);
+      return JSON.stringify(mac === null ? rest : { ...rest, mac }) + '\n';
+    }).join(''));
+  }
+
+  /** Appends and fsyncs. Owner-only: created 600, and an existing file set to 600 (only the gateway may write it). */
+  async #appendText(file: string, text: string): Promise<void> {
+    const fh = await fs.promises.open(file, 'a', 0o600);
     try {
-      await fh.write(lines.map((l) => JSON.stringify(l) + '\n').join(''));
+      try { await fh.chmod(0o600); } catch (e) {
+        this.#log({ level: 'warn', event: 'spill.permissions', reason: `the spill file's mode could not be set to 600: ${errText(e)}` });
+      }
+      await fh.write(text);
       await fh.sync();
     } finally {
       await fh.close();
+    }
+  }
+
+  /** A spill line whose checksum does not hold: not settled, kept aside in `<spill>.rejected`, raised to the team. */
+  async #rejectSpillLine(raw: string, line: SpillLine | null, why: string): Promise<void> {
+    const c = line?.close;
+    const detail = {
+      reason: why,
+      callId: typeof c?.callId === 'string' ? c.callId.slice(0, 100) : null,
+      creatorId: typeof line?.creatorId === 'string' ? line.creatorId.slice(0, 100) : null,
+      claimedCostUsdMicros: typeof c?.costUsdMicros === 'number' ? c.costUsdMicros : null,
+    };
+    this.#log({ level: 'error', event: 'spill.rejected', callId: detail.callId ?? undefined, creatorId: detail.creatorId ?? undefined, reason: `${why}; the line was not settled and is kept in ${this.#spillFile}.rejected` });
+    try { await this.#appendText(`${this.#spillFile}.rejected`, raw + '\n'); } catch (e) {
+      this.#log({ level: 'error', event: 'spill.rejected', reason: `the rejected line could not be kept aside: ${errText(e)}` });
+    }
+    if (this.#charger.raise) {
+      const alert: GatewayAlert = { kind: 'gateway_spill_rejected', detail };
+      try { await this.#charger.raise(alert); } catch (e) {
+        this.#log({ level: 'error', event: 'spill.rejected', reason: `the rejected line could not be raised: ${errText(e)}` });
+      }
     }
   }
 
@@ -1002,6 +1255,12 @@ class ModelGateway implements Gateway {
       if (!raw.trim()) continue;
       let line: SpillLine;
       try { line = JSON.parse(raw) as SpillLine; } catch { dropped++; this.#log({ level: 'error', event: 'spill.unreadable', reason: 'a spill line is not JSON; left out' }); continue; }
+      // The fourth report's RISK: with a spillKey, only a line whose keyed checksum holds is settled.
+      if (!this.#macHolds(line)) {
+        dropped++;
+        await this.#rejectSpillLine(raw, line && typeof line === 'object' ? line : null, typeof line?.mac === 'string' ? 'its checksum does not hold (edited, forged, or written under another key)' : 'it carries no checksum');
+        continue;
+      }
       const c = line?.close;
       if (!c || typeof c.callId !== 'string' || typeof c.costUsdMicros !== 'number') { dropped++; continue; }
       if (seen.has(c.callId)) continue;

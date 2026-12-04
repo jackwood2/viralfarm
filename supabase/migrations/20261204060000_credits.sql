@@ -66,6 +66,17 @@
 
 create schema credits_private;
 
+-- What readers of a balance may call (the credit_balances view, lib/credits, the insert trigger): two functions, no
+-- table. Apart from credits_private, which no API role may use.
+create schema credits_read;
+
+-- A purchase's expiry instant (see "A purchase's expiry instant" above): the ONE definition, used by the insert
+-- trigger, the credit_balances view and lib/credits (buckets.ts purchaseExpiresAtSql calls it).
+create function credits_read.purchase_expires_at(created_at timestamptz, months integer) returns timestamptz
+language sql immutable parallel safe as $$
+  select pg_catalog.timezone('UTC', pg_catalog.timezone('UTC', created_at) + pg_catalog.make_interval(months => months))
+$$;
+
 -- ---------------------------------------------------------------------------------------------
 -- The lock row, one per creator. Holds the creator's id and a count of the creator's entries, which
 -- the insert trigger raises by one per entry (see "Concurrency" above). The balance is NOT kept here:
@@ -195,7 +206,7 @@ begin
     -- around this trigger (a test fixture) and are left to lib/credits.
     if exists (select 1 from public.credit_entries p
                 where p.creator_id = new.creator_id and p.kind = 'purchase' and p.expires_after_months is not null
-                  and timezone('UTC', timezone('UTC', p.created_at) + make_interval(months => p.expires_after_months)) <= now()
+                  and credits_read.purchase_expires_at(p.created_at, p.expires_after_months) <= now()
                   and not exists (select 1 from public.credit_entries x where x.expires_entry_id = p.id)) then
       raise exception 'a purchase of this creator is past its expiry and not yet expired; expire it first'
         using errcode = 'check_violation', detail = 'purchase_expiry_due';
@@ -283,10 +294,102 @@ create trigger credit_accounts_no_truncate
   before truncate on public.credit_accounts
   for each statement execute function credits_private.refuse_change();
 
--- Each creator's balance, as the sum of their entries. security_invoker, so a reader's own
--- permissions and row-level security apply.
+-- What is left, at p_at, of the creator's purchases past their expiry instant and not yet expired by an entry: what
+-- the balance leaves out before the sweep's purchase_expiry entry is written (C3-2; the fourth report's RISK on this
+-- view). 0 at once (one indexed exists) when no purchase is due. Otherwise the creator's entries are replayed in id
+-- order by the rules of lib/credits/buckets.ts derive() (its comment states them; this is a line-by-line port, and
+-- tests/req-mon-14.spec.ts checks the two agree on random histories): arriving credits fill the deficit first; a
+-- charge draws plan credits, then the oldest purchase not past its expiry at the charge's instant, then a deficit; a
+-- voice_return goes back to the lots its voice charge drew from (if not past their expiry), then plan credits; a
+-- rollover_expiry takes plan credits, then like a charge; a purchase_expiry takes what is left of its lot.
+-- SECURITY INVOKER: a creator's row-level security applies to what it reads, as it does to the view. A purchase with
+-- no recorded months (only one written with the insert trigger disabled) is taken at the trigger's 12.
+create function credits_read.due_unexpired(p_creator uuid, p_at timestamptz) returns bigint
+language plpgsql stable set search_path = '' as $$
+declare
+  r record;
+  plan bigint := 0;
+  deficit bigint := 0;
+  lot_id bigint[] := '{}';
+  lot_exp timestamptz[] := '{}';
+  lot_rem bigint[] := '{}';
+  lot_done boolean[] := '{}';
+  d_entry bigint[] := '{}';
+  d_lot integer[] := '{}';
+  d_amt bigint[] := '{}';
+  nlots integer := 0;
+  a bigint;
+  x bigint;
+  t bigint;
+  rest bigint;
+  i integer;
+  total bigint := 0;
+begin
+  if not exists (select 1 from public.credit_entries p
+                  where p.creator_id = p_creator and p.kind = 'purchase'
+                    and credits_read.purchase_expires_at(p.created_at, coalesce(p.expires_after_months, 12)) <= p_at
+                    and not exists (select 1 from public.credit_entries e where e.expires_entry_id = p.id)) then
+    return 0;
+  end if;
+  for r in select e.id, e.kind, e.micro_credits, e.created_at, e.returns_entry_id, e.expires_entry_id, e.expires_after_months
+             from public.credit_entries e where e.creator_id = p_creator order by e.id loop
+    a := r.micro_credits;
+    if r.kind in ('plan_grant', 'refund') then
+      t := least(deficit, a); deficit := deficit - t; plan := plan + (a - t);
+    elsif r.kind = 'purchase' then
+      t := least(deficit, a); deficit := deficit - t;
+      nlots := nlots + 1;
+      lot_id[nlots] := r.id;
+      lot_exp[nlots] := credits_read.purchase_expires_at(r.created_at, coalesce(r.expires_after_months, 12));
+      lot_rem[nlots] := a - t;
+      lot_done[nlots] := false;
+    elsif r.kind = 'voice_return' then
+      t := least(deficit, a); deficit := deficit - t; rest := a - t;
+      for i in 1 .. coalesce(array_length(d_entry, 1), 0) loop
+        exit when rest = 0;
+        continue when d_entry[i] <> r.returns_entry_id or lot_done[d_lot[i]] or lot_exp[d_lot[i]] <= r.created_at;
+        t := least(d_amt[i], rest);
+        lot_rem[d_lot[i]] := lot_rem[d_lot[i]] + t;
+        rest := rest - t;
+      end loop;
+      plan := plan + rest;
+    elsif r.kind = 'purchase_expiry' then
+      x := -a;
+      i := array_position(lot_id, r.expires_entry_id);
+      if i is null then
+        deficit := deficit + x;
+      else
+        t := least(lot_rem[i], x); lot_rem[i] := lot_rem[i] - t; deficit := deficit + (x - t); lot_done[i] := true;
+      end if;
+    elsif r.kind in ('rollover_expiry', 'model', 'screening', 'voice', 'renderer') then
+      x := -a;
+      t := least(plan, x); plan := plan - t; x := x - t;
+      for i in 1 .. nlots loop
+        exit when x = 0;
+        continue when lot_done[i] or lot_rem[i] = 0 or lot_exp[i] <= r.created_at;
+        t := least(lot_rem[i], x);
+        lot_rem[i] := lot_rem[i] - t;
+        x := x - t;
+        if r.kind = 'voice' then
+          d_entry := d_entry || r.id; d_lot := d_lot || i; d_amt := d_amt || t;
+        end if;
+      end loop;
+      deficit := deficit + x;
+    end if;
+  end loop;
+  for i in 1 .. nlots loop
+    if not lot_done[i] and lot_exp[i] <= p_at then total := total + lot_rem[i]; end if;
+  end loop;
+  return total;
+end;
+$$;
+
+-- Each creator's balance: the sum of their entries, less what is left of a purchase past its expiry instant and not
+-- yet expired by an entry, at the moment it is read (the fourth report's RISK: it showed such a lot until the sweep).
+-- The same number lib/credits' balance() gives. security_invoker, so a reader's own permissions and row-level security
+-- apply.
 create view public.credit_balances with (security_invoker = true) as
-select creator_id, sum(micro_credits)::bigint as micro_credits
+select creator_id, (sum(micro_credits) - credits_read.due_unexpired(creator_id, now()))::bigint as micro_credits
   from public.credit_entries
  group by creator_id;
 
@@ -447,6 +550,16 @@ create policy credit_entries_read_own on public.credit_entries
   using (creator_id in (select id from public.creators where user_id = (select auth.uid())));
 
 grant select on public.credit_balances to authenticated;
+
+-- The view's function reads, as the creator, two more columns of their own entries: which purchase an expiry closes
+-- and the months a purchase lasts (no cost, rate, key or person). Both readable functions may be called by the
+-- reader roles; nothing else in credits_read exists.
+grant select (expires_entry_id, expires_after_months) on public.credit_entries to authenticated;
+revoke all on all functions in schema credits_read from public, anon, authenticated, service_role;
+revoke all on schema credits_read from public, anon, authenticated, service_role;
+grant usage on schema credits_read to authenticated, service_role;
+grant execute on function credits_read.purchase_expires_at(timestamptz, integer), credits_read.due_unexpired(uuid, timestamptz)
+  to authenticated, service_role;
 
 -- service_role, for server code that uses the Data API with a secret key: read and append only. No
 -- UPDATE, DELETE, TRUNCATE, REFERENCES or TRIGGER on the entries. On credit_accounts, what the insert

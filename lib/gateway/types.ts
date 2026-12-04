@@ -70,6 +70,8 @@ export interface Charger {
    * were any (the closeCall that failed), so the cost is never only in a log line. Nothing is deducted.
    */
   abandonCall(call: { callId: string; reason: string; measured?: MeasuredCall }): Promise<void>;
+  /** Optional: raises something to the team that is not one call's settlement (a rejected spill line). */
+  raise?(alert: GatewayAlert): Promise<void>;
 }
 
 /** The HTTP reply the gateway sends when the balance is at zero or below (REQ-TECH-71). */
@@ -112,8 +114,39 @@ export interface GatewayOptions {
   /** The refusal at zero balance. Default: defaultCreditRefusal(). Replaceable until fixed against the real SDK. */
   creditRefusal?: () => CreditRefusal;
   log?: (entry: GatewayLogEntry) => void;
-  /** Largest request body accepted. Default 64 MiB (a guard, not a provider limit). */
+  /**
+   * Largest request body accepted, per request (per connection at a time). Default 64 MiB: a guard, not a provider
+   * limit. No request-size limit of the provider, and no bound on the largest body the Agent SDK sends, is in
+   * docs/evidence (its images and PDFs travel inline as base64 and are trimmed only past limits the evidence does not
+   * quote), so nothing supports a lower figure yet; see the README, "Request bodies". A body declaring more is refused
+   * 413 before any of it is read; one sent without a length, as soon as it passes this.
+   */
   maxRequestBytes?: number;
+  /**
+   * G4-1 of docs/verification/credits-gateway-4-2026-12-04.md: the most bytes of request bodies held for ONE creator at
+   * once, from the first byte received until the body has been checked and handed to the provider's connection.
+   * Default 128 MiB (two bodies of the largest size). A body that would pass it is not read (TCP holds the client
+   * back) until room is made, for at most requestBodyWaitMs; then it is refused 429 with x-should-retry: false. Must be
+   * at least maxRequestBytes.
+   */
+  requestBodyCreatorBytes?: number;
+  /** G4-1: the same for all creators together. Default 256 MiB. At least requestBodyCreatorBytes. */
+  requestBodyTotalBytes?: number;
+  /** G4-1: how long a body waits for room under the two bounds above before it is refused 429. Default 30,000 ms. */
+  requestBodyWaitMs?: number;
+  /**
+   * G4-1: the longest a body may take to arrive once it is being read; past it the request is refused 408 (x-should-retry:
+   * false) and its bytes released. Default 120,000 ms (64 MiB at about 0.5 MiB/s); Node's own limit is 300 s.
+   */
+  requestBodyTimeoutMs?: number;
+  /**
+   * G4-2: a /v1/messages body of at least this many bytes is decoded, scanned and parsed in a worker thread, not on
+   * the event loop that passes other creators' streams on. Default 1 MiB (the worst body measured costs the main
+   * thread about 15 ms a MiB). Smaller bodies are checked on the main thread by the same function.
+   */
+  offThreadBodyBytes?: number;
+  /** G4-2: how many worker threads check large bodies, each one body at a time (default 2). */
+  bodyCheckWorkers?: number;
   /** Largest non-streamed reply copied for measuring. Default 64 MiB; a larger one is passed on but unconfirmed. */
   maxReplyCopyBytes?: number;
   /** The address the agent is given (agentEnvironment). Default: the address listen() bound. */
@@ -173,4 +206,19 @@ export interface GatewayOptions {
    * raiseOpenModelCalls, settled by hand).
    */
   spillFile?: string;
+  /**
+   * The fourth report's RISK (spill lines trusted as written): a secret, at least 32 characters, from which each spill
+   * line gets a keyed checksum (HMAC-SHA256 over the line). With it, replaySpill() settles only lines whose checksum
+   * holds; any other line (forged, edited, or written without the key) is not settled, is moved to
+   * `<spillFile>.rejected` and is raised to the team (a `spill.rejected` log line at level error, and the Charger's
+   * `raise`, if it has one). Without it lines are trusted as written, as before. Give it whenever spillFile is given;
+   * keep it out of the spill file's directory.
+   */
+  spillKey?: string;
+}
+
+/** Something the gateway raises to the team beyond a single call (lib/credits writes it as an alerts row). */
+export interface GatewayAlert {
+  kind: 'gateway_spill_rejected';
+  detail: Record<string, string | number | null>;
 }

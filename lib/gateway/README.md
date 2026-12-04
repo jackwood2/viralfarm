@@ -21,7 +21,9 @@ const gateway = createGateway({
   // clientBufferBytes: 8 MiB, clientBufferTotalBytes: 256 MiB, clientBufferCreatorBytes: 64 MiB,
   // clientStallMs: 120000, closeGraceMs: 30000 (see below)
   // maxJsonDepth: 64, maxJsonValues: 1000000 (see below)
-  // pendingRetryMs: 900000, spillFile: a path on local disk, no default (see below)
+  // pendingRetryMs: 900000, spillFile: a path on local disk, no default; spillKey: no default (see below)
+  // maxRequestBytes: 64 MiB, requestBodyCreatorBytes: 128 MiB, requestBodyTotalBytes: 256 MiB,
+  // requestBodyWaitMs: 30000, requestBodyTimeoutMs: 120000, offThreadBodyBytes: 1 MiB, bodyCheckWorkers: 2 (see below)
 });
 await gateway.replaySpill();             // at start-up, before serving: settlements a previous process could not write
 const { url } = await gateway.listen(8787, '127.0.0.1');
@@ -162,8 +164,10 @@ No credential, an unknown one, an ended run's, or two that disagree: 401, nothin
   (G3-2 of the third report). Past the first, that client is dropped; past the second, that creator's
   largest connections are dropped until it is under; past the third, connections of **the creator holding
   the most** are dropped, so one creator's stalled connections never cut another creator who holds less. A
-  client that takes no byte for `clientStallMs` (default 2 minutes, measured by its socket's progress, not by
-  a single write) is dropped too (`stats().stalledClients`). A dropped client's bytes leave every total at
+  client that takes no byte for `clientStallMs` (default 2 minutes) is dropped too (`stats().stalledClients`),
+  **while the provider is still streaming as well as after**: progress is the bytes the socket has handed to the
+  kernel (`bytesWritten - writableLength`), so bytes the gateway keeps queuing for a client that reads nothing do
+  not count as progress (the fourth report's RISK; `tests/req-tech-72.spec.ts`). A dropped client's bytes leave every total at
   once, and a connection's count is released when its reply has been taken or the connection closes. In
   every case the connection is closed, logged `call.client_dropped`, and the reply is still read to its
   end, measured and charged once. So
@@ -189,8 +193,15 @@ No credential, an unknown one, an ended run's, or two that disagree: 401, nothin
   abandoned with the measured cost: lib/credits keeps that row as a charge pending and charges it on its own
   sweep. When `abandonCall` fails too (the database unreachable), the settlement is kept **in memory** and
   `closeCall` retried with backoff (1 s doubling to 60 s) for up to `pendingRetryMs` (15 minutes), and, if
-  `spillFile` is set, appended at once (fsync'd, mode 600, no key or credential in it) to that **append-only
-  file** as the last resort. `close()` makes one last try. **`replaySpill()`**, run at start-up, settles each
+  `spillFile` is set, appended at once (fsync'd, no key or credential in it) to that **append-only
+  file** as the last resort. The file is **owner-only** (mode 600, set again on every append, so an existing file
+  with a wider mode is narrowed) and must be **writable only by the gateway's own user**: a line in it is a
+  settlement that will be deducted from the named call's creator. With `spillKey` set (at least 32 characters,
+  from the gateway's secrets, never logged), each line carries an HMAC-SHA256 of its content (`mac`); at replay a
+  line whose mac is missing or wrong is **not settled**: it is copied to `<spillFile>.rejected` (also mode 600),
+  logged `spill.rejected`, and raised to the team (`Charger.raise`, lib/credits writes an `alerts` row of kind
+  `gateway_spill_rejected` with the claimed cost); the other lines go on (`tests/req-prod-58.spec.ts`). Without a
+  `spillKey` lines are trusted as written (the fourth report's RISK): set one in production. `close()` makes one last try. **`replaySpill()`**, run at start-up, settles each
   line once (by call id; a call already settled is skipped) and keeps only lines that still fail. Every path
   lands on `closeCall` for that call id, which lib/credits makes idempotent, so a line replayed twice, or
   after the sweep, deducts nothing more. `stats().pendingSettlements` counts what is held in memory. Without
@@ -201,7 +212,8 @@ No credential, an unknown one, an ended run's, or two that disagree: 401, nothin
   The Agent SDK's bodies nest about a dozen levels; a conversation filling the 1M-token window is far under
   the value bound; so `JSON.parse` only ever builds a bounded object. The body limit stays at 64 MiB: with
   depth and value count bounded, its size costs only its bytes, and no provider request-size limit is in
-  `docs/evidence` to set a tighter one against. Every request handler and every callback of a forwarded
+  `docs/evidence` to set a tighter one against; how many bytes may be arriving at once, and where large bodies are
+  checked, is under "Request bodies" below. Every request handler and every callback of a forwarded
   call runs under a guard: an error thrown in one request is caught, logged (`gateway.fault`, counted in
   `stats().faults`), answered 500 if nothing was sent yet (else the connection is closed), and that call is
   abandoned (raised); other requests go on. A reply whose status text Node refuses to write (found this way:
@@ -212,6 +224,54 @@ No credential, an unknown one, an ended run's, or two that disagree: 401, nothin
 - Every path after `openCall` ends in exactly one of `closeCall` or `abandonCall`; measuring never
   throws and leaves no unhandled rejection.
 - An error reply (status outside 2xx) with no usage is closed at cost 0.
+
+## Request bodies (G4-1, G4-2 of `docs/verification/credits-gateway-4-2026-12-04.md`)
+
+Bounds, all settings (`types.ts`), all tested in `tests/req-tech-70.spec.ts` and `tests/req-tech-72.spec.ts`:
+
+- **The credential is checked from the headers before any body byte is read.** A request without a valid run
+  credential (or to a path the gateway does not serve) is answered 401/404 with `Connection: close` and its body is
+  never read past the socket's own buffer (about 16-64 KiB).
+- **`maxRequestBytes`, 64 MiB per request.** A request declaring more (`Content-Length`) is refused **413**
+  `request_too_large` before reading; a chunked one, as soon as it passes the bound. Why 64 MiB: `docs/evidence`
+  holds no Anthropic request-size limit, and the Agent SDK sends images and PDFs inline as base64
+  (`docs/evidence/agent-sdk.md`, limits not quoted), so a tighter bound could refuse a real request; the bodies the
+  probe recorded (`docs/research/agent-sdk-gateway-probe-2026-12-04.md`) are far smaller. Lower it once a provider
+  limit is in evidence.
+- **`requestBodyCreatorBytes`, 128 MiB being received for one creator; `requestBodyTotalBytes`, 256 MiB for
+  everyone.** A body takes its bytes from both budgets **before** they are read (the declared length at once; a
+  chunked body per chunk). Without room, the request stays paused (the socket is not read, so TCP stops the
+  sender) until room frees, in arrival order, for at most `requestBodyWaitMs` (30 s); then **429**
+  `rate_limit_error` with `x-should-retry: false` and `Connection: close`. Why 429 with that header: the probe
+  measured that the SDK does not retry a 429 carrying `x-should-retry: false`, and that the header is what stops
+  retries of a retryable status (`docs/research/agent-sdk-gateway-probe-2026-12-04.md` section 4); a 413 was not
+  measured, so it is used only for the per-request bound, which a retry could never pass. Bytes go back to the
+  budgets when the body has been sent upstream (or refused). Memory for bodies is at most
+  `requestBodyTotalBytes` plus one socket buffer per connection.
+- **`requestBodyTimeoutMs`, 120 s** for a whole body to arrive once reading starts: **408**, `Connection: close`.
+- A request waiting for room when `close()` starts is answered **503**.
+- **Large bodies are checked off the event loop.** A body of `offThreadBodyBytes` (1 MiB) or more is decoded,
+  scanned, parsed and checked in one of `bodyCheckWorkers` worker threads (`body-pool.ts`, `body-worker.mjs`, each
+  heap-limited to 1 GiB; a worker that fails costs that one request a 503). Its bytes move to the worker and back
+  (transferred, not copied); the main thread receives the verdict and a small projection of the body
+  (`projectForCheck` in `body-check.mjs`: the fields the request checks read, nothing of the conversation). Smaller
+  bodies run the same `checkBody` on the main thread. Measured: while 8 bodies of just under 64 MiB from one
+  creator arrive and are checked, another creator's stream shows no gap above 33 ms and the event loop no delay
+  above 20 ms, against a stated bound of 100 ms. `stats()` reports `requestBodyBytes`, `peakRequestBodyBytes`,
+  `bodiesRefused`, `bodiesWaiting`, `bodiesCheckedOffThread`.
+
+## Known limits
+
+- **A dropped client is charged twice for one turn.** When the gateway drops a client (it stopped reading, or fell
+  `clientBufferBytes` behind), the provider's reply is still read to its end and charged in full; the real Agent
+  SDK 0.3.336 then re-sends the request whose stream was cut (retries after about 0.5, 1 and 2.4 s, as measured by
+  the Verifier: `docs/verification/credits-gateway-4-2026-12-04.md`), and the retry is charged again. Exact
+  conditions at the defaults: the client takes no byte for `clientStallMs` (120 s), or falls `clientBufferBytes`
+  (8 MiB) behind the provider, or its creator's or everyone's held bytes pass `clientBufferCreatorBytes` (64 MiB) or
+  `clientBufferTotalBytes` (256 MiB) and its connection is the largest. A reply is at most about 12.8 MB over 53
+  minutes (128,000 output tokens), so a client must average under about 1.5 KB/s, or stop reading, to be dropped:
+  in practice only a frozen agent process. Nothing is built against it; the cut call's cost is real (the provider
+  bills it).
 
 ## Why `Accept-Encoding: identity`
 
