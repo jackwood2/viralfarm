@@ -7,9 +7,11 @@
 // Two options matter for what is being proved:
 // - supabaseDefaults: also apply one of Supabase's two default-privilege set-ups before the
 //   migrations (tests/sql/supabase-default-privileges-*.sql), as a real project would have them.
-// - testClock (on unless set to false): sets the database setting `viralfarm.ledger_test_clock`,
-//   the only thing that lets lib/ledger take an instant from its caller (reserve's `at`, the sweep's
-//   `now`). A production database never has it, so there the ledger refuses a caller's clock.
+// - testClock (on unless set to false): creates the test-clock marker, the table
+//   ledger_test_clock.enabled owned by the database's owner, in a schema the migrations never create.
+//   It is the only thing that lets lib/ledger take an instant from its caller (reserve's `at`, the
+//   sweep's `now`); see assertTestClock in lib/ledger/ledger.ts. A database built from the migrations
+//   alone never has it, so there the ledger refuses a caller's clock.
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -20,6 +22,13 @@ import { loadLedgerConfig } from '../../lib/ledger';
 
 const ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const ADMIN_URL = process.env.DATABASE_URL as string;
+
+/** Run as the test database's owner: switches lib/ledger's test clock on for that database only. */
+export const TEST_CLOCK_MARKER_SQL = `
+  create schema ledger_test_clock;
+  create table ledger_test_clock.enabled (why text not null default 'created by tests/helpers/ledger-db.ts');
+  revoke all on schema ledger_test_clock from public;
+`;
 
 export interface LedgerTestDb {
   url: string;
@@ -54,7 +63,6 @@ export async function createLedgerTestDb(
   await admin.connect();
   try {
     await admin.query(`create database ${database}`);
-    if (options.testClock !== false) await admin.query(`alter database ${database} set viralfarm.ledger_test_clock = 'on'`);
   } finally {
     await admin.end();
   }
@@ -69,6 +77,7 @@ export async function createLedgerTestDb(
       await setup.query(readFileSync(join(ROOT, 'tests', 'sql', `supabase-default-privileges-${options.supabaseDefaults}.sql`), 'utf8'));
     }
     for (const sql of migrations) await setup.query(sql);
+    if (options.testClock !== false) await setup.query(TEST_CLOCK_MARKER_SQL);
   } finally {
     await setup.end();
   }

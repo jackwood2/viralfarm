@@ -91,4 +91,59 @@ describe('REQ-TECH-27 a production database dates reservations by its own clock 
   it("the sweep's `now` is refused the same way", async () => {
     await expect(sweepStaleReservations(prod.pool, { now: new Date('2030-01-01T00:00:00Z') })).rejects.toThrow(/tests only/);
   });
+
+  it('no session of any role can switch the clock on without the marker: not by a setting, a temporary table, or a schema it does not own', async () => {
+    const { channelIds } = await makeCreator(prod.pool, { manualCap: 10 });
+    const ch = channelIds[0];
+    await reserve(prod.pool, { channelId: ch, capKind: 'manual', worstCaseCostMicros: usd(10), operationKey: 'fill-' + randomUUID() }); // this month full
+    const jan2025 = new Date('2025-01-15T00:00:00Z');
+    const c = await prod.connect();
+    const tryReserve = () =>
+      reserve(c, { channelId: ch, capKind: 'manual', worstCaseCostMicros: usd(5), operationKey: 'past-' + randomUUID(), at: jan2025 }).then(
+        (r) => (r.granted ? `granted in ${r.reservation.periodStart}` : 'refused for budget'),
+        (e: { code?: string }) => `refused: ${e.code}`,
+      );
+    try {
+      // Every role, including the owner (the role this connection logs in as), with the old session setting.
+      for (const role of ['anon', 'authenticated', 'service_role', null]) {
+        await c.query('begin');
+        if (role) await c.query(`set local role ${role}`);
+        await c.query(`set local viralfarm.ledger_test_clock = 'on'`);
+        expect(await tryReserve(), role ?? 'owner').toBe('refused: invalid');
+        await expect(sweepStaleReservations(c, { now: new Date('2030-01-01T00:00:00Z') }), role ?? 'owner').rejects.toMatchObject({ code: 'invalid' });
+        await c.query('rollback');
+      }
+      // The API roles cannot create the marker's schema at all.
+      for (const role of ['anon', 'authenticated', 'service_role']) {
+        await c.query('begin');
+        await c.query(`set local role ${role}`);
+        await expect(c.query(`create schema ledger_test_clock`), role).rejects.toMatchObject({ code: '42501' });
+        await c.query('rollback');
+      }
+      // A temporary table of the same name is not the marker.
+      await c.query('begin');
+      await c.query(`create temp table enabled (x int)`);
+      expect(await tryReserve()).toBe('refused: invalid');
+      await c.query('rollback');
+      // A role that may create schemas, but is not the database's owner, makes a look-alike marker: refused.
+      await c.query('begin');
+      await c.query(`grant create on database ${new URL(prod.url).pathname.slice(1)} to service_role`);
+      await c.query(`set local role service_role`);
+      await c.query(`create schema ledger_test_clock`);
+      await c.query(`create table ledger_test_clock.enabled (why text)`);
+      await c.query(`reset role`);
+      expect(await tryReserve()).toBe('refused: invalid');
+      await c.query('rollback');
+      // The residual risk, shown: the owner itself can create the marker, and then the clock is on.
+      await c.query('begin');
+      await c.query(`create schema ledger_test_clock`);
+      await c.query(`create table ledger_test_clock.enabled (why text)`);
+      expect(await tryReserve()).toBe('granted in 2025-01-01'); // rolled back below
+      await c.query('rollback');
+    } finally {
+      await c.end();
+    }
+    const { rows } = await prod.pool.query(`select count(*)::int as n from pg_namespace where nspname = 'ledger_test_clock'`);
+    expect(rows[0].n).toBe(0);
+  });
 });

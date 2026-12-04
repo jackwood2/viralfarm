@@ -7,7 +7,7 @@ import { createLedgerTestDb, makeCreator, ledgerImplies, ledgerTestConfig, curre
 import { reserve, settle, release, endJob, setCap, getSpendVsCap, checkStoredTotals, type CapKind } from '../lib/ledger';
 
 let t: LedgerTestDb;
-beforeAll(async () => (t = await createLedgerTestDb('tech28', { poolSize: 20 })));
+beforeAll(async () => (t = await createLedgerTestDb('tech28', { poolSize: 10 })));
 afterAll(async () => t?.drop());
 
 const cfg = ledgerTestConfig({ freeTierCredits: 10_000, planMonthlyCredits: 10_000 });

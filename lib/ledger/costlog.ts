@@ -19,17 +19,29 @@ export interface CostLogInput {
   /** 'cap' when the cost was recorded against a creator's cap; 'viralfarm' when ViralFarm bore it
    * (screening, a failed or abandoned attempt, a rerun, a settle after release). */
   borneBy: 'cap' | 'viralfarm';
+  /**
+   * The caller's identity for this one provider call (for example `attempt:2`, or a request id). The
+   * same (operationKey, callId) is logged once: a second report of it writes nothing. Without a
+   * callId every report is a new row.
+   */
+  callId?: string;
 }
 
-/** Every provider call's actual cost, whoever bears it. Screening and failed attempts go only here. */
-export async function logProviderCost(db: Db, e: CostLogInput): Promise<void> {
+/**
+ * Every provider call's actual cost, whoever bears it. Screening and failed attempts go only here.
+ * Returns false only when a callId was given and that call is already in the log (nothing written).
+ */
+export async function logProviderCost(db: Db, e: CostLogInput): Promise<boolean> {
   assertWhole(e.unitsUsed, 'unitsUsed');
   assertWhole(e.costMicros, 'costMicros');
-  await db.query(
-    `insert into cost_log (job_id, stage, attempt, operation_key, provider, unit, units_used, cost_micros, borne_by)
-     values ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-    [e.jobId ?? null, e.stage ?? null, e.attempt ?? null, e.operationKey ?? null, e.provider, e.unit, e.unitsUsed, e.costMicros, e.borneBy],
+  const r = await db.query(
+    `insert into cost_log (job_id, stage, attempt, operation_key, provider, unit, units_used, cost_micros, borne_by, call_id)
+     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+     on conflict do nothing
+     returning id`,
+    [e.jobId ?? null, e.stage ?? null, e.attempt ?? null, e.operationKey ?? null, e.provider, e.unit, e.unitsUsed, e.costMicros, e.borneBy, e.callId ?? null],
   );
+  return r.rows.length === 1;
 }
 
 /** An alert row. How the team is told about it (email, chat) is not decided. */

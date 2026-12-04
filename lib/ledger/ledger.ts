@@ -99,8 +99,8 @@ export interface ReserveInput {
   jobId?: string;
   stage?: string;
   /**
-   * The instant the reservation is opened, for tests only. Accepted only by a database that has the
-   * setting viralfarm.ledger_test_clock = 'on' (the test helper sets it); anywhere else a call that
+   * The instant the reservation is opened, for tests only. Accepted only by a database carrying the
+   * test-clock marker (see assertTestClock; the test helper creates it); anywhere else a call that
    * passes `at` is refused, so production reservations are always dated, and counted in the month
    * of, the database's own clock (REQ-TECH-27).
    */
@@ -196,10 +196,26 @@ export async function reserve(db: Db, input: ReserveInput, config: LedgerConfig 
   });
 }
 
-/** Refuses a caller-supplied instant unless the database was set up for tests (see ReserveInput.at). */
+/**
+ * Refuses a caller-supplied instant unless the database carries the test-clock marker: a table
+ * ledger_test_clock.enabled, in a schema the migrations never create, whose schema and table are both
+ * owned by the database's owner. The test helper creates it; a database built from the migrations
+ * does not have it, and no session setting, role or temporary object can stand in for it.
+ *
+ * Residual risk, stated plainly: the database's owner (or a superuser) can create that schema and
+ * table on any database, production included, and so switch the test clock on. That is a deliberate
+ * schema change by the most privileged role, not something application code or a session can do.
+ */
 async function assertTestClock(tx: Db, what: string): Promise<void> {
-  const { rows } = await tx.query(`select current_setting('viralfarm.ledger_test_clock', true) as v`);
-  if (rows[0].v !== 'on') {
+  const { rows } = await tx.query(
+    `select exists (
+       select 1 from pg_catalog.pg_namespace n
+         join pg_catalog.pg_class c on c.relnamespace = n.oid
+        where n.nspname = 'ledger_test_clock' and c.relname = 'enabled' and c.relkind = 'r'
+          and n.nspowner = (select datdba from pg_catalog.pg_database where datname = current_database())
+          and c.relowner = n.nspowner) as enabled`,
+  );
+  if (!rows[0].enabled) {
     throw new LedgerError(`${what}: a caller-supplied clock is for tests only; this database uses its own clock`, 'invalid');
   }
 }
@@ -224,7 +240,14 @@ export interface SettleInput {
   operationKey: string;
   /** What the provider actually charged for the attempt that finished the operation. */
   actualCostMicros: number;
-  /** If given, the call's cost-log row (REQ-TECH-24) is written in the same transaction. */
+  /**
+   * If given, the call's cost-log row (REQ-TECH-24) is written in the same transaction.
+   * Its identity is `callId`, or `attempt:<n>` when only `attempt` is given. With an identity, a
+   * settle on an already settled reservation tells a repeated report from a second real run: an
+   * identity not yet in the cost log is a second run, and its cost is logged as ViralFarm's while the
+   * ledger and the reservation stay exactly as they were; the same identity again writes nothing.
+   * Without an identity a repeated settle is taken as the same report and writes nothing.
+   */
   costLog?: Omit<CostLogInput, 'jobId' | 'stage' | 'operationKey' | 'costMicros' | 'borneBy'>;
 }
 
@@ -237,8 +260,10 @@ export type SettleResult =
       /** Credits above the reservation, borne by ViralFarm (REQ-TECH-21). 0 on a replay. */
       excessCredits: number;
       replay: boolean;
+      /** Whether this call wrote a cost-log row (on a replay: only for a second real run). */
+      costLogged: boolean;
     }
-  | { outcome: 'not_charged'; reason: 'reservation_released'; reservation: Reservation };
+  | { outcome: 'not_charged'; reason: 'reservation_released'; reservation: Reservation; costLogged: boolean };
 
 /**
  * REQ-TECH-21: one spend entry for the actual cost, and the reservation marked settled, in one
@@ -255,26 +280,29 @@ export async function settle(db: Db, input: SettleInput, config: LedgerConfig = 
     ]);
     if (!found.rows.length) throw new LedgerError(`no reservation with operation key ${input.operationKey}`, 'not_found');
     const r = toReservation(found.rows[0]);
-    const logIt = (borneBy: 'cap' | 'viralfarm') =>
+    const callId = input.costLog?.callId ?? (input.costLog?.attempt !== undefined ? `attempt:${input.costLog.attempt}` : undefined);
+    const logIt = async (borneBy: 'cap' | 'viralfarm'): Promise<boolean> =>
       input.costLog
         ? logProviderCost(tx, {
-            ...input.costLog, jobId: r.jobId ?? undefined, stage: r.stage ?? undefined,
+            ...input.costLog, callId, jobId: r.jobId ?? undefined, stage: r.stage ?? undefined,
             operationKey: r.operationKey, costMicros: input.actualCostMicros, borneBy,
           })
-        : Promise.resolve();
+        : false;
 
     if (r.state === 'settled') {
       const e = await tx.query(`select ${ENTRY_COLUMNS} from ledger_entries where kind = 'spend' and reservation_id = $1`, [r.id]);
       const entry = toEntry(e.rows[0]);
-      return { outcome: 'settled', entry, chargedCredits: entry.credits, excessCredits: 0, replay: true };
+      // A second real run (a call identity not logged yet) is ViralFarm's cost; the ledger is untouched.
+      const costLogged = callId !== undefined ? await logIt('viralfarm') : false;
+      return { outcome: 'settled', entry, chargedCredits: entry.credits, excessCredits: 0, replay: true, costLogged };
     }
     if (r.state === 'released') {
-      await logIt('viralfarm');
+      const costLogged = await logIt('viralfarm');
       await raiseAlert(tx, {
         kind: 'settle_after_release', jobId: r.jobId ?? undefined, operationKey: r.operationKey,
         detail: { actualCostMicros: input.actualCostMicros, actualCredits },
       });
-      return { outcome: 'not_charged', reason: 'reservation_released', reservation: r };
+      return { outcome: 'not_charged', reason: 'reservation_released', reservation: r, costLogged };
     }
 
     const chargedCredits = Math.min(actualCredits, r.credits);
@@ -294,14 +322,14 @@ export async function settle(db: Db, input: SettleInput, config: LedgerConfig = 
       [r.capId, r.periodStart, r.credits, chargedCredits],
     );
     await tx.query(`update reservations set state = 'settled', closed_at = now() where id = $1`, [r.id]);
-    await logIt('cap');
+    const costLogged = await logIt('cap');
     if (excessCredits > 0) {
       await raiseAlert(tx, {
         kind: 'actual_cost_over_reservation', jobId: r.jobId ?? undefined, operationKey: r.operationKey,
         detail: { reservedCredits: r.credits, actualCredits, excessCredits, actualCostMicros: input.actualCostMicros },
       });
     }
-    return { outcome: 'settled', entry: toEntry(ins.rows[0]), chargedCredits, excessCredits, replay: false };
+    return { outcome: 'settled', entry: toEntry(ins.rows[0]), chargedCredits, excessCredits, replay: false, costLogged };
   });
 }
 

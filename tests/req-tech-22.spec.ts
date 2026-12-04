@@ -6,7 +6,7 @@ import { createLedgerTestDb, makeCreator, allAtOnce, usd, type LedgerTestDb } fr
 import { reserve, settle, release, getSpendVsCap, checkStoredTotals } from '../lib/ledger';
 
 let t: LedgerTestDb;
-beforeAll(async () => (t = await createLedgerTestDb('tech22', { poolSize: 20 })));
+beforeAll(async () => (t = await createLedgerTestDb('tech22', { poolSize: 10 })));
 afterAll(async () => t?.drop());
 
 const count = async (sql: string, key: string) => (await t.pool.query(sql, [key])).rows[0].n as number;

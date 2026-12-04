@@ -1,6 +1,11 @@
 // REQ-TECH-19: reserving is one atomic operation that checks remaining budget and either records the
 // reservation or refuses with the shortfall. Many reservations fired at once never grant more than
 // the cap. Uses many real connections at once, many times over.
+//
+// Connection budget: at most 10 pooled + 8 extra connections. The shared local database allows 100,
+// and four runs of this file at once with a 30-connection pool and 12 extra clients went over it
+// ("too many clients already"); that, not a race, was why it failed under parallel runs. Ten real
+// connections racing on one row is still a real race: every request queues on the same counter row.
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import type pg from 'pg';
@@ -8,7 +13,7 @@ import { createLedgerTestDb, makeCreator, allAtOnce, usd, type LedgerTestDb } fr
 import { reserve, getSpendVsCap, checkStoredTotals } from '../lib/ledger';
 
 let t: LedgerTestDb;
-beforeAll(async () => (t = await createLedgerTestDb('tech19', { poolSize: 30 })));
+beforeAll(async () => (t = await createLedgerTestDb('tech19', { poolSize: 10 })));
 afterAll(async () => t?.drop());
 
 describe('REQ-TECH-19 atomic check-and-reserve', () => {
@@ -20,7 +25,7 @@ describe('REQ-TECH-19 atomic check-and-reserve', () => {
     expect(rows[0].n).toBe(0);
   });
 
-  it('40 reservations fired at once over a 30-connection pool, 25 rounds: never more than the cap', async () => {
+  it('40 reservations fired at once over a 10-connection pool, 25 rounds: never more than the cap', async () => {
     for (let round = 0; round < 25; round++) {
       const { channelIds } = await makeCreator(t.pool, { manualCap: 100 });
       const ch = channelIds[0];
@@ -43,12 +48,12 @@ describe('REQ-TECH-19 atomic check-and-reserve', () => {
     expect(await checkStoredTotals(t.pool)).toEqual([]);
   });
 
-  it('12 separate connections, each reserving inside its own transaction that stays open a moment, 15 rounds', async () => {
+  it('8 separate connections, each reserving inside its own transaction that stays open a moment, 15 rounds', async () => {
     const clients: pg.Client[] = [];
-    for (let i = 0; i < 12; i++) clients.push(await t.connect());
+    for (let i = 0; i < 8; i++) clients.push(await t.connect());
     try {
       for (let round = 0; round < 15; round++) {
-        const { channelIds } = await makeCreator(t.pool, { manualCap: 50 });
+        const { channelIds } = await makeCreator(t.pool, { manualCap: 32 });
         const ch = channelIds[0];
         const results = await allAtOnce(clients.length, async (i, ready) => {
           const c = clients[i];
@@ -59,9 +64,9 @@ describe('REQ-TECH-19 atomic check-and-reserve', () => {
           await c.query('commit');
           return r;
         });
-        expect(results.filter((r) => r.granted).length).toBe(5); // floor(50 / 9)
+        expect(results.filter((r) => r.granted).length).toBe(3); // floor(32 / 9): 8 ask, 3 fit
         const s = (await getSpendVsCap(t.pool, { channelId: ch })).manual;
-        expect(s.reservedCredits).toBe(45);
+        expect(s.reservedCredits).toBe(27);
       }
     } finally {
       await Promise.all(clients.map((c) => c.end()));

@@ -259,10 +259,16 @@ create table public.cost_log (
   units_used bigint not null check (units_used >= 0),
   cost_micros bigint not null check (cost_micros >= 0),
   borne_by text not null check (borne_by in ('cap', 'viralfarm')),
+  -- The caller's identity for one provider call (an attempt number, a request id). With it, the same
+  -- call reported twice is logged once, and a different call on the same operation is logged again:
+  -- that is how a repeated settle is told from a second real run (REQ-TECH-22 with REQ-TECH-24).
+  call_id text check (call_id <> ''),
   created_at timestamptz not null default now()
 );
 
 create index cost_log_by_job on public.cost_log (job_id) where job_id is not null;
+create unique index cost_log_one_row_per_call on public.cost_log (operation_key, call_id) nulls not distinct
+  where call_id is not null;
 
 -- ---------------------------------------------------------------------------------------------
 -- Alerts for the team (REQ-TECH-21, 26). How the team is told about a row is not decided.

@@ -2,7 +2,7 @@
 // log; screening, failed attempts and reruns appear only there.
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { randomUUID } from 'node:crypto';
-import { createLedgerTestDb, makeCreator, usd, type LedgerTestDb } from './helpers/ledger-db';
+import { createLedgerTestDb, makeCreator, allAtOnce, usd, type LedgerTestDb } from './helpers/ledger-db';
 import { reserve, settle, logProviderCost, getSpendVsCap } from '../lib/ledger';
 
 let t: LedgerTestDb;
@@ -81,5 +81,62 @@ describe('REQ-TECH-24 the internal cost log', () => {
     await expect(t.pool.query(`truncate cost_log`)).rejects.toThrow(/refused/);
     const { rows } = await t.pool.query(`select count(*)::int as n from cost_log where cost_micros = 7`);
     expect(rows[0].n).toBe(1);
+  });
+
+  describe('a repeated settle and a second real run are told apart by the call identity (REQ-TECH-22 with REQ-TECH-24)', () => {
+    async function settledOnce() {
+      const { channelIds } = await makeCreator(t.pool, { manualCap: 100 });
+      const key = 'op-' + randomUUID();
+      await reserve(t.pool, { channelId: channelIds[0], capKind: 'manual', worstCaseCostMicros: usd(30), operationKey: key });
+      const first = await settle(t.pool, { operationKey: key, actualCostMicros: usd(10), costLog: { attempt: 1, provider: 'llm', unit: 'tokens', unitsUsed: 5 } });
+      const state = async () => ({
+        ledger: (await t.pool.query(`select kind, credits::int, provider_cost_micros::int as cost from ledger_entries where operation_key = $1 order by id`, [key])).rows,
+        reservation: (await t.pool.query(`select state, closed_at from reservations where operation_key = $1`, [key])).rows,
+        spend: (await getSpendVsCap(t.pool, { channelId: channelIds[0] })).manual,
+      });
+      const log = async () =>
+        (await t.pool.query(`select call_id, borne_by, cost_micros::int as cost from cost_log where operation_key = $1 order by id`, [key])).rows;
+      return { key, first, state, log };
+    }
+
+    it('a settle with a call identity not logged before is a second run: its cost is logged as ViralFarm\'s, the ledger and reservation untouched', async () => {
+      const { key, first, state, log } = await settledOnce();
+      expect(first).toMatchObject({ outcome: 'settled', replay: false, costLogged: true });
+      const before = await state();
+      const second = await settle(t.pool, { operationKey: key, actualCostMicros: usd(12), costLog: { attempt: 2, provider: 'llm', unit: 'tokens', unitsUsed: 6 } });
+      expect(second).toMatchObject({ outcome: 'settled', replay: true, chargedCredits: 10, costLogged: true });
+      const third = await settle(t.pool, { operationKey: key, actualCostMicros: usd(13), costLog: { callId: 'request-xyz', provider: 'llm', unit: 'tokens', unitsUsed: 6 } });
+      expect(third).toMatchObject({ replay: true, costLogged: true });
+      expect(await state()).toEqual(before);
+      expect(await log()).toEqual([
+        { call_id: 'attempt:1', borne_by: 'cap', cost: usd(10) },
+        { call_id: 'attempt:2', borne_by: 'viralfarm', cost: usd(12) },
+        { call_id: 'request-xyz', borne_by: 'viralfarm', cost: usd(13) },
+      ]);
+    });
+
+    it('the same identity again, or no identity at all, is the same report: nothing is written anywhere', async () => {
+      const { key, state, log } = await settledOnce();
+      await settle(t.pool, { operationKey: key, actualCostMicros: usd(12), costLog: { attempt: 2, provider: 'llm', unit: 'tokens', unitsUsed: 6 } });
+      const before = { s: await state(), l: await log() };
+      for (const costLog of [
+        { attempt: 1, provider: 'llm', unit: 'tokens', unitsUsed: 5 },
+        { attempt: 2, provider: 'llm', unit: 'tokens', unitsUsed: 6 },
+        { provider: 'llm', unit: 'tokens', unitsUsed: 7 },
+      ]) {
+        const r = await settle(t.pool, { operationKey: key, actualCostMicros: usd(15), costLog });
+        expect(r).toMatchObject({ replay: true, costLogged: false });
+      }
+      expect({ s: await state(), l: await log() }).toEqual(before);
+    });
+
+    it('a second run reported from ten connections at once is logged once', async () => {
+      const { key, log } = await settledOnce();
+      await allAtOnce(10, async (_i, ready) => {
+        await ready;
+        return settle(t.pool, { operationKey: key, actualCostMicros: usd(12), costLog: { attempt: 2, provider: 'llm', unit: 'tokens', unitsUsed: 6 } });
+      });
+      expect((await log()).map((r) => r.call_id)).toEqual(['attempt:1', 'attempt:2']);
+    });
   });
 });

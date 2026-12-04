@@ -4,6 +4,7 @@
 //
 // Stages of a job do not use this: their reservation outlives a failed attempt (REQ-TECH-23), so the
 // jobs code calls reserve, settle and endJob itself.
+import { randomUUID } from 'node:crypto';
 import { loadLedgerConfig, type LedgerConfig } from './config';
 import { inTransaction, int, type Db } from './db';
 import { reserve, release, settle, type ReserveInput } from './ledger';
@@ -59,6 +60,9 @@ export async function runReserved<T>(
     return { status: 'blocked', reason: 'key_released' };
   }
 
+  // This call's own identity in the cost log: if another call with the same key settles first, this
+  // one's cost is still logged (as ViralFarm's) by settle, and only once.
+  const callId = 'run:' + randomUUID();
   let outcome: ProviderOutcome<T>;
   try {
     outcome = await call();
@@ -72,7 +76,7 @@ export async function runReserved<T>(
       await release(tx, { operationKey: input.operationKey });
       await logProviderCost(tx, {
         operationKey: input.operationKey, provider: input.provider, unit: input.unit,
-        unitsUsed: outcome.unitsUsed, costMicros: outcome.costMicros, borneBy: 'viralfarm',
+        unitsUsed: outcome.unitsUsed, costMicros: outcome.costMicros, borneBy: 'viralfarm', callId,
       });
     });
     return { status: 'refused', reason: outcome.reason };
@@ -83,7 +87,7 @@ export async function runReserved<T>(
     {
       operationKey: input.operationKey,
       actualCostMicros: outcome.costMicros,
-      costLog: { provider: input.provider, unit: input.unit, unitsUsed: outcome.unitsUsed },
+      costLog: { provider: input.provider, unit: input.unit, unitsUsed: outcome.unitsUsed, callId },
     },
     config,
   );
@@ -92,13 +96,7 @@ export async function runReserved<T>(
     // logged the cost as ViralFarm's.
     return { status: 'done', value: outcome.value, chargedCredits: 0, excessCredits: 0 };
   }
-  // A replay here would mean another call with this key settled first, while both held the same open
-  // reservation; this call's cost was then not logged by settle, so log it as ViralFarm's.
-  if (s.replay) {
-    await logProviderCost(db, {
-      operationKey: input.operationKey, provider: input.provider, unit: input.unit,
-      unitsUsed: outcome.unitsUsed, costMicros: outcome.costMicros, borneBy: 'viralfarm',
-    });
-  }
+  // A replay here means another call with this key settled first, while both held the same open
+  // reservation: settle logged this call's cost as ViralFarm's (its callId is new) and charged nothing.
   return { status: 'done', value: outcome.value, chargedCredits: s.replay ? 0 : s.chargedCredits, excessCredits: s.replay ? 0 : s.excessCredits };
 }
