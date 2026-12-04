@@ -46,6 +46,21 @@ describe('REQ-TECH-16 append-only ledger', () => {
     }
   });
 
+  it('under either of Supabase\'s default privileges, the server role holds no UPDATE, DELETE or TRUNCATE on the ledger', async () => {
+    for (const variant of ['legacy', 'current'] as const) {
+      const db = await createLedgerTestDb('tech16' + variant, { supabaseDefaults: variant });
+      try {
+        const { rows } = await db.pool.query(
+          `select p as priv, has_table_privilege('service_role', 'public.ledger_entries', p) as held
+             from unnest(array['UPDATE', 'DELETE', 'TRUNCATE', 'TRIGGER', 'REFERENCES']) p`,
+        );
+        expect(rows.filter((r) => r.held), variant).toEqual([]);
+      } finally {
+        await db.drop();
+      }
+    }
+  });
+
   it('taking spend back adds an offsetting release entry and leaves the original as it was', async () => {
     const { jobId, entryId } = await oneSettledStage();
     await endJob(t.pool, { jobId, endState: 'refused' });

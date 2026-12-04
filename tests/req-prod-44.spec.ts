@@ -6,7 +6,7 @@
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { createLedgerTestDb, makeCreator, usd, type LedgerTestDb } from './helpers/ledger-db';
-import { runReserved, getSpendVsCap, worstCaseLlmCostMicros, worstCaseTtsCostMicros, type ProviderOutcome } from '../lib/ledger';
+import { runReserved, reserve, getSpendVsCap, worstCaseLlmCostMicros, worstCaseTtsCostMicros, type ProviderOutcome } from '../lib/ledger';
 
 let t: LedgerTestDb;
 beforeAll(async () => (t = await createLedgerTestDb('prod44')));
@@ -40,7 +40,7 @@ describe('REQ-PROD-44 reserve the worst case, then record the actual', () => {
     const provider = vi.fn(async (): Promise<ProviderOutcome<string>> => ({ status: 'ok', costMicros: 1, unitsUsed: 1, value: 'x' }));
     const key = 'timeline-' + randomUUID();
     const out = await runReserved(t.pool, { channelId: channelIds[0], capKind: 'manual', worstCaseCostMicros: worstCase, operationKey: key, provider: 'llm', unit: 'tokens' }, provider);
-    expect(out).toMatchObject({ status: 'blocked', requestedCredits: 3, remainingCredits: 2, shortfallCredits: 1 });
+    expect(out).toMatchObject({ status: 'blocked', reason: 'insufficient_budget', requestedCredits: 3, remainingCredits: 2, shortfallCredits: 1 });
     expect(provider).not.toHaveBeenCalled();
     expect(await counts(key)).toMatchObject({ reservations: 0, entries: 0 });
     const n = await t.pool.query(`select count(*)::int as n from cost_log where operation_key = $1`, [key]);
@@ -101,5 +101,41 @@ describe('REQ-PROD-44 reserve the worst case, then record the actual', () => {
     );
     expect(out).toMatchObject({ status: 'done', chargedCredits: 3, excessCredits: 6 });
     expect((await getSpendVsCap(t.pool, { channelId: channelIds[0] })).manual).toMatchObject({ capCredits: 3, spentCredits: 3, remainingCredits: 0 });
+  });
+
+  describe('a retry with the same operation key', () => {
+    const inp = (ch: string, key: string) => ({ channelId: ch, capKind: 'manual' as const, worstCaseCostMicros: worstCase, operationKey: key, provider: 'llm', unit: 'tokens' });
+
+    it('after a success: the provider is not called again, and the first charge is returned', async () => {
+      const { channelIds } = await makeCreator(t.pool, { manualCap: 10 });
+      const key = 'caption-' + randomUUID();
+      const provider = vi.fn(async (): Promise<ProviderOutcome<string>> => ({ status: 'ok', value: 'c', costMicros: 15_000, unitsUsed: 9 }));
+      expect(await runReserved(t.pool, inp(channelIds[0], key), provider)).toMatchObject({ status: 'done', chargedCredits: 2 });
+      expect(await runReserved(t.pool, inp(channelIds[0], key), provider)).toEqual({ status: 'already_done', chargedCredits: 2 });
+      expect(provider).toHaveBeenCalledTimes(1);
+      expect((await getSpendVsCap(t.pool, { channelId: channelIds[0] })).manual).toMatchObject({ spentCredits: 2, reservedCredits: 0 });
+    });
+
+    it('after a failure or refusal: refused without calling the provider, even when the cap has room', async () => {
+      const { channelIds } = await makeCreator(t.pool, { manualCap: 100 });
+      const k1 = 'caption-' + randomUUID(), k2 = 'caption-' + randomUUID();
+      await runReserved(t.pool, inp(channelIds[0], k1), async () => { throw new Error('provider 500'); }).catch(() => {});
+      await runReserved(t.pool, inp(channelIds[0], k2), async () => ({ status: 'refused' as const, reason: 'no', costMicros: 1, unitsUsed: 1 }));
+      const provider = vi.fn(async (): Promise<ProviderOutcome<string>> => ({ status: 'ok', value: 'c', costMicros: 1, unitsUsed: 1 }));
+      expect(await runReserved(t.pool, inp(channelIds[0], k1), provider)).toEqual({ status: 'blocked', reason: 'key_released' });
+      expect(await runReserved(t.pool, inp(channelIds[0], k2), provider)).toEqual({ status: 'blocked', reason: 'key_released' });
+      expect(provider).not.toHaveBeenCalled();
+    });
+
+    it('after a caller that died mid-call (reservation still open): the retry goes ahead on the hold already there', async () => {
+      const { channelIds } = await makeCreator(t.pool, { manualCap: 3 });
+      const key = 'caption-' + randomUUID();
+      await reserve(t.pool, { channelId: channelIds[0], capKind: 'manual', worstCaseCostMicros: worstCase, operationKey: key }); // the first run got this far
+      const provider = vi.fn(async (): Promise<ProviderOutcome<string>> => ({ status: 'ok', value: 'c', costMicros: 20_000, unitsUsed: 9 }));
+      expect(await runReserved(t.pool, inp(channelIds[0], key), provider)).toMatchObject({ status: 'done', chargedCredits: 2 });
+      expect(provider).toHaveBeenCalledTimes(1);
+      const log = await t.pool.query(`select borne_by from cost_log where operation_key = $1`, [key]);
+      expect(log.rows).toEqual([{ borne_by: 'cap' }]);
+    });
   });
 });

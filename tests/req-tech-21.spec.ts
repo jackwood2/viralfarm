@@ -72,4 +72,12 @@ describe('REQ-TECH-21 settling', () => {
       await c.end();
     }
   });
+
+  it('an alert, once written, cannot be changed, deleted or truncated, even by the table owner', async () => {
+    const { key } = await reserved(10, 10);
+    await settle(t.pool, { operationKey: key, actualCostMicros: usd(20) });
+    await expect(t.pool.query(`update alerts set kind = 'x' where operation_key = $1`, [key])).rejects.toThrow(/refused/);
+    await expect(t.pool.query(`delete from alerts where operation_key = $1`, [key])).rejects.toThrow(/refused/);
+    await expect(t.pool.query(`truncate alerts`)).rejects.toThrow(/refused/);
+  });
 });

@@ -3,6 +3,13 @@
 // Each test file gets its own fresh database, created from DATABASE_URL's server, with
 // tests/sql/supabase-shim.sql and then every file in supabase/migrations/ applied in name order,
 // and dropped at the end. So files never share rows or depend on the order they run in.
+//
+// Two options matter for what is being proved:
+// - supabaseDefaults: also apply one of Supabase's two default-privilege set-ups before the
+//   migrations (tests/sql/supabase-default-privileges-*.sql), as a real project would have them.
+// - testClock (on unless set to false): sets the database setting `viralfarm.ledger_test_clock`,
+//   the only thing that lets lib/ledger take an instant from its caller (reserve's `at`, the sweep's
+//   `now`). A production database never has it, so there the ledger refuses a caller's clock.
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -40,13 +47,14 @@ export function ledgerSql(): string[] {
 /** label: a short name for the test file, e.g. 'tech15'. */
 export async function createLedgerTestDb(
   label: string,
-  options: { poolSize?: number; timezone?: string } = {},
+  options: { poolSize?: number; timezone?: string; supabaseDefaults?: 'legacy' | 'current'; testClock?: boolean } = {},
 ): Promise<LedgerTestDb> {
   const database = `vf_ledger_${label.replace(/[^a-z0-9]/gi, '').toLowerCase()}_${process.pid}_${Date.now() % 1_000_000}`;
   const admin = new pg.Client({ connectionString: ADMIN_URL });
   await admin.connect();
   try {
     await admin.query(`create database ${database}`);
+    if (options.testClock !== false) await admin.query(`alter database ${database} set viralfarm.ledger_test_clock = 'on'`);
   } finally {
     await admin.end();
   }
@@ -55,7 +63,12 @@ export async function createLedgerTestDb(
   const setup = new pg.Client({ connectionString: url });
   await setup.connect();
   try {
-    for (const sql of ledgerSql()) await setup.query(sql);
+    const [shim, ...migrations] = ledgerSql();
+    await setup.query(shim);
+    if (options.supabaseDefaults) {
+      await setup.query(readFileSync(join(ROOT, 'tests', 'sql', `supabase-default-privileges-${options.supabaseDefaults}.sql`), 'utf8'));
+    }
+    for (const sql of migrations) await setup.query(sql);
   } finally {
     await setup.end();
   }

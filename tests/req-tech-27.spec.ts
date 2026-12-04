@@ -5,7 +5,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { createLedgerTestDb, makeCreator, usd, type LedgerTestDb } from './helpers/ledger-db';
-import { reserve, settle, getSpendVsCap } from '../lib/ledger';
+import { reserve, settle, getSpendVsCap, sweepStaleReservations, LedgerError } from '../lib/ledger';
 
 let t: LedgerTestDb;
 beforeAll(async () => (t = await createLedgerTestDb('tech27', { timezone: 'America/New_York' })));
@@ -66,5 +66,29 @@ describe('REQ-TECH-27 the month a reservation is opened in', () => {
     } finally {
       await c.end();
     }
+  });
+});
+
+describe('REQ-TECH-27 a production database dates reservations by its own clock only', () => {
+  let prod: LedgerTestDb;
+  beforeAll(async () => (prod = await createLedgerTestDb('tech27prod', { testClock: false })));
+  afterAll(async () => prod?.drop());
+
+  it('reserve with a caller-supplied instant is refused, so a reservation cannot be moved into another month', async () => {
+    const { channelIds } = await makeCreator(prod.pool, { manualCap: 100 });
+    for (const at of [new Date('2025-01-15T00:00:00Z'), new Date('2027-06-15T00:00:00Z'), new Date()]) {
+      const err = await reserve(prod.pool, { channelId: channelIds[0], capKind: 'manual', worstCaseCostMicros: usd(1), operationKey: 'op-' + randomUUID(), at }).catch((e) => e);
+      expect(err).toBeInstanceOf(LedgerError);
+      expect(String(err)).toMatch(/tests only/);
+    }
+    const { rows } = await prod.pool.query(`select count(*)::int as n from reservations`);
+    expect(rows[0].n).toBe(0);
+    // Without `at` it works, in the database's current month.
+    const r = await reserve(prod.pool, { channelId: channelIds[0], capKind: 'manual', worstCaseCostMicros: usd(1), operationKey: 'op-' + randomUUID() });
+    expect(r.granted && r.reservation.periodStart).toBe((await prod.pool.query(`select date_trunc('month', now() at time zone 'UTC')::date::text as p`)).rows[0].p);
+  });
+
+  it("the sweep's `now` is refused the same way", async () => {
+    await expect(sweepStaleReservations(prod.pool, { now: new Date('2030-01-01T00:00:00Z') })).rejects.toThrow(/tests only/);
   });
 });

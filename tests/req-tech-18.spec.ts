@@ -66,4 +66,14 @@ describe('REQ-TECH-18 reservations and the remaining-budget formula', () => {
     ).rejects.toThrow(/never changes/);
     await expect(t.pool.query(`update reservations set state = 'bogus' where operation_key = $1`, [key])).rejects.toThrow();
   });
+
+  it('a reservation is never deleted, and the table is never truncated, even by its owner', async () => {
+    const { channelIds } = await makeCreator(t.pool, { manualCap: 100 });
+    const key = 'op-' + randomUUID();
+    await reserve(t.pool, { channelId: channelIds[0], capKind: 'manual', worstCaseCostMicros: usd(5), operationKey: key });
+    await expect(t.pool.query(`delete from reservations where operation_key = $1`, [key])).rejects.toThrow(/history/);
+    await expect(t.pool.query(`truncate reservations cascade`)).rejects.toThrow(/refused/);
+    const { rows } = await t.pool.query(`select count(*)::int as n from reservations where operation_key = $1`, [key]);
+    expect(rows[0].n).toBe(1);
+  });
 });

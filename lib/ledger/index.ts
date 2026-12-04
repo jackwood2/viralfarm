@@ -2,7 +2,7 @@
 // for the tables and docs/research/ledger-patterns.md for the design.
 export { loadLedgerConfig, type LedgerConfig } from './config';
 export { creditsFromMicros, worstCaseLlmCostMicros, worstCaseTtsCostMicros } from './money';
-export { inTransaction, LedgerError, type Db, type Tx } from './db';
+export { inTransaction, int, periodOf, LedgerError, type Db, type Tx } from './db';
 export {
   reserve,
   settle,
@@ -20,6 +20,7 @@ export {
   type SettleInput,
   type SettleResult,
   type SweepOptions,
+  type SweepResult,
 } from './ledger';
 export { setCap, getSpendVsCap, checkStoredTotals, type SetCapResult, type CapSpend, type TotalsMismatch } from './caps';
 export { logProviderCost, raiseAlert, type CostLogInput } from './costlog';

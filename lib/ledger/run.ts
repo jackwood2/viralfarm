@@ -5,7 +5,7 @@
 // Stages of a job do not use this: their reservation outlives a failed attempt (REQ-TECH-23), so the
 // jobs code calls reserve, settle and endJob itself.
 import { loadLedgerConfig, type LedgerConfig } from './config';
-import { inTransaction, type Db } from './db';
+import { inTransaction, int, type Db } from './db';
 import { reserve, release, settle, type ReserveInput } from './ledger';
 import { logProviderCost } from './costlog';
 
@@ -15,15 +15,28 @@ export type ProviderOutcome<T> =
   | { status: 'refused'; reason: string; costMicros: number; unitsUsed: number };
 
 export type RunReservedResult<T> =
-  | { status: 'blocked'; requestedCredits: number; remainingCredits: number; shortfallCredits: number }
+  | { status: 'blocked'; reason: 'insufficient_budget'; requestedCredits: number; remainingCredits: number; shortfallCredits: number }
+  /** The key's earlier run failed, was refused or was swept: this key is finished. Use a new key. */
+  | { status: 'blocked'; reason: 'key_released' }
   | { status: 'done'; value: T; chargedCredits: number; excessCredits: number }
+  /** The key's earlier run already succeeded and was charged: the provider was not called again.
+   * Its value was not kept by the ledger; the caller must have stored it. */
+  | { status: 'already_done'; chargedCredits: number }
   | { status: 'refused'; reason: string };
 
 /**
  * Pass a pool: the reservation must be committed before the (slow) provider call, so that other
  * operations on the cap see it and are not held waiting on this one's lock for the whole call.
- * A provider call that throws has its reservation released and the error rethrown; its cost is
- * unknown here, so the caller logs it if it can.
+ *
+ * Calling again with the same operationKey (a retry after an error or a lost answer) depends on what
+ * the first call left (REQ-TECH-22, REQ-PROD-44):
+ * - an open reservation (the first call died mid-call): the hold is still there, so the call goes ahead;
+ * - settled: the provider is not called again; returns 'already_done' with what was charged;
+ * - released (the first call failed or was refused, or the backstop released it): returns
+ *   'blocked' / 'key_released' without calling the provider. A new attempt needs a new key.
+ * So the provider is called only while budget is held for it, and every call whose cost is reported
+ * reaches the cost log. A provider call that throws has its reservation released and the error
+ * rethrown; its cost is unknown here, so the caller logs it with logProviderCost if it can.
  */
 export async function runReserved<T>(
   db: Db,
@@ -33,7 +46,17 @@ export async function runReserved<T>(
 ): Promise<RunReservedResult<T>> {
   const r = await reserve(db, input, config);
   if (!r.granted) {
-    return { status: 'blocked', requestedCredits: r.requestedCredits, remainingCredits: r.remainingCredits, shortfallCredits: r.shortfallCredits };
+    return {
+      status: 'blocked', reason: 'insufficient_budget',
+      requestedCredits: r.requestedCredits, remainingCredits: r.remainingCredits, shortfallCredits: r.shortfallCredits,
+    };
+  }
+  if (!r.held) {
+    if (r.reservation.state === 'settled') {
+      const e = await db.query(`select credits from ledger_entries where kind = 'spend' and reservation_id = $1`, [r.reservation.id]);
+      return { status: 'already_done', chargedCredits: e.rows.length ? int(e.rows[0].credits) : 0 };
+    }
+    return { status: 'blocked', reason: 'key_released' };
   }
 
   let outcome: ProviderOutcome<T>;
@@ -65,8 +88,17 @@ export async function runReserved<T>(
     config,
   );
   if (s.outcome !== 'settled') {
-    // Released under us (the OPERATION_TIMEOUT backstop fired during the call): nothing charged.
+    // Released under us (the OPERATION_TIMEOUT backstop fired during the call): nothing charged; settle
+    // logged the cost as ViralFarm's.
     return { status: 'done', value: outcome.value, chargedCredits: 0, excessCredits: 0 };
   }
-  return { status: 'done', value: outcome.value, chargedCredits: s.chargedCredits, excessCredits: s.excessCredits };
+  // A replay here would mean another call with this key settled first, while both held the same open
+  // reservation; this call's cost was then not logged by settle, so log it as ViralFarm's.
+  if (s.replay) {
+    await logProviderCost(db, {
+      operationKey: input.operationKey, provider: input.provider, unit: input.unit,
+      unitsUsed: outcome.unitsUsed, costMicros: outcome.costMicros, borneBy: 'viralfarm',
+    });
+  }
+  return { status: 'done', value: outcome.value, chargedCredits: s.replay ? 0 : s.chargedCredits, excessCredits: s.replay ? 0 : s.excessCredits };
 }

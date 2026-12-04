@@ -104,7 +104,7 @@ describe('verify: one operation key from many connections at once', () => {
       const { channelIds } = await makeCreator(t.pool, { manualCap: 100 });
       const key = 'op-' + randomUUID();
       await reserve(t.pool, { channelId: channelIds[0], capKind: 'manual', worstCaseCostMicros: usd(40), operationKey: key });
-      const res = await inParallelTx(6, (c, i) => (i % 2 ? release(c, { operationKey: key }) : settle(c, { operationKey: key, actualCostMicros: usd(25) })));
+      const res = await inParallelTx<unknown>(6, (c, i) => (i % 2 ? release(c, { operationKey: key }) : settle(c, { operationKey: key, actualCostMicros: usd(25) })));
       expect(res.filter((r) => r instanceof Error)).toEqual([]);
       const m = (await getSpendVsCap(t.pool, { channelId: channelIds[0] })).manual;
       expect([0, 25]).toContain(m.spentCredits);

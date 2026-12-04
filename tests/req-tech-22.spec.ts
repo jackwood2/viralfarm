@@ -116,3 +116,93 @@ describe('REQ-TECH-22 one operation key, one outcome', () => {
     ).rejects.toThrow(/already used/);
   });
 });
+
+// The database itself enforces "unique in reservations and among spend entries", each guard on its
+// own (the advisory lock and the other index would otherwise hide a missing one).
+describe('REQ-TECH-22 the database enforces each uniqueness on its own', () => {
+  async function settledKey() {
+    const { channelIds } = await makeCreator(t.pool, { manualCap: 100 });
+    const key = 'op-' + randomUUID();
+    await reserve(t.pool, { channelId: channelIds[0], capKind: 'manual', worstCaseCostMicros: usd(10), operationKey: key });
+    await settle(t.pool, { operationKey: key, actualCostMicros: usd(4) });
+    return { ch: channelIds[0], key };
+  }
+
+  it('a second reservation row with an existing operation key is refused', async () => {
+    const { key } = await settledKey();
+    await expect(
+      t.pool.query(
+        `insert into reservations (operation_key, cap_id, creator_id, channel_id, period_start, credits)
+         select operation_key, cap_id, creator_id, channel_id, period_start, 1 from reservations where operation_key = $1`,
+        [key],
+      ),
+    ).rejects.toMatchObject({ code: '23505', constraint: 'reservations_operation_key_key' });
+  });
+
+  it('a second spend entry with the same key on another reservation is refused (one spend per key)', async () => {
+    const { ch, key } = await settledKey();
+    const other = 'op-' + randomUUID();
+    await reserve(t.pool, { channelId: ch, capKind: 'manual', worstCaseCostMicros: usd(10), operationKey: other });
+    await expect(
+      t.pool.query(
+        `insert into ledger_entries (cap_id, creator_id, channel_id, operation_key, kind, credits, provider_cost_micros, period_start, reservation_id)
+         select r.cap_id, r.creator_id, r.channel_id, $1, 'spend', 1, 1, r.period_start, r.id from reservations r where r.operation_key = $2`,
+        [key, other],
+      ),
+    ).rejects.toMatchObject({ code: '23505', constraint: 'ledger_entries_one_spend_per_key' });
+  });
+
+  it('a second spend entry on the same reservation under another key is refused (one spend per reservation)', async () => {
+    const { key } = await settledKey();
+    await expect(
+      t.pool.query(
+        `insert into ledger_entries (cap_id, creator_id, channel_id, operation_key, kind, credits, provider_cost_micros, period_start, reservation_id)
+         select cap_id, creator_id, channel_id, operation_key || ':again', 'spend', 1, 1, period_start, reservation_id
+           from ledger_entries where operation_key = $1`,
+        [key],
+      ),
+    ).rejects.toMatchObject({ code: '23505', constraint: 'ledger_entries_one_spend_per_reservation' });
+  });
+});
+
+describe('REQ-TECH-22 a replay reports the reservation as it really is', () => {
+  it('after settle or release, reserving with the key again returns that reservation, holding nothing', async () => {
+    const { channelIds } = await makeCreator(t.pool, { manualCap: 100 });
+    const ch = channelIds[0];
+    const k1 = 'op-' + randomUUID(), k2 = 'op-' + randomUUID();
+    await reserve(t.pool, { channelId: ch, capKind: 'manual', worstCaseCostMicros: usd(30), operationKey: k1 });
+    await settle(t.pool, { operationKey: k1, actualCostMicros: usd(10) });
+    await reserve(t.pool, { channelId: ch, capKind: 'manual', worstCaseCostMicros: usd(30), operationKey: k2 });
+    await release(t.pool, { operationKey: k2 });
+
+    const a = await reserve(t.pool, { channelId: ch, capKind: 'manual', worstCaseCostMicros: usd(30), operationKey: k1 });
+    const b = await reserve(t.pool, { channelId: ch, capKind: 'manual', worstCaseCostMicros: usd(30), operationKey: k2 });
+    expect(a).toMatchObject({ granted: true, replay: true, held: false, reservation: { state: 'settled' } });
+    expect(b).toMatchObject({ granted: true, replay: true, held: false, reservation: { state: 'released' } });
+    // Nothing was held by either replay.
+    expect((await getSpendVsCap(t.pool, { channelId: ch })).manual).toMatchObject({ spentCredits: 10, reservedCredits: 0 });
+    const open = await reserve(t.pool, { channelId: ch, capKind: 'manual', worstCaseCostMicros: usd(5), operationKey: 'op-' + randomUUID() });
+    expect(open).toMatchObject({ granted: true, replay: false, held: true });
+  });
+
+  it('settle and release racing on one key from 8 connections, 30 rounds: no call errors, one outcome wins', async () => {
+    for (let round = 0; round < 30; round++) {
+      const { channelIds } = await makeCreator(t.pool, { manualCap: 100 });
+      const key = 'op-' + randomUUID();
+      await reserve(t.pool, { channelId: channelIds[0], capKind: 'manual', worstCaseCostMicros: usd(40), operationKey: key });
+      const results = await allAtOnce(8, async (i, ready) => {
+        await ready;
+        try {
+          return i % 2 ? await release(t.pool, { operationKey: key }) : await settle(t.pool, { operationKey: key, actualCostMicros: usd(25) });
+        } catch (e) {
+          return e as Error;
+        }
+      });
+      expect(results.filter((r) => r instanceof Error)).toEqual([]);
+      const m = (await getSpendVsCap(t.pool, { channelId: channelIds[0] })).manual;
+      expect([0, 25]).toContain(m.spentCredits);
+      expect(m.reservedCredits).toBe(0);
+    }
+    expect(await checkStoredTotals(t.pool)).toEqual([]);
+  });
+});

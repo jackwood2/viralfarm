@@ -73,4 +73,13 @@ describe('REQ-TECH-24 the internal cost log', () => {
       t.pool.query(`insert into cost_log (provider, unit, units_used, cost_micros, borne_by) values ('x', 'tokens', 1, 1, 'creator')`),
     ).rejects.toMatchObject({ code: '23514' });
   });
+
+  it('the cost log is append-only, even for the table owner', async () => {
+    await logProviderCost(t.pool, { provider: 'x', unit: 'tokens', unitsUsed: 1, costMicros: 7, borneBy: 'viralfarm' });
+    await expect(t.pool.query(`update cost_log set cost_micros = 0`)).rejects.toThrow(/refused/);
+    await expect(t.pool.query(`delete from cost_log`)).rejects.toThrow(/refused/);
+    await expect(t.pool.query(`truncate cost_log`)).rejects.toThrow(/refused/);
+    const { rows } = await t.pool.query(`select count(*)::int as n from cost_log where cost_micros = 7`);
+    expect(rows[0].n).toBe(1);
+  });
 });

@@ -100,3 +100,67 @@ describe('REQ-TECH-25 failing or refusing a job takes back everything it recorde
     expect(await checkStoredTotals(t.pool)).toEqual([]);
   });
 });
+
+describe('REQ-TECH-25 guards', () => {
+  it('the database refuses a second release entry offsetting the same spend', async () => {
+    const { channelIds } = await makeCreator(t.pool, { manualCap: 500 });
+    const jobId = await jobWithTwoSettledAndOneOpen(channelIds[0]);
+    await endJob(t.pool, { jobId, endState: 'failed' });
+    await expect(
+      t.pool.query(
+        `insert into ledger_entries (cap_id, creator_id, channel_id, job_id, stage, operation_key, kind, credits,
+                                     provider_cost_micros, period_start, offsets_entry_id)
+         select cap_id, creator_id, channel_id, job_id, stage, operation_key || ':again', 'release', credits,
+                provider_cost_micros, period_start, offsets_entry_id
+           from ledger_entries where job_id = $1 and kind = 'release' limit 1`,
+        [jobId],
+      ),
+    ).rejects.toMatchObject({ code: '23505', constraint: 'ledger_entries_one_release_per_entry' });
+  });
+
+  it('endJob does not deadlock with a worker that settles one month and reserves the next in one transaction (10 rounds)', async () => {
+    // endJob locks every period counter it changes oldest month first, before changing any; the worker
+    // takes November then December. Without the order, endJob would take December first and deadlock.
+    const NOV = new Date('2026-11-30T23:00:00Z');
+    const DEC = new Date('2026-12-01T00:05:00Z');
+    const c1 = await t.connect();
+    const c2 = await t.connect();
+    try {
+      for (let round = 0; round < 10; round++) {
+        const { channelIds } = await makeCreator(t.pool, { manualCap: 1000 });
+        const ch = channelIds[0];
+        const x = randomUUID(), y = randomUUID();
+        const x1 = await reserve(t.pool, { channelId: ch, capKind: 'manual', worstCaseCostMicros: usd(30), jobId: x, stage: 'timeline', at: NOV });
+        if (!x1.granted) throw new Error('refused');
+        await settle(t.pool, { operationKey: x1.reservation.operationKey, actualCostMicros: usd(10) });
+        await reserve(t.pool, { channelId: ch, capKind: 'manual', worstCaseCostMicros: usd(30), jobId: x, stage: 'scene_code', at: DEC });
+        const y1 = await reserve(t.pool, { channelId: ch, capKind: 'manual', worstCaseCostMicros: usd(30), jobId: y, stage: 'timeline', at: NOV });
+        if (!y1.granted) throw new Error('refused');
+
+        await c1.query('begin');
+        await settle(c1, { operationKey: y1.reservation.operationKey, actualCostMicros: usd(12) }); // holds November
+        await c2.query('begin');
+        const ending = endJob(c2, { jobId: x, endState: 'failed' }).then(
+          async (r) => { await c2.query('commit'); return 'ok'; },
+          async (e) => { await c2.query('rollback'); return (e as { code?: string }).code ?? String(e); },
+        );
+        // Wait until endJob is waiting on a lock, then let the worker take December.
+        const pid = (c2 as unknown as { processID: number }).processID;
+        for (let i = 0; i < 200; i++) {
+          const { rows } = await t.pool.query(`select wait_event_type from pg_stat_activity where pid = $1`, [pid]);
+          if (rows[0]?.wait_event_type === 'Lock') break;
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        const next = await reserve(c1, { channelId: ch, capKind: 'manual', worstCaseCostMicros: usd(30), jobId: y, stage: 'scene_code', at: DEC }).then(
+          async () => { await c1.query('commit'); return 'ok'; },
+          async (e) => { await c1.query('rollback'); return (e as { code?: string }).code ?? String(e); },
+        );
+        expect([next, await ending]).toEqual(['ok', 'ok']);
+      }
+    } finally {
+      await c1.end();
+      await c2.end();
+    }
+    expect(await checkStoredTotals(t.pool)).toEqual([]);
+  });
+});

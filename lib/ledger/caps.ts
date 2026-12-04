@@ -6,14 +6,18 @@ import { assertWhole } from './money';
 import type { CapKind } from './ledger';
 
 export type SetCapResult =
-  | { ok: true; capCredits: number; allowanceCredits: number; totalCredits: number }
+  /** allowanceCredits is null when lowering with no allowance configured. */
+  | { ok: true; capCredits: number; allowanceCredits: number | null; totalCredits: number }
   | { ok: false; message: string; allowanceCredits: number; totalCredits: number };
 
 /**
  * Sets one of a channel's two caps (both exist from the channel's creation, at 0). One transaction
  * that locks the creator's row first, so two changes for one creator are checked one after the
- * other; refuses if the sum of all the creator's caps would exceed the allowance. Lowering a cap
- * below what is already spent or reserved is allowed: remaining just becomes zero.
+ * other (REQ-TECH-29).
+ * - Raising a cap is refused if the sum of all the creator's caps would then exceed the allowance.
+ * - Lowering a cap (or setting the same value) is always accepted, with no allowance needed: even
+ *   when the creator is already over the allowance (a lapsed plan), and even below what is spent or
+ *   reserved this period, which only makes remaining zero (REQ-PROD-14).
  */
 export async function setCap(
   db: Db,
@@ -30,7 +34,23 @@ export async function setCap(
     if (!owner.rows.length) throw new LedgerError(`no channel ${input.channelId}`, 'not_found');
     const { id: creatorId, has_active_plan: hasPlan } = owner.rows[0];
 
-    const allowance = hasPlan ? config.planMonthlyCredits : config.freeTierCredits;
+    const current = await tx.query(`select cap_credits from budget_caps where channel_id = $1 and kind = $2`, [
+      input.channelId,
+      input.kind,
+    ]);
+    if (!current.rows.length) throw new LedgerError(`no ${input.kind} cap for channel ${input.channelId}`, 'not_found');
+    const allowanceNow = hasPlan ? config.planMonthlyCredits : config.freeTierCredits;
+    if (input.credits <= int(current.rows[0].cap_credits)) {
+      await tx.query(`update budget_caps set cap_credits = $3, updated_at = now() where channel_id = $1 and kind = $2`, [
+        input.channelId,
+        input.kind,
+        input.credits,
+      ]);
+      const total = await tx.query(`select coalesce(sum(cap_credits), 0)::bigint as total from budget_caps where creator_id = $1`, [creatorId]);
+      return { ok: true, capCredits: input.credits, allowanceCredits: allowanceNow ?? null, totalCredits: int(total.rows[0].total) };
+    }
+
+    const allowance = allowanceNow;
     if (allowance === undefined) {
       throw new LedgerError(`${hasPlan ? 'PLAN_MONTHLY_CREDITS' : 'FREE_TIER_CREDITS'} is not set, so no cap can be checked`, 'config');
     }

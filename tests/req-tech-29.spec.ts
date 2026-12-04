@@ -92,6 +92,20 @@ describe('REQ-TECH-29 the allowance check on caps', () => {
     expect(r).toMatchObject({ granted: false, remainingCredits: 0, shortfallCredits: 1 });
   });
 
+  it('lowering a cap is always accepted: over the allowance after a plan lapses, and with no allowance configured', async () => {
+    const { creatorId, channelIds } = await makeCreator(t.pool, { channels: 2, activePlan: true });
+    expect((await setCap(t.pool, { channelId: channelIds[0], kind: 'manual', credits: 500 }, cfg)).ok).toBe(true);
+    expect((await setCap(t.pool, { channelId: channelIds[1], kind: 'manual', credits: 400 }, cfg)).ok).toBe(true);
+    await t.pool.query(`update creators set has_active_plan = false where id = $1`, [creatorId]); // allowance now 150
+    // Still 900 over a 150 allowance: lowering one cap is accepted, raising is not.
+    expect(await setCap(t.pool, { channelId: channelIds[0], kind: 'manual', credits: 400 }, cfg)).toMatchObject({ ok: true, capCredits: 400, totalCredits: 800 });
+    expect((await setCap(t.pool, { channelId: channelIds[0], kind: 'manual', credits: 401 }, cfg)).ok).toBe(false);
+    const none = { ...cfg, freeTierCredits: undefined, planMonthlyCredits: undefined };
+    expect(await setCap(t.pool, { channelId: channelIds[1], kind: 'manual', credits: 0 }, none)).toMatchObject({ ok: true, capCredits: 0, allowanceCredits: null });
+    expect(await setCap(t.pool, { channelId: channelIds[1], kind: 'autopilot', credits: 0 }, none)).toMatchObject({ ok: true });
+    expect(await capsOf(creatorId)).toBe(400);
+  });
+
   it('a cap must be a whole number of credits, 0 or more', async () => {
     const { channelIds } = await makeCreator(t.pool, { activePlan: true });
     await expect(setCap(t.pool, { channelId: channelIds[0], kind: 'manual', credits: -1 }, cfg)).rejects.toThrow();

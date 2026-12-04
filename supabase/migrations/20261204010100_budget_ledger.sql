@@ -9,6 +9,18 @@
 -- Periods: a budget period is a calendar month in UTC, stored as the date of its first day
 -- (REQ-PROD-42). The code computes it as date_trunc('month', <instant> at time zone 'UTC')::date,
 -- never from the session's TimeZone (ledger-patterns.md, section 6).
+--
+-- The trigger functions live in their own schema, ledger_private, not in public: public is the schema
+-- Supabase's Data API exposes and the one its default privileges cover (docs/evidence/supabase.md,
+-- 3.1, 3.5, 4.8). The RLS migration takes every privilege on that schema and its functions away from
+-- anon, authenticated and service_role. Triggers still fire: Postgres checks EXECUTE on a trigger
+-- function when the trigger is created, not each time it fires.
+--
+-- Guards that must hold whoever connects are triggers, not grants: the server will most likely connect
+-- as `postgres`, which owns these tables and so is not limited by grants or row-level security
+-- (docs/evidence/supabase.md, 1.11, 1.12, A16). A table owner can still drop or disable a trigger; that
+-- is a deliberate migration, not something application code does by accident.
+create schema ledger_private;
 
 -- ---------------------------------------------------------------------------------------------
 -- Cap records (REQ-TECH-15). Exactly two per channel, one per kind, created with the channel.
@@ -32,7 +44,7 @@ create index budget_caps_by_creator on public.budget_caps (creator_id);
 -- Both cap records come into being with the channel, at 0 credits, so no code path can create a
 -- channel with one cap or none. The manual cap is then set by the channel's creation (REQ-PROD-12)
 -- through the allowance check (REQ-TECH-29); autopilot's stays 0 until set (REQ-TECH-15).
-create function public.channels_create_cap_records() returns trigger
+create function ledger_private.channels_create_cap_records() returns trigger
 language plpgsql set search_path = '' as $$
 begin
   insert into public.budget_caps (creator_id, channel_id, kind)
@@ -43,7 +55,7 @@ $$;
 
 create trigger channels_create_cap_records
   after insert on public.channels
-  for each row execute function public.channels_create_cap_records();
+  for each row execute function ledger_private.channels_create_cap_records();
 
 -- ---------------------------------------------------------------------------------------------
 -- Per-cap, per-month counters. A running total kept for speed and for the atomic reserve: the
@@ -93,7 +105,7 @@ create unique index reservations_one_per_job_stage on public.reservations (job_i
 create index reservations_open_by_age on public.reservations (opened_at) where state = 'open';
 create index reservations_open_by_cap on public.reservations (cap_id, period_start) where state = 'open';
 
-create function public.reservations_guard_update() returns trigger
+create function ledger_private.reservations_guard_update() returns trigger
 language plpgsql set search_path = '' as $$
 begin
   if old.state <> 'open' then
@@ -118,7 +130,25 @@ $$;
 
 create trigger reservations_guard_update
   before update on public.reservations
-  for each row execute function public.reservations_guard_update();
+  for each row execute function ledger_private.reservations_guard_update();
+
+-- A reservation is history once closed and a hold on budget while open: deleting one would leave the
+-- period counters disagreeing with the reservations (REQ-TECH-28). Nothing deletes reservations.
+create function ledger_private.refuse_delete_or_truncate() returns trigger
+language plpgsql set search_path = '' as $$
+begin
+  raise exception '% on %.% refused: this table keeps the ledger''s history and is never changed or emptied', tg_op, tg_table_schema, tg_table_name
+    using errcode = 'insufficient_privilege';
+end;
+$$;
+
+create trigger reservations_no_delete
+  before delete on public.reservations
+  for each row execute function ledger_private.refuse_delete_or_truncate();
+
+create trigger reservations_no_truncate
+  before truncate on public.reservations
+  for each statement execute function ledger_private.refuse_delete_or_truncate();
 
 -- ---------------------------------------------------------------------------------------------
 -- Ledger entries (REQ-TECH-16, 17). Append-only: the database refuses UPDATE, DELETE and
@@ -166,7 +196,7 @@ create unique index ledger_entries_one_release_per_entry on public.ledger_entrie
 create index ledger_entries_by_cap_period on public.ledger_entries (cap_id, period_start);
 create index ledger_entries_by_job on public.ledger_entries (job_id) where job_id is not null;
 
-create function public.ledger_entries_refuse_change() returns trigger
+create function ledger_private.ledger_entries_refuse_change() returns trigger
 language plpgsql set search_path = '' as $$
 begin
   raise exception 'ledger_entries is append-only: % refused; take spend back with a new release entry', tg_op
@@ -176,16 +206,16 @@ $$;
 
 create trigger ledger_entries_no_update_or_delete
   before update or delete on public.ledger_entries
-  for each row execute function public.ledger_entries_refuse_change();
+  for each row execute function ledger_private.ledger_entries_refuse_change();
 
 create trigger ledger_entries_no_truncate
   before truncate on public.ledger_entries
-  for each statement execute function public.ledger_entries_refuse_change();
+  for each statement execute function ledger_private.ledger_entries_refuse_change();
 
 -- A release entry must exactly mirror the spend entry it offsets: same cap, creator, channel,
 -- job, stage and period, and the opposite credits and cost. A CHECK cannot read another row, so a
 -- trigger does it.
-create function public.ledger_entries_check_release() returns trigger
+create function ledger_private.ledger_entries_check_release() returns trigger
 language plpgsql set search_path = '' as $$
 declare
   s public.ledger_entries%rowtype;
@@ -212,7 +242,7 @@ $$;
 
 create trigger ledger_entries_check_release
   before insert on public.ledger_entries
-  for each row execute function public.ledger_entries_check_release();
+  for each row execute function ledger_private.ledger_entries_check_release();
 
 -- ---------------------------------------------------------------------------------------------
 -- The internal cost log (REQ-TECH-24): every provider call's actual cost, whoever bears it.
@@ -245,6 +275,20 @@ create table public.alerts (
   detail jsonb not null default '{}'::jsonb,
   created_at timestamptz not null default now()
 );
+
+-- The cost log and the alerts are records of what happened: append-only, like the ledger.
+create trigger cost_log_no_update_or_delete
+  before update or delete on public.cost_log
+  for each row execute function ledger_private.refuse_delete_or_truncate();
+create trigger cost_log_no_truncate
+  before truncate on public.cost_log
+  for each statement execute function ledger_private.refuse_delete_or_truncate();
+create trigger alerts_no_update_or_delete
+  before update or delete on public.alerts
+  for each row execute function ledger_private.refuse_delete_or_truncate();
+create trigger alerts_no_truncate
+  before truncate on public.alerts
+  for each statement execute function ledger_private.refuse_delete_or_truncate();
 
 -- ---------------------------------------------------------------------------------------------
 -- REQ-TECH-28: rows where a stored counter differs from what the entries and open reservations

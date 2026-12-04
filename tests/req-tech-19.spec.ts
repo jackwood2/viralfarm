@@ -15,7 +15,7 @@ describe('REQ-TECH-19 atomic check-and-reserve', () => {
   it('a refusal reports the shortfall in credits and records nothing', async () => {
     const { channelIds } = await makeCreator(t.pool, { manualCap: 10 });
     const r = await reserve(t.pool, { channelId: channelIds[0], capKind: 'manual', worstCaseCostMicros: usd(15), operationKey: 'op-' + randomUUID() });
-    expect(r).toEqual({ granted: false, requestedCredits: 15, remainingCredits: 10, shortfallCredits: 5 });
+    expect(r).toEqual({ granted: false, reason: 'insufficient_budget', requestedCredits: 15, remainingCredits: 10, shortfallCredits: 5 });
     const { rows } = await t.pool.query(`select count(*)::int as n from reservations where channel_id = $1`, [channelIds[0]]);
     expect(rows[0].n).toBe(0);
   });
