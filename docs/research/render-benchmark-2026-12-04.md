@@ -56,7 +56,8 @@ What it shows:
   run sat idle for ten minutes. A render must fail fast with the page's own error.
 - Playwright's default 30-second limit on a screenshot failed most runs once frames took longer.
   The frame capture needs its own, generous limit.
-- Docker Desktop on macOS could not mount a folder under `~/Downloads`; the test ran from a copy.
+- Docker Desktop on macOS could not mount a folder macOS had not granted it access to; the test
+  ran from a copy.
 
 ## Not yet tried
 
