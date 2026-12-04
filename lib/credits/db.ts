@@ -7,22 +7,39 @@ import type { Db, Tx } from '../ledger/db';
 
 export { int, type Db, type Tx } from '../ledger/db';
 
+/**
+ * Serialization failure (40001) and deadlock (40P01): the transaction did nothing and may simply be run again.
+ * At REPEATABLE READ or SERIALIZABLE the credits migration's insert trigger raises 40001 for a writer whose
+ * snapshot predates another entry of the same creator (C1, docs/verification/credits-gateway-2026-12-04.md).
+ */
+const RETRYABLE = new Set(['40001', '40P01']);
+/** Tries in all, when lib/credits owns the transaction. Every function here is idempotent by key, so a retry is safe. */
+export const SERIALIZATION_TRIES = 8;
+
+const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
 async function ownTransaction<T>(client: Tx, fn: (tx: Tx) => Promise<T>): Promise<T> {
-  await client.query('begin');
-  try {
-    const result = await fn(client);
-    await client.query('commit');
-    return result;
-  } catch (e) {
-    await client.query('rollback').catch(() => {});
-    throw e;
+  for (let attempt = 1; ; attempt++) {
+    await client.query('begin');
+    try {
+      const result = await fn(client);
+      await client.query('commit');
+      return result;
+    } catch (e) {
+      await client.query('rollback').catch(() => {});
+      if (!RETRYABLE.has((e as { code?: string }).code ?? '') || attempt >= SERIALIZATION_TRIES) throw e;
+      // A short, growing, jittered pause, so writers that collided do not collide again in step.
+      await pause(Math.floor(Math.random() * 5 * attempt) + attempt);
+    }
   }
 }
 
 /**
  * Runs fn atomically. A pool: BEGIN ... COMMIT on one of its connections. A client inside the caller's
  * transaction: under a savepoint, so a failure undoes only this call's work. A client outside any
- * transaction: BEGIN ... COMMIT on it.
+ * transaction: BEGIN ... COMMIT on it. When the transaction is this function's own (a pool, a client outside
+ * one), a serialization failure or deadlock is retried, up to SERIALIZATION_TRIES tries in all; inside a caller's
+ * transaction it is thrown to the caller, whose snapshot cannot be renewed from here.
  */
 export async function atomically<T>(db: Db, fn: (tx: Tx) => Promise<T>): Promise<T> {
   if (db instanceof pg.Pool) {

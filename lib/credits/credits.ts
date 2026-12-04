@@ -98,10 +98,6 @@ function month(v: unknown): string {
   if (typeof v !== 'string' || !MONTH.test(v)) throw new CreditsError(`billingMonth must be YYYY-MM; got ${String(v)}`, 'invalid');
   return v;
 }
-function nextMonth(m: string): string {
-  const [y, mo] = m.split('-').map(Number);
-  return mo === 12 ? `${y + 1}-01` : `${y}-${String(mo + 1).padStart(2, '0')}`;
-}
 
 // ----------------------------------------------------------------------------------------------
 // Writing an entry once
@@ -389,11 +385,17 @@ export interface RolloverResult extends Written {
 }
 
 /**
- * REQ-MON-14, at the end of `billingMonth`, before the next month's grant: a creator on a paid plan
- * keeps their balance up to ROLLOVER_CAP_CREDITS and the rest expires; a creator without one keeps
- * none. The expiry is an entry (of zero when nothing expires, which marks the month as turned). A
- * negative balance is left as it is: a deficit is not carried away. One per creator and month; refused
- * if the next month's grant has already been given (it would expire the new grant).
+ * REQ-MON-14, at the end of `billingMonth`: a creator on a paid plan keeps their balance up to
+ * ROLLOVER_CAP_CREDITS and the rest expires; a creator without one keeps none. The expiry is an entry (of
+ * zero when nothing expires, which marks the month as turned). A negative balance is left as it is: a
+ * deficit is not carried away. One per creator and month.
+ *
+ * Safe to run late. The balance the cap applies to is the balance at the month's end, which is taken to be
+ * the moment the first grant of a LATER month was written: the sum of the creator's entries written before
+ * that grant (by entry id). With no later grant yet, it is the balance now. So a turn run after the next
+ * month's grant expires what it would have expired on time and never expires the new grant; credits spent
+ * since then are not counted against the cap, and if they were the expired credits the balance may go
+ * below zero (a deficit the next credits fill).
  */
 export async function rollover(
   db: Db,
@@ -409,13 +411,17 @@ export async function rollover(
     await lockCreator(tx, creatorId);
     const existing = await byKey(tx, key);
     if (existing) return { entry: existing, duplicate: true };
-    const next = nextMonth(m);
-    const granted = await tx.query(`select 1 from credit_entries where creator_id = $1 and kind = 'plan_grant' and billing_month = $2`, [creatorId, next]);
-    if (granted.rows.length) {
-      throw new CreditsError(`${next}'s grant has already been given to creator ${creatorId}; ${m} can no longer be turned`, 'out_of_order');
-    }
-    const bal = await balance(tx, creatorId);
-    const expire = Math.max(0, bal - cap);
+    // The month's end: the first grant of any later month, if one has been written already. billing_month is
+    // YYYY-MM, so later months sort after this one as text.
+    const later = await tx.query(
+      `select min(id) as id from credit_entries where creator_id = $1 and kind = 'plan_grant' and billing_month > $2`,
+      [creatorId, m],
+    );
+    const cutoff = later.rows[0].id === null ? null : int(later.rows[0].id);
+    const atEnd = cutoff === null
+      ? await balance(tx, creatorId)
+      : int((await tx.query(`select coalesce(sum(micro_credits), 0)::bigint as b from credit_entries where creator_id = $1 and id < $2`, [creatorId, cutoff])).rows[0].b);
+    const expire = Math.max(0, atEnd - cap);
     const e: NewEntry = { creatorId, projectId: null, kind: 'rollover_expiry', microCredits: negate(expire), billingMonth: m, idempotencyKey: key };
     return insertOnce(tx, e, () => true);
   });

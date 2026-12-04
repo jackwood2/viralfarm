@@ -94,10 +94,52 @@ describe('REQ-MON-14 rollover at the month\'s turn', () => {
     expect(await balance(t.pool, creatorId)).toBe(6_000 * CREDIT);
   });
 
-  it('a month cannot be turned after the next month\'s grant has been given (it would expire the new grant)', async () => {
+  it('a turn run late, after the next month\'s grant, applies the cap to the balance at the month\'s end and never expires the new grant: the result is what an on-time turn gives', async () => {
+    const run = async (late: boolean) => {
+      const { creatorId } = await newCreator(t.pool);
+      await grantPlanCredits(t.pool, { creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env() });
+      await charge(t.pool, { creatorId, projectId: project(), kind: 'model', providerCostUsdMicros: 1_000_000, idempotencyKey: key() }, { env: env() }); // 2,000 credits
+      if (!late) await rollover(t.pool, { creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env() });
+      await grantPlanCredits(t.pool, { creatorId, billingMonth: '2027-01', hasPaidPlan: true }, { env: env() });
+      await charge(t.pool, { creatorId, projectId: project(), kind: 'model', providerCostUsdMicros: 500_000, idempotencyKey: key() }, { env: env() }); // 1,000 credits in January
+      const r = late ? await rollover(t.pool, { creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env() }) : null;
+      return { expired: r?.expiredMicroCredits, balance: await balance(t.pool, creatorId) };
+    };
+    const onTime = await run(false);
+    const late = await run(true);
+    // December ends at 18,000; 13,000 above the cap of 5,000 expire; then 20,000 granted and 1,000 spent: 24,000
+    expect(onTime.balance).toBe(24_000 * CREDIT);
+    expect(late).toEqual({ expired: 13_000 * CREDIT, balance: 24_000 * CREDIT });
+  });
+
+  it('a grant two months on is not expired by turning an earlier month; turning again is a replay', async () => {
     const { creatorId } = await newCreator(t.pool);
-    await grantPlanCredits(t.pool, { creatorId, billingMonth: '2027-01', hasPaidPlan: true }, { env: env() });
-    await expect(rollover(t.pool, { creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env() })).rejects.toMatchObject({ code: 'out_of_order' });
-    expect(await balance(t.pool, creatorId)).toBe(20_000 * CREDIT);
+    await buy(creatorId, 4_000 * CREDIT);
+    await grantPlanCredits(t.pool, { creatorId, billingMonth: '2027-02', hasPaidPlan: true }, { env: env() });
+    const r = await rollover(t.pool, { creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env() });
+    expect(r.expiredMicroCredits).toBe(0);
+    expect(await balance(t.pool, creatorId)).toBe(24_000 * CREDIT);
+    expect((await rollover(t.pool, { creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env() })).duplicate).toBe(true);
+  });
+
+  it('the turn takes the creator\'s lock: a charge committed while the turn waits is counted before the cap is applied (mutant M30)', async () => {
+    const { creatorId } = await newCreator(t.pool);
+    await buy(creatorId, 30_000 * CREDIT);
+    const c1 = await t.connect();
+    try {
+      await c1.query('begin');
+      // 10,000 credits, written but not yet committed: the creator's lock is held by c1
+      await charge(c1, { creatorId, projectId: project(), kind: 'model', providerCostUsdMicros: 5_000_000, idempotencyKey: key() }, { env: env() });
+      const turn = rollover(t.pool, { creatorId, billingMonth: '2026-12', hasPaidPlan: true }, { env: env() });
+      await new Promise((r) => setTimeout(r, 200));
+      await c1.query('commit');
+      const r = await turn;
+      // 30,000 - 10,000 = 20,000 at the turn: 15,000 above the cap expire. Read without the lock, the turn would
+      // see 30,000, expire 25,000, and leave -5,000.
+      expect(r.expiredMicroCredits).toBe(15_000 * CREDIT);
+      expect(await balance(t.pool, creatorId)).toBe(5_000 * CREDIT);
+    } finally {
+      await c1.end();
+    }
   });
 });

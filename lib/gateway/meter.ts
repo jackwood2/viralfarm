@@ -13,15 +13,19 @@ import { readUsage } from './usage';
 import type { ReportedUsage } from './types';
 
 export type Measured =
-  | { kind: 'usage'; usage: ReportedUsage; unknownFields: string[] }
+  /** Priced exactly (./usage.ts). */
+  | { kind: 'usage'; usage: ReportedUsage }
   /** The body carries no usage (an error reply). */
   | { kind: 'absent' }
   /** The body could not be parsed. */
   | { kind: 'invalid'; reason: string }
   /** A stream without its final usage, or with an error event. */
   | { kind: 'incomplete'; reason: string }
-  /** Usage that the price table cannot confirm. */
-  | { kind: 'rejected'; reason: string }
+  /**
+   * Usage that the price table cannot price exactly. `floor`: what could be read, to be priced at the standard table
+   * and deducted as a floor (./usage.ts); absent when not even the input and output counts could be read.
+   */
+  | { kind: 'rejected'; reason: string; floor?: { usage: ReportedUsage; unknownFields: string[] } }
   /** The copy could not be decoded. */
   | { kind: 'undecodable'; reason: string };
 
@@ -49,9 +53,14 @@ class JsonReader implements Reader {
     try { body = JSON.parse(Buffer.concat(this.chunks).toString('utf8')); } catch { return { kind: 'invalid', reason: 'the reply body is not JSON' }; }
     if (!isObj(body)) return { kind: 'invalid', reason: 'the reply body is not a JSON object' };
     if (body.usage === undefined || body.usage === null) return { kind: 'absent' };
-    const r = readUsage(body.usage, body.model);
-    return r.ok ? { kind: 'usage', usage: r.usage, unknownFields: r.unknownFields } : { kind: 'rejected', reason: r.reason };
+    return reading(body.usage, body.model);
   }
+}
+
+function reading(raw: unknown, model: unknown): Measured {
+  const r = readUsage(raw, model);
+  if (r.ok) return { kind: 'usage', usage: r.usage };
+  return r.floor ? { kind: 'rejected', reason: r.reason, floor: r.floor } : { kind: 'rejected', reason: r.reason };
 }
 
 class SseReader implements Reader {
@@ -136,8 +145,7 @@ class SseReader implements Reader {
     if (!this.usage) return this.sawAny ? { kind: 'incomplete', reason: 'the stream has no message_start' } : { kind: 'absent' };
     if (!this.sawFinalUsage) return { kind: 'incomplete', reason: 'the stream ended without its final usage (message_delta)' };
     if (!this.sawStop) return { kind: 'incomplete', reason: 'the stream ended without message_stop' };
-    const r = readUsage(this.usage, this.model);
-    return r.ok ? { kind: 'usage', usage: r.usage, unknownFields: r.unknownFields } : { kind: 'rejected', reason: r.reason };
+    return reading(this.usage, this.model);
   }
 }
 
@@ -159,26 +167,38 @@ export class ReplyMeter {
     if (!make) { this.failure = `the reply's content-encoding ${JSON.stringify(enc.slice(0, 40))} cannot be read`; return; }
     const d = make();
     this.decoder = d;
-    d.on('data', (c: Buffer) => this.reader.push(c));
+    d.on('data', (c: Buffer) => {
+      try { this.reader.push(c); } catch (e) { this.failure = this.failure ?? `the reply could not be measured (${e instanceof Error ? e.message.slice(0, 80) : 'unknown error'})`; }
+    });
     this.decodeDone = new Promise<void>((resolve) => {
       d.on('end', () => resolve());
       d.on('error', (e) => { this.failure = `the reply could not be decoded (${e.message.slice(0, 80)})`; resolve(); });
     });
   }
 
+  /** Never throws: a copy that cannot be read for any reason leaves the call unmeasured (W3). */
   push(chunk: Buffer) {
     if (this.failure) return;
-    if (this.decoder) this.decoder.write(chunk);
-    else this.reader.push(chunk);
+    try {
+      if (this.decoder) this.decoder.write(chunk);
+      else this.reader.push(chunk);
+    } catch (e) {
+      this.failure = `the reply could not be measured (${e instanceof Error ? e.message.slice(0, 80) : 'unknown error'})`;
+    }
   }
 
+  /** Never rejects: a reply that cannot be measured for any reason is 'invalid' (W3). */
   async finish(): Promise<Measured> {
-    if (this.decoder && !this.failure) {
-      this.decoder.end();
-      await this.decodeDone;
+    try {
+      if (this.decoder && !this.failure) {
+        this.decoder.end();
+        await this.decodeDone;
+      }
+      if (this.failure) return { kind: 'undecodable', reason: this.failure };
+      return this.reader.result();
+    } catch (e) {
+      return { kind: 'invalid', reason: `the reply could not be measured (${e instanceof Error ? e.message.slice(0, 80) : 'unknown error'})` };
     }
-    if (this.failure) return { kind: 'undecodable', reason: this.failure };
-    return this.reader.result();
   }
 
   /** The reply was cut: drop the copy. */

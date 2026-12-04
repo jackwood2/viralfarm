@@ -49,6 +49,51 @@ describe('REQ-TECH-69 model requests go through the gateway, which alone holds t
     gw.endRun(token);
   });
 
+  it("the agent's environment is built from an allow-list: no other route or credential for model calls reaches it, and the SDK's optional traffic and auto-memory are off", () => {
+    const token = gw.issueRunCredential({ creatorId: 'alice', projectId: 'p1' });
+    const base = {
+      PATH: '/usr/bin', HOME: '/home/agent', LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8', TMPDIR: '/tmp/agent', TZ: 'UTC',
+      // other routes and credentials (docs/evidence/agent-sdk.md section 4, and the cloud providers' variables)
+      CLAUDE_CODE_USE_BEDROCK: '1', CLAUDE_CODE_USE_VERTEX: '1', CLAUDE_CODE_USE_FOUNDRY: '1', ANTHROPIC_BEDROCK_BASE_URL: 'https://b.invalid',
+      ANTHROPIC_VERTEX_PROJECT_ID: 'x', ANTHROPIC_VERTEX_BASE_URL: 'https://v.invalid', ANTHROPIC_CUSTOM_HEADERS: 'x-api-key: other',
+      ANTHROPIC_MODEL: 'claude-opus-5-5', AWS_ACCESS_KEY_ID: 'AKIAEXAMPLE', AWS_SECRET_ACCESS_KEY: 's', AWS_PROFILE: 'p',
+      GOOGLE_APPLICATION_CREDENTIALS: '/creds.json', CLOUDSDK_CONFIG: '/gc', HTTP_PROXY: 'http://p.invalid', HTTPS_PROXY: 'http://p.invalid',
+      https_proxy: 'http://p.invalid', ALL_PROXY: 'socks5://p.invalid', NO_PROXY: '*', NODE_OPTIONS: '--require /evil.js',
+      NODE_TLS_REJECT_UNAUTHORIZED: '0', NODE_EXTRA_CA_CERTS: '/ca.pem', CLAUDE_CODE_OAUTH_TOKEN: 'o',
+      // anything else of the host's
+      DATABASE_URL: 'postgres://secret', SOME_SERVICE_TOKEN: 't', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '0',
+    };
+    const env = gw.agentEnvironment(token, base, { CLAUDE_CONFIG_DIR: '/agent/config', ENABLE_TOOL_SEARCH: 'false' });
+    expect(env).toEqual({
+      PATH: '/usr/bin', HOME: '/home/agent', LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8', TMPDIR: '/tmp/agent', TZ: 'UTC',
+      CLAUDE_CONFIG_DIR: '/agent/config', ENABLE_TOOL_SEARCH: 'false',
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
+      ANTHROPIC_BASE_URL: gwUrl, ANTHROPIC_API_KEY: token,
+    });
+    // passed on purpose, a route or credential is a mistake of ours: refused loudly
+    for (const k of ['ANTHROPIC_CUSTOM_HEADERS', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_USE_BEDROCK', 'AWS_REGION', 'HTTPS_PROXY', 'https_proxy', 'GOOGLE_APPLICATION_CREDENTIALS', 'NODE_OPTIONS', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC', 'CLAUDE_CODE_DISABLE_AUTO_MEMORY']) {
+      expect(() => gw.agentEnvironment(token, {}, { [k]: 'x' }), k).toThrow();
+    }
+    expect(() => gw.agentEnvironment(token, {}, { SOMETHING: `a${PROVIDER_KEY}b` })).toThrow();
+    gw.endRun(token);
+  });
+
+  it("the SDK's reachability check (HEAD /api/hello, no credential) is answered quietly: 200, nothing forwarded, nothing logged", async () => {
+    const before = logs.length;
+    const u = new URL(gwUrl);
+    const status = await new Promise<number>((resolve, reject) => {
+      const req = http.request({ host: u.hostname, port: u.port, method: 'HEAD', path: '/api/hello', headers: { 'user-agent': 'Bun/1.4.6' }, agent: false },
+        (res) => { res.resume(); res.on('end', () => resolve(res.statusCode ?? 0)); });
+      req.on('error', reject);
+      req.end();
+    });
+    expect(status).toBe(200);
+    expect(up.requests).toHaveLength(0);
+    expect(logs.length).toBe(before);
+    // any other path without a credential is still refused
+    expect((await send(gwUrl, { path: '/api/hello2', body: '' })).status).toBe(401);
+  });
+
   it('a model request reaches the stand-in provider once, with the key added by the gateway and the path kept', async () => {
     up.handle(jsonReply(messageJson('claude-sonnet-5-5', wireUsage({ input: 10, output: 5 }))));
     const token = gw.issueRunCredential({ creatorId: 'alice', projectId: 'p1' });

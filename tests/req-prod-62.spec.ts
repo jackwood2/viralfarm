@@ -10,6 +10,7 @@
 // charge (never refused). Also here: two upfront charges at once that together exceed the balance
 // cannot both pass.
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import pg from 'pg';
 import { createLedgerTestDb, allAtOnce, newCreator, project, key, env, CREDIT, sumOfEntries, entryCount, type LedgerTestDb } from './helpers/credits-db';
 import { balance, canSpend, charge, chargeUpfront, grantPlanCredits, purchaseCredits } from '../lib/credits';
 
@@ -159,5 +160,51 @@ describe('REQ-PROD-62 work stops at zero; a deficit only from a model call in fl
     await expect(
       charge(t.pool, { creatorId, projectId: project(), kind: 'voice' as never, providerCostUsdMicros: 1, idempotencyKey: key() }, { env: env() }),
     ).rejects.toMatchObject({ code: 'invalid' });
+  });
+
+  it('at REPEATABLE READ and SERIALIZABLE too (C1): of two upfront charges that together exceed the balance, one passes and the other is refused for lack of cover, the collision retried inside lib/credits', async () => {
+    for (const level of ['repeatable read', 'serializable']) {
+      const pool = new pg.Pool({ connectionString: t.url, max: 4, options: `-c default_transaction_isolation=${level.replace(' ', '\\ ')}` });
+      pool.on('error', () => {});
+      try {
+        for (let round = 0; round < 5; round++) {
+          const { creatorId } = await newCreator(t.pool);
+          await buy(creatorId, 10 * CREDIT);
+          const rs = await allAtOnce(2, async (i, ready) => {
+            await ready;
+            const r = await chargeUpfront(pool, { creatorId, projectId: project(), kind: i ? 'voice' : 'renderer', providerCostUsdMicros: 3_000, idempotencyKey: key() }, { env: env() });
+            return r.ok ? 'ok' : 'refused';
+          });
+          expect(rs.sort(), `${level}, round ${round}`).toEqual(['ok', 'refused']);
+          expect(await balance(t.pool, creatorId)).toBe(4 * CREDIT);
+        }
+      } finally {
+        await pool.end();
+      }
+    }
+  });
+
+  it('at REPEATABLE READ, a direct insert whose snapshot predates another entry of the same creator gets a serialization failure (40001), not a pass', async () => {
+    const { creatorId } = await newCreator(t.pool);
+    await buy(creatorId, 10 * CREDIT);
+    const c1 = await t.connect();
+    const c2 = await t.connect();
+    try {
+      await c1.query('begin isolation level repeatable read');
+      await c2.query('begin isolation level repeatable read');
+      await c2.query('select 1'); // c2's snapshot: 10 credits
+      await c1.query(`insert into credit_entries (creator_id, project_id, kind, micro_credits, provider_cost_usd_micros, credit_covers_usd_micros, credits_per_usd, idempotency_key)
+                      values ($1, gen_random_uuid(), 'renderer', -6000000, 3000, 500, 1000, $2)`, [creatorId, key()]);
+      await c1.query('commit');
+      // even a model charge, which no cover check refuses, is stopped: its writer's view of the creator is stale
+      const r = await c2.query(`insert into credit_entries (creator_id, project_id, kind, micro_credits, provider_cost_usd_micros, credit_covers_usd_micros, credits_per_usd, idempotency_key)
+                                values ($1, gen_random_uuid(), 'model', -6000000, 3000, 500, 1000, $2)`, [creatorId, key()]).then(() => 'inserted', (e) => e.code);
+      await c2.query('rollback');
+      expect(r).toBe('40001');
+      expect(await balance(t.pool, creatorId)).toBe(4 * CREDIT);
+    } finally {
+      await c1.end();
+      await c2.end();
+    }
   });
 });

@@ -6,7 +6,7 @@
 // made up. Nothing here talks to a real provider.
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import type { Charger, ReportedUsage } from '../../lib/gateway';
+import type { Charger, CloseCall, MeasuredCall } from '../../lib/gateway';
 
 // ---------------------------------------------------------------------------------------------
 // Fixtures
@@ -153,19 +153,27 @@ export interface FakeCall {
   callId: string;
   creatorId: string;
   projectId: string;
+  runId?: string;
   model: string;
   state: 'open' | 'closed' | 'abandoned';
   costUsdMicros?: number;
-  usage?: ReportedUsage;
+  usage?: CloseCall['usage'];
   providerRequestId?: string | null;
+  /** false: the cost is a floor (closeCall with confirmed: false). */
+  confirmed?: boolean;
+  unpricedReason?: string;
   reason?: string;
+  /** What abandonCall carried as measured (a closeCall that failed every retry). */
+  measured?: MeasuredCall;
 }
 
 export class FakeCharger implements Charger {
   balances = new Map<string, number>();
   calls = new Map<string, FakeCall>();
   /** Every abandonCall, in order: what "raised to the team" stands for here. */
-  alerts: { callId: string; reason: string }[] = [];
+  alerts: { callId: string; reason: string; measured?: MeasuredCall }[] = [];
+  /** Every closeCall with confirmed: false (a floor deducted, and raised to the team), in order. */
+  floors: { callId: string; costUsdMicros: number; unpricedReason: string }[] = [];
   canSpendAsked: string[] = [];
 
   constructor(balances: Record<string, number> = {}) {
@@ -176,23 +184,28 @@ export class FakeCharger implements Charger {
     this.canSpendAsked.push(creatorId);
     return this.balance(creatorId) > 0;
   }
-  async openCall(c: { callId: string; creatorId: string; projectId: string; model: string }): Promise<void> {
+  async openCall(c: { callId: string; creatorId: string; projectId: string; runId?: string; model: string }): Promise<void> {
     if (this.calls.has(c.callId)) throw new Error(`call ${c.callId} opened twice`);
     this.calls.set(c.callId, { ...c, state: 'open' });
   }
-  async closeCall(c: { callId: string; costUsdMicros: number; usage: ReportedUsage; providerRequestId: string | null; confirmed: true }): Promise<void> {
+  async closeCall(c: CloseCall): Promise<void> {
     const call = this.calls.get(c.callId);
     if (!call) throw new Error(`closeCall for unknown call ${c.callId}`);
     if (call.state !== 'open') throw new Error(`call ${c.callId} closed when ${call.state}`);
-    Object.assign(call, { state: 'closed', costUsdMicros: c.costUsdMicros, usage: c.usage, providerRequestId: c.providerRequestId });
+    Object.assign(call, { state: 'closed', costUsdMicros: c.costUsdMicros, usage: c.usage, providerRequestId: c.providerRequestId, confirmed: c.confirmed });
+    if (!c.confirmed) {
+      call.unpricedReason = c.unpricedReason;
+      this.floors.push({ callId: c.callId, costUsdMicros: c.costUsdMicros, unpricedReason: c.unpricedReason });
+    }
     this.balances.set(call.creatorId, this.balance(call.creatorId) - c.costUsdMicros);
   }
-  async abandonCall(c: { callId: string; reason: string }): Promise<void> {
+  async abandonCall(c: { callId: string; reason: string; measured?: MeasuredCall }): Promise<void> {
     const call = this.calls.get(c.callId);
     if (!call) throw new Error(`abandonCall for unknown call ${c.callId}`);
     if (call.state !== 'open') throw new Error(`call ${c.callId} abandoned when ${call.state}`);
     call.state = 'abandoned';
     call.reason = c.reason;
+    if (c.measured) call.measured = c.measured;
     this.alerts.push(c);
   }
   list(): FakeCall[] { return [...this.calls.values()]; }

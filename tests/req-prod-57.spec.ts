@@ -94,7 +94,10 @@ describe('REQ-PROD-57 one credit balance per creator', () => {
     const r = await charge(t.pool, { creatorId, projectId: project(), kind: 'model', providerCostUsdMicros: 100, idempotencyKey: key() }, { env: env() });
     await expect(t.pool.query(`update credit_entries set micro_credits = 0 where id = $1`, [r.entry.id])).rejects.toMatchObject({ code: '42501' });
     await expect(t.pool.query(`delete from credit_entries where id = $1`, [r.entry.id])).rejects.toMatchObject({ code: '42501' });
-    await expect(t.pool.query(`truncate credit_entries`)).rejects.toMatchObject({ code: '42501' });
+    // A plain TRUNCATE is refused before any trigger runs, because credit_model_calls refers to the entries (0A000);
+    // with CASCADE the triggers of both tables run and refuse it.
+    await expect(t.pool.query(`truncate credit_entries`)).rejects.toMatchObject({ code: expect.stringMatching(/^(42501|0A000)$/) });
+    await expect(t.pool.query(`truncate credit_entries cascade`)).rejects.toMatchObject({ code: '42501' });
     expect(await balance(t.pool, creatorId)).toBe(-200_000);
   });
 });

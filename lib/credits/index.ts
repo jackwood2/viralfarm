@@ -27,3 +27,4 @@ export {
   type RolloverResult,
 } from './credits';
 export { projectReport, creatorReport, COST_KINDS, type CostKind, type CostLine, type CostReport } from './report';
+export { CreditsCharger, modelCall, unsettledModelCalls, type CreditsChargerOptions, type ModelCallRecord, type ModelCallOutcome } from './charger';

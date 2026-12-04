@@ -28,10 +28,18 @@
 --   rollover_expiry  credits that do not carry over at the month's turn (REQ-MON-14); one per creator
 --                    and month, of zero credits when nothing expires, so the month is marked as turned
 --
--- Concurrency. Every insert takes a row lock on the creator's credit_accounts row first (the trigger
--- below creates the row the first time). So inserts for one creator are serialized, and a check made
--- under that lock (does the balance cover this voice call?) cannot be overtaken by another insert.
--- The trigger makes the cover check itself, so it holds for every writer, not only lib/credits.
+-- Concurrency. Every insert UPDATES the creator's credit_accounts row first (the trigger below creates
+-- the row the first time), which takes its row lock. So inserts for one creator are serialized, and a
+-- check made under that lock (does the balance cover this voice call?) cannot be overtaken by another
+-- insert. The trigger makes the cover check itself, so it holds for every writer, not only lib/credits.
+-- It is an UPDATE (a counter, entry_count), not only SELECT ... FOR UPDATE, because of the isolation
+-- level: at READ COMMITTED the cover check's sum is read in a fresh snapshot after the lock is granted;
+-- at REPEATABLE READ and SERIALIZABLE it is read in the transaction's first snapshot, which may predate
+-- an entry committed by the writer that held the lock. Updating a row that another transaction updated
+-- and committed after this one's snapshot raises a serialization failure (40001) at those levels, so a
+-- writer whose sum would be stale never gets to make the check (C1 of
+-- docs/verification/credits-gateway-2026-12-04.md). lib/credits retries a 40001 a bounded number of
+-- times when it owns the transaction; a caller's own transaction gets the error.
 --
 -- Guards that must hold for whoever connects are triggers, as in the earlier migrations: the server
 -- most likely connects as the tables' owner, which grants and row-level security do not limit.
@@ -40,10 +48,13 @@
 create schema credits_private;
 
 -- ---------------------------------------------------------------------------------------------
--- The lock row, one per creator. Holds nothing but the creator's id.
+-- The lock row, one per creator. Holds the creator's id and a count of the creator's entries, which
+-- the insert trigger raises by one per entry (see "Concurrency" above). The balance is NOT kept here:
+-- it is always the sum of the entries.
 -- ---------------------------------------------------------------------------------------------
 create table public.credit_accounts (
   creator_id uuid primary key references public.creators (id),
+  entry_count bigint not null default 0 check (entry_count >= 0),
   created_at timestamptz not null default now()
 );
 
@@ -128,10 +139,13 @@ begin
   new.created_at := now();
 
   insert into public.credit_accounts (creator_id) values (new.creator_id) on conflict do nothing;
-  perform 1 from public.credit_accounts where creator_id = new.creator_id for update;
+  -- The lock, taken by an update (see "Concurrency" at the top): at REPEATABLE READ or SERIALIZABLE this
+  -- raises 40001 if another entry for this creator was committed after this transaction's snapshot.
+  update public.credit_accounts set entry_count = entry_count + 1 where creator_id = new.creator_id;
 
   -- REQ-PROD-62: a step priced beforehand is not started unless the balance covers it. Under the lock
-  -- just taken, and in a new snapshot, so every earlier committed entry of this creator is counted.
+  -- just taken. At READ COMMITTED this statement has a new snapshot, so every earlier committed entry of
+  -- this creator is counted; at the stricter levels the update above has already refused a stale one.
   if new.kind in ('voice', 'renderer') then
     select coalesce(sum(micro_credits), 0) into bal from public.credit_entries where creator_id = new.creator_id;
     if bal + new.micro_credits < 0 then
@@ -180,9 +194,27 @@ create trigger credit_entries_no_truncate
   before truncate on public.credit_entries
   for each statement execute function credits_private.refuse_change();
 
--- The lock rows hold nothing to change; a row lock (SELECT ... FOR UPDATE) fires no trigger.
-create trigger credit_accounts_no_update_or_delete
-  before update or delete on public.credit_accounts
+-- The lock rows: the one change allowed is the insert trigger's own raise of entry_count by one, made
+-- from inside that trigger (pg_trigger_depth() > 1). Any other update, and every delete, is refused, to
+-- every connection, the owner included. A row lock (SELECT ... FOR UPDATE) fires no trigger.
+create function credits_private.credit_accounts_guard_update() returns trigger
+language plpgsql set search_path = '' as $$
+begin
+  if pg_trigger_depth() > 1
+     and new.creator_id = old.creator_id and new.created_at = old.created_at
+     and new.entry_count = old.entry_count + 1 then
+    return new;
+  end if;
+  raise exception 'UPDATE on %.% refused: a lock row changes only when an entry is written', tg_table_schema, tg_table_name
+    using errcode = 'insufficient_privilege';
+end;
+$$;
+
+create trigger credit_accounts_guard_update
+  before update on public.credit_accounts
+  for each row execute function credits_private.credit_accounts_guard_update();
+create trigger credit_accounts_no_delete
+  before delete on public.credit_accounts
   for each row execute function credits_private.refuse_change();
 create trigger credit_accounts_no_truncate
   before truncate on public.credit_accounts
@@ -196,12 +228,90 @@ select creator_id, sum(micro_credits)::bigint as micro_credits
  group by creator_id;
 
 -- ---------------------------------------------------------------------------------------------
+-- Model calls through the gateway (REQ-TECH-70, REQ-PROD-58), written by lib/credits/charger.ts.
+--
+-- A row is written when the gateway opens a call, BEFORE the request is forwarded to the provider, and
+-- settled once, when the reply has been read:
+--   open           not settled yet. A row still open long after opened_at is a call whose reply was
+--                  never settled (a crash of the gateway between the provider's reply and the
+--                  deduction, say): the team finds it here and settles it by hand
+--   charged        the reply's usage was priced exactly; cost_usd_micros was deducted (entry_id)
+--   charged_floor  the reply's usage held something the price table does not price exactly; what it
+--                  could price at the standard table was deducted (entry_id), and reason says what was
+--                  left out. Raised to the team (an alerts row, kind model_call_floor)
+--   abandoned      no usage could be read (a cut-off stream, the provider unreachable, a deduction that
+--                  failed every retry): nothing deducted. Raised to the team (alerts, model_call_abandoned).
+--                  cost_usd_micros and usage hold what was measured, if anything was
+-- Settled rows are never changed again; no row is ever deleted.
+-- ---------------------------------------------------------------------------------------------
+create table public.credit_model_calls (
+  call_id uuid primary key,
+  creator_id uuid not null references public.creators (id),
+  project_id uuid not null,
+  -- The run of the agent the call belongs to (the gateway's run credential's run).
+  run_id text not null check (run_id <> '' and length(run_id) <= 200),
+  model text not null check (model <> '' and length(model) <= 200),
+  opened_at timestamptz not null default now(),
+  outcome text not null default 'open' check (outcome in ('open', 'charged', 'charged_floor', 'abandoned')),
+  settled_at timestamptz,
+  cost_usd_micros bigint check (cost_usd_micros >= 0),
+  -- The deduction, when cost_usd_micros > 0 (key model_call:<call_id>).
+  entry_id bigint unique references public.credit_entries (id),
+  usage jsonb,
+  provider_request_id text check (length(provider_request_id) <= 200),
+  reason text check (length(reason) <= 4000),
+  constraint credit_model_calls_shape check (coalesce(case outcome
+    when 'open' then settled_at is null and cost_usd_micros is null and entry_id is null and usage is null and reason is null
+    when 'charged' then settled_at is not null and cost_usd_micros is not null and usage is not null and reason is null
+                        and (entry_id is not null) = (cost_usd_micros > 0)
+    when 'charged_floor' then settled_at is not null and cost_usd_micros is not null and usage is not null and reason is not null
+                        and (entry_id is not null) = (cost_usd_micros > 0)
+    when 'abandoned' then settled_at is not null and entry_id is null and reason is not null
+  end, false))
+);
+
+create index credit_model_calls_open on public.credit_model_calls (opened_at) where outcome = 'open';
+create index credit_model_calls_by_creator on public.credit_model_calls (creator_id);
+
+create function credits_private.credit_model_calls_guard() returns trigger
+language plpgsql set search_path = '' as $$
+begin
+  if tg_op = 'INSERT' then
+    if new.outcome <> 'open' then
+      raise exception 'a model call is recorded open, then settled' using errcode = 'check_violation';
+    end if;
+    new.opened_at := now();
+    return new;
+  end if;
+  -- UPDATE: once, from open to a settled outcome, the call's identity unchanged.
+  if old.outcome = 'open' and new.outcome <> 'open'
+     and row (new.call_id, new.creator_id, new.project_id, new.run_id, new.model, new.opened_at)
+         is not distinct from row (old.call_id, old.creator_id, old.project_id, old.run_id, old.model, old.opened_at) then
+    new.settled_at := now();
+    return new;
+  end if;
+  raise exception 'model call % is already settled (%), or its identity was changed', old.call_id, old.outcome
+    using errcode = 'insufficient_privilege';
+end;
+$$;
+
+create trigger credit_model_calls_guard
+  before insert or update on public.credit_model_calls
+  for each row execute function credits_private.credit_model_calls_guard();
+create trigger credit_model_calls_no_delete
+  before delete on public.credit_model_calls
+  for each row execute function credits_private.refuse_change();
+create trigger credit_model_calls_no_truncate
+  before truncate on public.credit_model_calls
+  for each statement execute function credits_private.refuse_change();
+
+-- ---------------------------------------------------------------------------------------------
 -- Grants and row-level security, in the style of 20261204010200_budget_ledger_rls.sql: first take
 -- every privilege from anon, authenticated and service_role (a Supabase project's default privileges
 -- grant some or all of them on new objects, docs/evidence/supabase.md 3.1 to 3.12), then grant back
 -- the minimum.
 -- ---------------------------------------------------------------------------------------------
-revoke all on table public.credit_entries, public.credit_accounts, public.credit_balances
+revoke all on table public.credit_entries, public.credit_accounts, public.credit_balances, public.credit_model_calls
   from anon, authenticated, service_role;
 revoke all on sequence public.credit_entries_id_seq from anon, authenticated, service_role;
 revoke all on all functions in schema credits_private from public, anon, authenticated, service_role;
@@ -209,6 +319,9 @@ revoke all on schema credits_private from public, anon, authenticated, service_r
 
 alter table public.credit_entries  enable row level security;
 alter table public.credit_accounts enable row level security;
+-- A creator reads no model-call record (it holds the provider cost); no policy or grant for anon or
+-- authenticated.
+alter table public.credit_model_calls enable row level security;
 
 -- A creator reads their own entries' credits, by COLUMN grant: not the provider cost, not either rate
 -- (from which the margin could be worked out), not who in the team gave a refund, not the key. So a
@@ -226,8 +339,10 @@ grant select on public.credit_balances to authenticated;
 
 -- service_role, for server code that uses the Data API with a secret key: read and append only. No
 -- UPDATE, DELETE, TRUNCATE, REFERENCES or TRIGGER on the entries. On credit_accounts, what the insert
--- trigger needs when service_role writes an entry: INSERT (the first lock row) and UPDATE, which
--- Postgres requires for SELECT ... FOR UPDATE; an actual UPDATE is refused by the trigger above.
+-- trigger needs when service_role writes an entry: INSERT (the first lock row) and UPDATE (the trigger's
+-- raise of entry_count, and SELECT ... FOR UPDATE); any other UPDATE is refused by the trigger above.
+-- On credit_model_calls: record a call and settle it once (the trigger refuses any other change).
 grant select, insert on public.credit_entries to service_role;
 grant select on public.credit_balances to service_role;
 grant select, insert, update on public.credit_accounts to service_role;
+grant select, insert, update on public.credit_model_calls to service_role;

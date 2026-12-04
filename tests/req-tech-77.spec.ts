@@ -218,14 +218,14 @@ for (const defaults of ['legacy', 'current'] as const) {
           expect(code, `${role}: ${sql.slice(0, 30)}`).toBe('42501');
         }
       }
-      for (const table of ['credit_accounts']) {
+      for (const table of ['credit_accounts', 'credit_model_calls']) {
         for (const role of ['anon', 'authenticated']) {
           const code = await as(role, A.userId, async (c) => c.query(`select * from ${table}`).then(() => 'read', (e) => e.code));
           expect(code, `${role} reads ${table}`).toBe('42501');
         }
       }
       // The lock rows: no API role may change or remove one either.
-      for (const sql of [`update credit_accounts set created_at = now()`, `delete from credit_accounts`, `truncate credit_accounts`]) {
+      for (const sql of [`update credit_accounts set created_at = now()`, `update credit_accounts set entry_count = entry_count + 1`, `delete from credit_accounts`, `truncate credit_accounts`, `delete from credit_model_calls`, `truncate credit_model_calls`]) {
         const code = await as('service_role', null, async (c) => c.query(sql).then(() => 'done', (e) => e.code));
         expect(code, `service_role: ${sql}`).toBe('42501');
       }
@@ -240,7 +240,9 @@ for (const defaults of ['legacy', 'current'] as const) {
            from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'credits_private' order by 1`,
       );
       expect(rows).toEqual([
+        { proname: 'credit_accounts_guard_update', prosecdef: false, exec: false },
         { proname: 'credit_entries_guard_insert', prosecdef: false, exec: false },
+        { proname: 'credit_model_calls_guard', prosecdef: false, exec: false },
         { proname: 'refuse_change', prosecdef: false, exec: false },
       ]);
       for (const role of ['anon', 'authenticated', 'service_role']) {

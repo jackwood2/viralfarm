@@ -152,7 +152,7 @@ describe('REQ-TECH-70 the gateway measures and charges each call from the reply'
     expect(charger.alerts).toHaveLength(1);
   });
 
-  it('a client that disconnects mid-stream: the provider connection is dropped and the call stays unconfirmed', async () => {
+  it('a client that disconnects mid-stream: the provider\'s reply is still read to its end, measured and charged (REQ-PROD-58)', async () => {
     const events = sseEvents('claude-sonnet-5-5', wireUsage({ ...MIXED, output: 1 }), 400);
     let upstreamClosedEarly = false;
     up.handle(async (_req, res) => {
@@ -170,9 +170,26 @@ describe('REQ-TECH-70 the gateway measures and charges each call from the reply'
     expect(r.aborted).toBe(true);
     await gw.settled();
     await sleep(50);
-    expect(upstreamClosedEarly).toBe(true);
-    expect(only(charger).state).toBe('abandoned');
-    expect(charger.alerts).toHaveLength(1);
+    expect(upstreamClosedEarly).toBe(false);
+    expect(only(charger)).toMatchObject({ state: 'closed', confirmed: true, costUsdMicros: MIXED_COST });
+    expect(charger.balance('alice')).toBe(10_000_000 - MIXED_COST);
+    expect(charger.alerts).toEqual([]);
+  });
+
+  it('a client that disconnects before the reply\'s headers: the reply is read and charged all the same', async () => {
+    up.handle(async (req, res) => { await sleep(150); jsonReply(messageJson('claude-sonnet-5-5', wireUsage(MIXED)))(req, res); });
+    const token = gw.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
+    const http = await import('node:http');
+    const u = new URL(url);
+    const body = requestBody('claude-sonnet-5-5', false);
+    await new Promise<void>((resolve) => {
+      const req = http.request({ host: u.hostname, port: u.port, method: 'POST', path: '/v1/messages', headers: ['Host', u.host, ...ANTHROPIC_HEADERS(token), 'Content-Length', String(Buffer.byteLength(body))], agent: false });
+      req.on('error', () => resolve());
+      req.end(body, () => setTimeout(() => { req.destroy(); resolve(); }, 50));
+    });
+    await sleep(250);
+    await gw.settled();
+    expect(only(charger)).toMatchObject({ state: 'closed', costUsdMicros: MIXED_COST });
   });
 
   it('the provider unreachable: nothing deducted, the call unconfirmed with one alert, the client told', async () => {
@@ -199,33 +216,63 @@ describe('REQ-TECH-70 the gateway measures and charges each call from the reply'
     expect(charger.alerts).toEqual([]);
   });
 
-  it('server tool use in the usage makes the call unconfirmed instead of being ignored', async () => {
-    up.handle(jsonReply(messageJson('claude-sonnet-5-5', { ...wireUsage({ input: 100, output: 10 }), server_tool_use: { web_search_requests: 2 } })));
+  it('web searches are priced (evidence 1.4: $10 per 1,000) on top of the tokens; zero searches cost nothing; web fetches cost only their tokens', async () => {
     const token = gw.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
-    await send(url, { headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-sonnet-5-5', false) });
+    for (const stu of [{ web_search_requests: 2 }, { web_search_requests: 0 }, { web_search_requests: 0, web_fetch_requests: 3 }] as Record<string, number>[]) {
+      up.handle(jsonReply(messageJson('claude-sonnet-5-5', { ...wireUsage({ input: 100, output: 10 }), server_tool_use: stu })));
+      await send(url, { headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-sonnet-5-5', false) });
+    }
     await gw.settled();
-    const call = only(charger);
-    expect(call.state).toBe('abandoned');
-    expect(call.reason).toContain('server_tool_use');
-    // zero server tool use is not a charge
-    up.handle(jsonReply(messageJson('claude-sonnet-5-5', { ...wireUsage({ input: 100, output: 10 }), server_tool_use: { web_search_requests: 0 } })));
-    await send(url, { headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-sonnet-5-5', false) });
-    await gw.settled();
-    expect(charger.list().filter((c) => c.state === 'closed').map((c) => c.costUsdMicros)).toEqual([300]);
+    expect(charger.list().map((c) => [c.state, c.confirmed, c.costUsdMicros])).toEqual([['closed', true, 300 + 20_000], ['closed', true, 300], ['closed', true, 300]]);
+    expect(charger.list()[0].usage).toMatchObject({ webSearchRequests: 2 });
+    expect(charger.floors).toEqual([]);
   });
 
-  it('billing modifiers the table does not price (US-only inference, fast mode, priority tier) make the call unconfirmed', async () => {
+  it('US-only inference is priced exactly (evidence 1.3: every token kind at 1.1 times)', async () => {
+    up.handle(jsonReply(messageJson('claude-sonnet-5-5', { ...wireUsage(MIXED), inference_geo: 'us' })));
     const token = gw.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
-    for (const extra of [{ inference_geo: 'us' }, { speed: 'fast' }, { service_tier: 'priority' }]) {
+    await send(url, { headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-sonnet-5-5', false) });
+    await gw.settled();
+    // 17,500 x 1.1 = 19,250
+    expect(only(charger)).toMatchObject({ state: 'closed', confirmed: true, costUsdMicros: 19_250, usage: { inferenceGeo: 'us' } });
+  });
+
+  it('W1: usage the table cannot price exactly (fast mode, a priority tier, another geography, another server tool, an unknown count) is deducted at its standard floor, never zero, and raised', async () => {
+    const token = gw.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
+    const extras = [{ speed: 'fast' }, { service_tier: 'priority' }, { inference_geo: 'eu' }, { server_tool_use: { web_search_requests: 1, code_execution_requests: 1 } }, { thinking_output_tokens: 900 }];
+    for (const extra of extras) {
       up.handle(jsonReply(messageJson('claude-sonnet-5-5', { ...wireUsage({ input: 100, output: 10 }), ...extra })));
       await send(url, { headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-sonnet-5-5', false) });
     }
     await gw.settled();
-    expect(charger.list().map((c) => c.state)).toEqual(['abandoned', 'abandoned', 'abandoned']);
-    expect(charger.balance('alice')).toBe(10_000_000);
+    // the standard price of 100 in, 10 out is 300; the web search that WAS reported is priced too
+    expect(charger.list().map((c) => [c.state, c.confirmed, c.costUsdMicros])).toEqual([
+      ['closed', false, 300], ['closed', false, 300], ['closed', false, 300], ['closed', false, 10_300], ['closed', false, 300],
+    ]);
+    expect(charger.floors.map((f) => f.unpricedReason)).toEqual([
+      expect.stringContaining('speed'), expect.stringContaining('service_tier'), expect.stringContaining('inference_geo'),
+      expect.stringContaining('code_execution_requests'), expect.stringContaining('thinking_output_tokens'),
+    ]);
+    expect(charger.alerts).toEqual([]);
+    expect(charger.balance('alice')).toBe(10_000_000 - 4 * 300 - 10_300);
   });
 
-  it('cache writes without the 5-minute / 1-hour split, or a split that does not add up, are unconfirmed (no guessed rate)', async () => {
+  it('W1: a creator at 1 millionth whose call is priced only as a floor is stopped by the next check', async () => {
+    const c = new FakeCharger({ tiny: 1 });
+    const g = createGateway({ upstreamBaseUrl: up.url, providerApiKey: KEY, charger: c });
+    const gurl = (await g.listen(0, '127.0.0.1')).url;
+    up.handle(jsonReply(messageJson('claude-opus-5-5', { ...wireUsage({ input: 50_000, output: 8_000 }), speed: 'fast' })));
+    const token = g.issueRunCredential({ creatorId: 'tiny', projectId: 'p' });
+    const first = await send(gurl, { headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-opus-5-5', false) });
+    await g.settled();
+    const second = await send(gurl, { headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-opus-5-5', false) });
+    await g.close();
+    expect([first.status, second.status]).toEqual([200, 402]);
+    expect(c.balance('tiny')).toBe(1 - (50_000 * 4 + 8_000 * 20));
+    expect(c.floors).toHaveLength(1);
+  });
+
+  it('cache writes without the 5-minute / 1-hour split, or a split that does not add up, are deducted at a floor (the unsplit writes at the 5-minute rate) and raised', async () => {
     const token = gw.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
     const noSplit = { ...wireUsage({ input: 100, output: 10 }), cache_creation_input_tokens: 500, cache_creation: undefined };
     const badSplit = { ...wireUsage({ input: 100, output: 10, cache5m: 100 }), cache_creation_input_tokens: 500 };
@@ -234,7 +281,179 @@ describe('REQ-TECH-70 the gateway measures and charges each call from the reply'
       await send(url, { headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-sonnet-5-5', false) });
     }
     await gw.settled();
-    expect(charger.list().map((c) => c.state)).toEqual(['abandoned', 'abandoned']);
+    // 300 + 500 x 2.5 = 1,550
+    expect(charger.list().map((c) => [c.state, c.confirmed, c.costUsdMicros])).toEqual([['closed', false, 1_550], ['closed', false, 1_550]]);
+  });
+
+  it('a reply naming a model the table lacks (a dated id) is priced at the requested model, as a floor, and raised', async () => {
+    up.handle(jsonReply(messageJson('claude-sonnet-5-5-20261001', wireUsage({ input: 1000, output: 100 }))));
+    const token = gw.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
+    await send(url, { headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-sonnet-5-5', false) });
+    await gw.settled();
+    expect(only(charger)).toMatchObject({ state: 'closed', confirmed: false, costUsdMicros: 3000, usage: { model: 'claude-sonnet-5-5' } });
+    expect(charger.floors[0].unpricedReason).toContain('claude-sonnet-5-5-20261001');
+  });
+
+  it('the usage fields real replies carry (output_tokens_details, iterations: the probe\'s shapes) are priced exactly, with no warning', async () => {
+    const logs: string[] = [];
+    const g = createGateway({ upstreamBaseUrl: up.url, providerApiKey: KEY, charger, log: (e) => { if (e.level !== 'info') logs.push(e.event); } });
+    const gurl = (await g.listen(0, '127.0.0.1')).url;
+    // docs/research/agent-sdk-gateway-probe-2026-12-04.md, section 2 (the streamed message_delta of the default run)
+    const delta = { input_tokens: 414, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 4,
+      output_tokens_details: { thinking_tokens: 0 },
+      iterations: [{ input_tokens: 414, output_tokens: 4, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 0 }, type: 'message' }] };
+    const start = { input_tokens: 414, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 0 }, output_tokens: 4, service_tier: 'standard', inference_geo: 'global', speed: 'standard' };
+    const events = sseEvents('claude-haiku-5-5', start as never, 4);
+    const i = events.findIndex((e) => e.startsWith('event: message_delta'));
+    events[i] = `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: delta })}\n\n`;
+    up.handle(sseReply(events.map((e) => Buffer.from(e))));
+    const token = g.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
+    await send(gurl, { headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-haiku-5-5', true) });
+    // the non-streamed shape (section 2)
+    up.handle(jsonReply(messageJson('claude-haiku-5-5', { input_tokens: 38, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 0 }, output_tokens: 4, output_tokens_details: { thinking_tokens: 0 }, service_tier: 'standard', inference_geo: 'global', speed: 'standard' })));
+    await send(gurl, { headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-haiku-5-5', false) });
+    await g.settled();
+    await g.close();
+    // Haiku 5.5: 414 x 0.1 + 4 x 0.5 = 43.4 -> 44; 38 x 0.1 + 4 x 0.5 = 5.8 -> 6 (the probe's gateway figure for the turn was 44)
+    expect(charger.list().map((c) => [c.state, c.confirmed, c.costUsdMicros])).toEqual([['closed', true, 44], ['closed', true, 6]]);
+    expect(logs).toEqual([]);
+  });
+
+  it('iterations or output_tokens_details that report more than the totals are deducted at the totals and raised', async () => {
+    const token = gw.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
+    const base = wireUsage({ input: 100, output: 10 });
+    for (const extra of [
+      { iterations: [{ input_tokens: 100, output_tokens: 10, type: 'message' }, { input_tokens: 50, output_tokens: 5, type: 'advisor_message' }] },
+      { output_tokens_details: { thinking_tokens: 11 } },
+      { iterations: 'many' },
+    ]) {
+      up.handle(jsonReply(messageJson('claude-sonnet-5-5', { ...base, ...extra })));
+      await send(url, { headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-sonnet-5-5', false) });
+    }
+    await gw.settled();
+    expect(charger.list().map((c) => [c.state, c.confirmed, c.costUsdMicros])).toEqual([['closed', false, 300], ['closed', false, 300], ['closed', false, 300]]);
+  });
+
+  it('W1: a request asking for something the gateway cannot price is refused before anything is recorded or forwarded: 400, x-should-retry false', async () => {
+    const token = gw.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
+    const req = (extra: Record<string, unknown>) => JSON.stringify({ model: 'claude-opus-5-5', max_tokens: 100, messages: [{ role: 'user', content: 'go' }], ...extra });
+    const refused = [
+      { speed: 'fast' }, { speed: 'turbo' }, { service_tier: 'auto' }, { service_tier: 'priority' }, { inference_geo: 'eu' },
+      { tools: [{ type: 'code_execution_20250825', name: 'code_execution' }] },
+      { tools: [{ name: 'mine', input_schema: { type: 'object' } }, { type: 'tool_search_tool_regex_20251119', name: 'tool_search' }] },
+      { tools: [{ type: 'some_new_server_tool_20270101', name: 'x' }] },
+      { tools: [{ type: 7, name: 'x' }] },
+      { mcp_servers: [{ type: 'url', url: 'https://example.invalid', name: 'x' }] },
+    ];
+    for (const extra of refused) {
+      const r = await send(url, { headers: ANTHROPIC_HEADERS(token), body: req(extra) });
+      expect(r.status, JSON.stringify(extra)).toBe(400);
+      expect(r.headers['x-should-retry']).toBe('false');
+      expect(JSON.parse(r.body.toString())).toMatchObject({ type: 'error', error: { type: 'invalid_request_error', message: expect.stringContaining('cannot price') } });
+    }
+    expect(up.requests).toHaveLength(0);
+    expect(charger.list()).toHaveLength(0);
+    expect(charger.canSpendAsked).toEqual([]);
+    // what IS priced is forwarded and charged
+    up.handle(jsonReply(messageJson('claude-opus-5-5', wireUsage({ input: 100, output: 10 }))));
+    const allowed = [
+      { speed: 'standard' }, { speed: null }, { service_tier: 'standard_only' }, { inference_geo: 'global' }, { inference_geo: 'us' }, { mcp_servers: [] },
+      { tools: [{ name: 'mine', input_schema: { type: 'object' } }, { type: 'custom', name: 'c', input_schema: { type: 'object' } }, { type: 'bash_20250124', name: 'bash' }, { type: 'text_editor_20250728', name: 'str_replace_based_edit_tool' }] },
+      { tools: [{ type: 'web_search_20250305', name: 'web_search' }, { type: 'web_fetch_20250910', name: 'web_fetch' }] },
+    ];
+    for (const extra of allowed) {
+      const r = await send(url, { headers: ANTHROPIC_HEADERS(token), body: req(extra) });
+      expect(r.status, JSON.stringify(extra)).toBe(200);
+    }
+    await gw.settled();
+    expect(up.requests).toHaveLength(allowed.length);
+    expect(charger.list().every((c) => c.state === 'closed')).toBe(true);
+  });
+
+  it('W2: a closeCall that keeps failing is retried a bounded number of times, then the call is abandoned with the measured cost and usage in a field', async () => {
+    const logs: { event: string; costUsdMicros?: number }[] = [];
+    const c = new FakeCharger({ alice: 10_000_000 });
+    let tries = 0;
+    c.closeCall = async () => { tries++; throw new Error('database unreachable'); };
+    const g = createGateway({ upstreamBaseUrl: up.url, providerApiKey: KEY, charger: c, closeRetryDelaysMs: [5, 5, 5], log: (e) => logs.push(e) });
+    const gurl = (await g.listen(0, '127.0.0.1')).url;
+    up.handle(jsonReply(messageJson('claude-sonnet-5-5', wireUsage(MIXED))));
+    const token = g.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
+    const r = await send(gurl, { headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-sonnet-5-5', false) });
+    await g.settled();
+    await g.close();
+    expect(r.status).toBe(200);
+    expect(tries).toBe(4);
+    expect(c.list()[0].state).toBe('abandoned');
+    expect(c.alerts).toHaveLength(1);
+    expect(c.alerts[0].measured).toMatchObject({ costUsdMicros: MIXED_COST, confirmed: true, usage: { inputTokens: 1000, outputTokens: 400 } });
+    expect(logs.filter((l) => l.event === 'call.close_failed')).toHaveLength(4);
+    expect(logs.some((l) => l.event === 'call.close_gave_up' && l.costUsdMicros === MIXED_COST)).toBe(true);
+  });
+
+  it('W3: hostile usage (deep nesting, huge numbers, strings, negatives, many values) never throws out of the meter: each call ends in exactly one of close or abandon', async () => {
+    const unhandled: unknown[] = [];
+    const onU = (e: unknown) => unhandled.push(e);
+    process.on('unhandledRejection', onU);
+    try {
+      const deep = (n: number, leaf: string) => '{"a":'.repeat(n) + leaf + '}'.repeat(n);
+      const usages = [
+        `{"input_tokens":10,"output_tokens":1,"iterations":[${deep(50_000, '1')}]}`,
+        `{"input_tokens":10,"output_tokens":1,"cache_creation":${deep(100_000, '0')}}`,
+        `{"input_tokens":10,"output_tokens":1,"x":${'['.repeat(100_000)}${']'.repeat(100_000)}}`,
+        `{"input_tokens":1e308,"output_tokens":1}`,
+        `{"input_tokens":"10","output_tokens":1}`,
+        `{"input_tokens":-10,"output_tokens":1}`,
+        `{"input_tokens":10,"output_tokens":1,"cache_read_input_tokens":-5,"output_tokens_details":{"thinking_tokens":"x"}}`,
+        `{"input_tokens":10,"output_tokens":1,"many":[${Array.from({ length: 20_000 }, () => '0').join(',')}]}`,
+        `{"input_tokens":10,"output_tokens":1,"server_tool_use":{"web_search_requests":1e300}}`,
+      ];
+      const token = gw.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
+      for (const u of usages) {
+        up.handle((_req, res) => { res.writeHead(200, ['content-type', 'application/json']); res.end(`{"model":"claude-sonnet-5-5","content":[],"usage":${u}}`); });
+        const r = await send(url, { headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-sonnet-5-5', false) });
+        expect(r.status).toBe(200);
+      }
+      await gw.settled();
+      await sleep(20);
+      const states = charger.list().map((c) => c.state);
+      expect(states).toHaveLength(usages.length);
+      expect(states.every((s) => s === 'closed' || s === 'abandoned')).toBe(true);
+      // unreadable shapes and unreadable input/output are abandoned; a readable floor is closed at its floor
+      expect(states).toEqual(['abandoned', 'abandoned', 'abandoned', 'abandoned', 'abandoned', 'abandoned', 'closed', 'abandoned', 'closed']);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onU);
+    }
+  });
+
+  it('a provider that stalls is given up on after providerStallMs, and one that trickles past providerMaxMs too: the call is abandoned, the client told', async () => {
+    const c = new FakeCharger({ alice: 10_000_000 });
+    const g = createGateway({ upstreamBaseUrl: up.url, providerApiKey: KEY, charger: c, providerStallMs: 200, providerMaxMs: 600 });
+    const gurl = (await g.listen(0, '127.0.0.1')).url;
+    const token = g.issueRunCredential({ creatorId: 'alice', projectId: 'p' });
+    // never answers
+    up.handle(() => { /* silent */ });
+    const t0 = Date.now();
+    const a = await send(gurl, { headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-sonnet-5-5', false) });
+    expect(a.status).toBe(502);
+    expect(Date.now() - t0).toBeLessThan(2_000);
+    // headers, then a ping every 50 ms for ever: never stalled, but past the total deadline
+    up.handle(async (_req, res) => {
+      res.writeHead(200, ['content-type', 'text/event-stream']);
+      while (!res.destroyed) { res.write('event: ping\ndata: {"type":"ping"}\n\n'); await sleep(50); }
+    });
+    const b = await send(gurl, { headers: ANTHROPIC_HEADERS(token), body: requestBody('claude-sonnet-5-5', true) });
+    expect(b.aborted).toBe(true);
+    await g.settled();
+    await g.close();
+    expect(c.list().map((x) => x.state)).toEqual(['abandoned', 'abandoned']);
+    expect(c.alerts.map((x) => x.reason)).toEqual([expect.stringContaining('sent nothing for 200 ms'), expect.stringContaining('did not end within 600 ms')]);
+  });
+
+  it('a deadline that is not a whole number of milliseconds, at least 1, is refused when the gateway is made', () => {
+    expect(() => createGateway({ upstreamBaseUrl: up.url, providerApiKey: KEY, charger, providerStallMs: 0 })).toThrow();
+    expect(() => createGateway({ upstreamBaseUrl: up.url, providerApiKey: KEY, charger, providerMaxMs: 1.5 })).toThrow();
   });
 
   it('a model not in the price table is refused before anything is recorded or forwarded', async () => {

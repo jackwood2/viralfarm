@@ -21,8 +21,8 @@ import type { AddressInfo, Socket } from 'node:net';
 import { loadPriceTable, type PriceEntry } from '../agent/prices';
 import { ReplyMeter, type Measured } from './meter';
 import { defaultCreditRefusal, gatewayError } from './refusal';
-import { costUsdMicros, isPricedModel, ZERO_USAGE } from './usage';
-import type { Charger, CreditRefusal, GatewayLogEntry, GatewayOptions, ReportedUsage } from './types';
+import { isPricedModel, priceReading, unpriceableRequest, ZERO_USAGE } from './usage';
+import type { Charger, CloseCall, CreditRefusal, GatewayLogEntry, GatewayOptions, MeasuredCall, ReportedUsage } from './types';
 
 const MESSAGES = '/v1/messages';
 const COUNT_TOKENS = '/v1/messages/count_tokens';
@@ -33,8 +33,31 @@ const DROP_FROM_REPLY = new Set(HOP_BY_HOP);
 
 const TOKEN_PREFIX = 'vfrun_';
 const MiB = 1024 * 1024;
+/** The SDK's reachability check (docs/research/agent-sdk-gateway-probe-2026-12-04.md, 1a): answered quietly. */
+const HELLO = '/api/hello';
 
-interface Run { creatorId: string; projectId: string }
+interface Run { creatorId: string; projectId: string; runId: string }
+interface Call { callId: string; run: Run; model: string; started: number }
+
+/**
+ * Variables kept from the `base` environment given to agentEnvironment: what a process needs to run, nothing that
+ * routes model traffic or carries a credential. Everything else must be passed explicitly (`extra`).
+ */
+const ENV_ALLOWED = new Set(['PATH', 'HOME', 'LANG', 'LANGUAGE', 'TZ', 'TMPDIR', 'TMP', 'TEMP', 'USER', 'LOGNAME', 'SHELL', 'TERM']);
+const envAllowed = (k: string) => ENV_ALLOWED.has(k) || /^LC_[A-Z_]+$/.test(k);
+/**
+ * Never passed to the agent, even explicitly: another route for model traffic or another credential the SDK or its
+ * CLI could use instead of the gateway (docs/evidence/agent-sdk.md section 4: ANTHROPIC_BASE_URL, ANTHROPIC_API_KEY,
+ * ANTHROPIC_AUTH_TOKEN, ANTHROPIC_CUSTOM_HEADERS; and the cloud providers' routes, proxies and TLS overrides).
+ */
+const ENV_FORBIDDEN = [
+  /^ANTHROPIC_/i, /^CLAUDE_CODE_USE_/i, /^CLAUDE_CODE_SKIP_.*AUTH/i, /^CLAUDE_CODE_OAUTH/i, /^CLAUDE_CODE_API_KEY/i,
+  /^CLAUDE_CODE_CLIENT_(CERT|KEY)/i, /^AWS_/i, /^GOOGLE_/i, /^GCLOUD_/i, /^CLOUDSDK_/i, /^AZURE_/i, /^VERTEX_/i,
+  /^(HTTP|HTTPS|ALL|NO|FTP)_PROXY$/i, /^NODE_TLS_/i, /^NODE_EXTRA_CA_CERTS$/i, /^SSL_CERT_/i, /^NODE_OPTIONS$/i,
+];
+const envForbidden = (k: string) => ENV_FORBIDDEN.some((r) => r.test(k));
+/** Set on every agent environment, and not overridable (the probe, section 7 and "What this means"). */
+const ENV_FORCED = { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' } as const;
 
 const hashToken = (t: string) => createHash('sha256').update(t).digest('hex');
 const clip = (s: string | undefined | null, n = 200) => (s == null ? null : s.slice(0, n));
@@ -61,16 +84,26 @@ export interface Gateway {
   /** Starts listening. Returns the address to give the agent as ANTHROPIC_BASE_URL. */
   listen(port?: number, host?: string): Promise<{ url: string; port: number }>;
   close(): Promise<void>;
-  /** A fresh, unguessable credential for one run of the agent, tied to its creator and project (REQ-TECH-73). */
-  issueRunCredential(run: { creatorId: string; projectId: string }): string;
+  /**
+   * A fresh, unguessable credential for one run of the agent, tied to its creator and project (REQ-TECH-73). `runId`
+   * names the run in the call records (default: a fresh UUID).
+   */
+  issueRunCredential(run: { creatorId: string; projectId: string; runId?: string }): string;
   /** Revokes a run's credential; later requests with it are refused. Harmless if already ended. */
   endRun(token: string): void;
   /**
-   * The environment for the agent's process: `base` without the provider's key (and without any variable holding
-   * it), ANTHROPIC_BASE_URL set to the gateway and ANTHROPIC_API_KEY set to the run credential (REQ-TECH-69;
-   * docs/evidence/agent-sdk.md section 4). Pass it as the SDK's `options.env`, which replaces the environment.
+   * The whole environment for the agent's process (REQ-TECH-69; docs/evidence/agent-sdk.md section 4). Pass it as the
+   * SDK's `options.env`, which replaces the environment. Built from an allow-list, not from `base` less a few names:
+   *   - from `base` (usually process.env), only PATH, HOME, LANG, LANGUAGE, LC_*, TZ, TMPDIR, TMP, TEMP, USER,
+   *     LOGNAME, SHELL, TERM;
+   *   - `extra`, what the caller passes on purpose (CLAUDE_CONFIG_DIR, say). A name that is another route or
+   *     credential (ANTHROPIC_*, CLAUDE_CODE_USE_*, AWS_*, GOOGLE_*, proxies, TLS overrides, NODE_OPTIONS: see
+   *     ENV_FORBIDDEN) throws, as does any value holding the provider's key;
+   *   - then ANTHROPIC_BASE_URL (the gateway), ANTHROPIC_API_KEY (the run credential),
+   *     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 and CLAUDE_CODE_DISABLE_AUTO_MEMORY=1, which nothing overrides.
+   * A `base` value holding the provider's key is dropped.
    */
-  agentEnvironment(token: string, base?: Record<string, string | undefined>): Record<string, string>;
+  agentEnvironment(token: string, base?: Record<string, string | undefined>, extra?: Record<string, string | undefined>): Record<string, string>;
   /** Resolves when every request received so far has been answered and its call closed or abandoned. */
   settled(): Promise<void>;
   /** The request handler, for mounting in another server. */
@@ -91,7 +124,12 @@ class ModelGateway implements Gateway {
   readonly #maxRequest: number;
   readonly #maxReplyCopy: number;
   readonly #publicUrl: string | undefined;
+  readonly #stallMs: number;
+  readonly #maxMs: number;
+  readonly #closeDelays: number[];
   readonly #runs = new Map<string, Run>();
+  /** Every forward still running, by the function that ends it (close() ends them all). */
+  readonly #forwards = new Set<(reason: string) => void>();
   readonly #inflight = new Set<Promise<void>>();
   readonly #sockets = new Set<Socket>();
   readonly #agent: http.Agent;
@@ -113,6 +151,14 @@ class ModelGateway implements Gateway {
     this.#maxRequest = o.maxRequestBytes ?? 64 * MiB;
     this.#maxReplyCopy = o.maxReplyCopyBytes ?? 64 * MiB;
     this.#publicUrl = o.publicUrl;
+    const ms = (v: number | undefined, d: number, what: string) => {
+      if (v === undefined) return d;
+      if (!Number.isSafeInteger(v) || v < 1) throw new Error(`gateway: ${what} must be a whole number of milliseconds, at least 1`);
+      return v;
+    };
+    this.#stallMs = ms(o.providerStallMs, 10 * 60_000, 'providerStallMs');
+    this.#maxMs = ms(o.providerMaxMs, 60 * 60_000, 'providerMaxMs');
+    this.#closeDelays = (o.closeRetryDelaysMs ?? [100, 500, 2000]).map((d) => ms(d, 0, 'closeRetryDelaysMs'));
     this.#agent = up.protocol === 'https:' ? new https.Agent({ keepAlive: true }) : new http.Agent({ keepAlive: true });
     this.handler = (req, res) => this.#track(this.#handle(req, res));
   }
@@ -143,6 +189,8 @@ class ModelGateway implements Gateway {
       for (const sock of this.#sockets) sock.destroy();
       await closed;
     }
+    // A forward that goes on after its client left (it reads the reply to its end) would keep close() waiting.
+    for (const end of [...this.#forwards]) end('the gateway was shut down before the reply ended');
     await this.settled();
     this.#agent.destroy();
   }
@@ -161,11 +209,12 @@ class ModelGateway implements Gateway {
   // Run credentials (REQ-TECH-73)
   // -------------------------------------------------------------------------------------------
 
-  issueRunCredential(run: { creatorId: string; projectId: string }): string {
+  issueRunCredential(run: { creatorId: string; projectId: string; runId?: string }): string {
     if (typeof run?.creatorId !== 'string' || run.creatorId === '') throw new Error('gateway: a run needs a creatorId');
     if (typeof run?.projectId !== 'string' || run.projectId === '') throw new Error('gateway: a run needs a projectId');
+    if (run.runId !== undefined && (typeof run.runId !== 'string' || run.runId === '' || run.runId.length > 200)) throw new Error('gateway: a runId must be a non-empty string of at most 200 characters');
     const token = TOKEN_PREFIX + randomBytes(32).toString('base64url');
-    this.#runs.set(hashToken(token), { creatorId: run.creatorId, projectId: run.projectId });
+    this.#runs.set(hashToken(token), { creatorId: run.creatorId, projectId: run.projectId, runId: run.runId ?? randomUUID() });
     return token;
   }
 
@@ -193,17 +242,23 @@ class ModelGateway implements Gateway {
     return this.#runOf(presented[0]);
   }
 
-  agentEnvironment(token: string, base: Record<string, string | undefined> = {}): Record<string, string> {
+  agentEnvironment(token: string, base: Record<string, string | undefined> = {}, extra: Record<string, string | undefined> = {}): Record<string, string> {
     if (!this.#runOf(token)) throw new Error('gateway: not a live run credential');
     const url = this.#publicUrl ?? this.#url;
     if (!url) throw new Error('gateway: not listening and no publicUrl given');
     const env: Record<string, string> = {};
     for (const [k, v] of Object.entries(base)) {
-      if (v === undefined) continue;
-      if (k === 'ANTHROPIC_API_KEY' || k === 'ANTHROPIC_AUTH_TOKEN' || k === 'ANTHROPIC_BASE_URL') continue;
-      if (v.includes(this.#key)) continue;
+      if (v === undefined || !envAllowed(k) || envForbidden(k) || v.includes(this.#key)) continue;
       env[k] = v;
     }
+    for (const [k, v] of Object.entries(extra)) {
+      if (v === undefined) continue;
+      if (envForbidden(k) || k in ENV_FORCED) throw new Error(`gateway: ${k} cannot be given to the agent: it is another route or credential for model calls, or set by the gateway`);
+      if (typeof v !== 'string') throw new Error(`gateway: ${k} must be a string`);
+      if (v.includes(this.#key)) throw new Error(`gateway: ${k} holds the provider's key`);
+      env[k] = v;
+    }
+    Object.assign(env, ENV_FORCED);
     env.ANTHROPIC_BASE_URL = url;
     env.ANTHROPIC_API_KEY = token;
     return env;
@@ -221,6 +276,10 @@ class ModelGateway implements Gateway {
   }
 
   async #handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    // Whether the client has gone: the connection closed before the reply was finished.
+    const client = { gone: false };
+    res.once('close', () => { if (!res.writableFinished) client.gone = true; });
+
     let pathname: string;
     let search: string;
     try {
@@ -230,6 +289,14 @@ class ModelGateway implements Gateway {
     } catch {
       req.resume();
       return this.#reply(res, gatewayError(400, 'invalid_request_error', 'malformed request target', false));
+    }
+
+    // The SDK's reachability check carries no credential (the probe, 1a). Answered quietly; nothing forwarded.
+    if (pathname === HELLO && (req.method === 'HEAD' || req.method === 'GET')) {
+      req.resume();
+      res.writeHead(200, { 'content-length': '0' });
+      res.end();
+      return;
     }
 
     const run = this.#authenticate(req.rawHeaders);
@@ -253,17 +320,27 @@ class ModelGateway implements Gateway {
 
     if (pathname === COUNT_TOKENS) {
       this.#log({ level: 'info', event: 'count_tokens.forwarded', creatorId: run.creatorId, projectId: run.projectId });
-      return this.#forward(req, res, pathname + search, body, null);
+      return this.#forward(req, res, client, pathname + search, body, null);
     }
 
-    let model: unknown;
-    try { model = (JSON.parse(body.toString('utf8')) as { model?: unknown })?.model; } catch { model = undefined; }
-    if (typeof model !== 'string' || model === '') {
+    let parsed: unknown;
+    try { parsed = JSON.parse(body.toString('utf8')); } catch { parsed = undefined; }
+    const model = isObj(parsed) ? parsed.model : undefined;
+    if (!isObj(parsed) || typeof model !== 'string' || model === '') {
       return this.#reply(res, gatewayError(400, 'invalid_request_error', 'the request body must be a JSON object with a model', false));
     }
     if (!isPricedModel(model, this.#prices)) {
       this.#log({ level: 'warn', event: 'request.refused', creatorId: run.creatorId, projectId: run.projectId, model: clip(model, 100)!, status: 400, reason: 'model not in the price table' });
-      return this.#reply(res, gatewayError(400, 'invalid_request_error', `model ${JSON.stringify(model.slice(0, 100))} has no price, so a call to it cannot be charged`, false));
+      return this.#reply(res, gatewayError(400, 'invalid_request_error', `model ${JSON.stringify(model.slice(0, 100))} has no price, so a call to it cannot be charged; nothing was forwarded`, false));
+    }
+    // W1: a request that asks for something the gateway cannot price is never forwarded. A 400 with x-should-retry:
+    // false, as for an unpriced model: such a request comes only from a misconfiguration of ours, never from a creator,
+    // so it must surface as a fault (the SDK re-sends a 400 up to five times with fewer betas, each refused here at no
+    // cost), not as a 402, which the host reads as "out of credits" and turns into a pause asking the creator to pay.
+    const unpriceable = unpriceableRequest(parsed);
+    if (unpriceable) {
+      this.#log({ level: 'warn', event: 'request.refused', creatorId: run.creatorId, projectId: run.projectId, model: clip(model, 100)!, status: 400, reason: unpriceable });
+      return this.#reply(res, gatewayError(400, 'invalid_request_error', `the request asks for something the gateway cannot price: ${unpriceable}; nothing was forwarded or charged`, false));
     }
 
     let allowed: boolean;
@@ -275,18 +352,28 @@ class ModelGateway implements Gateway {
       this.#log({ level: 'info', event: 'request.refused', creatorId: run.creatorId, projectId: run.projectId, model, reason: 'credit balance exhausted' });
       return this.#reply(res, this.#refusal());
     }
+    // A client that left while the balance was read: nothing is recorded or forwarded, so nothing is billed.
+    if (client.gone) {
+      this.#log({ level: 'info', event: 'request.dropped', creatorId: run.creatorId, projectId: run.projectId, model, reason: 'the client disconnected before the request was forwarded' });
+      return;
+    }
 
     const callId = randomUUID();
-    try { await this.#charger.openCall({ callId, creatorId: run.creatorId, projectId: run.projectId, model }); } catch (e) {
+    try { await this.#charger.openCall({ callId, creatorId: run.creatorId, projectId: run.projectId, runId: run.runId, model }); } catch (e) {
       this.#log({ level: 'error', event: 'call.open_failed', callId, creatorId: run.creatorId, projectId: run.projectId, model, reason: errText(e) });
       return this.#reply(res, gatewayError(503, 'api_error', 'the call could not be recorded', null));
+    }
+    const call: Call = { callId, run, model, started: Date.now() };
+    if (client.gone) {
+      // Recorded but never forwarded: settled at nothing.
+      return this.#close(call, { callId, costUsdMicros: 0, usage: ZERO_USAGE(model), providerRequestId: null, confirmed: true }, 0);
     }
     this.#log({
       level: 'info', event: 'call.opened', callId, creatorId: run.creatorId, projectId: run.projectId, model,
       clientSessionId: clip(rawGet(req.rawHeaders, 'x-claude-code-session-id')[0]),
       clientAgentId: clip(rawGet(req.rawHeaders, 'x-claude-code-agent-id')[0]),
     });
-    return this.#forward(req, res, pathname + search, body, { callId, run, model, started: Date.now() });
+    return this.#forward(req, res, client, pathname + search, body, call);
   }
 
   #readBody(req: http.IncomingMessage): Promise<Buffer | 'too-large' | 'aborted'> {
@@ -310,9 +397,13 @@ class ModelGateway implements Gateway {
   /**
    * Forwards the request and passes the reply on as it arrives. With a call (a /v1/messages request), measures a
    * copy and closes or abandons the call; resolves only once that is done.
+   *
+   * If the client leaves mid-reply, the provider's reply is still read to its end (REQ-PROD-58: the provider bills
+   * the call whether or not the agent is still listening), measured and charged; only a count_tokens request is cut.
+   * The provider is given up on, and the call abandoned, if it sends nothing for providerStallMs, if the reply has
+   * not ended within providerMaxMs, or if the gateway is closed.
    */
-  #forward(req: http.IncomingMessage, res: http.ServerResponse, pathAndQuery: string, body: Buffer,
-    call: { callId: string; run: Run; model: string; started: number } | null): Promise<void> {
+  #forward(req: http.IncomingMessage, res: http.ServerResponse, client: { gone: boolean }, pathAndQuery: string, body: Buffer, call: Call | null): Promise<void> {
     const up = this.#upstream;
     const headers = ['Host', up.host, ...filterRaw(req.rawHeaders, DROP_FROM_REQUEST), 'x-api-key', this.#key, 'accept-encoding', 'identity', 'content-length', String(body.length)];
     const basePath = up.pathname.replace(/\/+$/, '');
@@ -323,98 +414,182 @@ class ModelGateway implements Gateway {
       let meter: ReplyMeter | null = null;
       let status = 0;
       let requestId: string | null = null;
+      let upRes: http.IncomingMessage | null = null;
+      let upEnded = false;
+      let stallTimer: NodeJS.Timeout | undefined;
+      const clientGone = () => client.gone || res.destroyed;
 
+      const stop = (reason: string) => cut(reason);
+      const done = () => { clearTimeout(stallTimer); clearTimeout(maxTimer); this.#forwards.delete(stop); };
+
+      // The reply could not be read to its end: stop reading, tell the client if it is still there, abandon the call.
       const cut = (reason: string) => {
         if (ended) return;
         ended = true;
+        done();
         meter?.discard();
         upReq.destroy();
-        if (!res.headersSent) this.#reply(res, gatewayError(502, 'api_error', 'the model provider could not be reached', null));
-        else res.destroy();
+        if (!clientGone()) {
+          if (!res.headersSent) this.#reply(res, gatewayError(502, 'api_error', 'the model provider could not be reached', null));
+          else res.destroy();
+        }
         if (!call) return resolve();
         void this.#abandon(call, reason).finally(resolve);
       };
 
+      // The reply was read to its end: measure it and settle the call. #settle never rejects (W3).
       const complete = () => {
         if (ended) return;
         ended = true;
+        done();
         if (!call || !meter) return resolve();
-        void meter.finish().then((m) => this.#settle(call, status, requestId, m)).finally(resolve);
+        const m = meter;
+        void m.finish().then((measured) => this.#settle(call, status, requestId, measured)).finally(resolve);
       };
+
+      const armStall = () => {
+        clearTimeout(stallTimer);
+        stallTimer = setTimeout(() => cut(`the provider sent nothing for ${this.#stallMs} ms`), this.#stallMs);
+      };
+      const maxTimer = setTimeout(() => cut(`the reply did not end within ${this.#maxMs} ms`), this.#maxMs);
+      this.#forwards.add(stop);
 
       const upReq = mod.request({
         protocol: up.protocol, hostname: up.hostname.replace(/^\[|\]$/g, ''), port: up.port || undefined,
         method: 'POST', path: basePath + pathAndQuery, headers, agent: this.#agent,
       });
+      armStall();
 
-      upReq.on('response', (upRes) => {
-        status = upRes.statusCode ?? 0;
-        requestId = rawGet(upRes.rawHeaders, 'request-id')[0] ?? null;
+      upReq.on('response', (r) => {
+        upRes = r;
+        armStall();
+        status = r.statusCode ?? 0;
+        requestId = rawGet(r.rawHeaders, 'request-id')[0] ?? null;
         if (call) {
-          const ctype = rawGet(upRes.rawHeaders, 'content-type')[0] ?? '';
-          meter = new ReplyMeter({ sse: /^text\/event-stream\b/i.test(ctype.trim()), contentEncoding: rawGet(upRes.rawHeaders, 'content-encoding').join(','), maxCopyBytes: this.#maxReplyCopy });
+          const ctype = rawGet(r.rawHeaders, 'content-type')[0] ?? '';
+          meter = new ReplyMeter({ sse: /^text\/event-stream\b/i.test(ctype.trim()), contentEncoding: rawGet(r.rawHeaders, 'content-encoding').join(','), maxCopyBytes: this.#maxReplyCopy });
         }
-        if (res.destroyed) return cut('the client disconnected before the reply was read to its end');
-        res.sendDate = false;
-        res.writeHead(status, upRes.statusMessage, filterRaw(upRes.rawHeaders, DROP_FROM_REPLY));
-        res.flushHeaders();
-        upRes.on('data', (chunk: Buffer) => {
+        if (clientGone()) {
+          if (!call) return cut('the client disconnected before the reply was read to its end');
+        } else {
+          res.sendDate = false;
+          res.writeHead(status, r.statusMessage, filterRaw(r.rawHeaders, DROP_FROM_REPLY));
+          res.flushHeaders();
+        }
+        r.on('data', (chunk: Buffer) => {
           if (ended) return;
+          armStall();
           meter?.push(chunk);
+          if (clientGone()) return;
           if (!res.write(chunk)) {
-            upRes.pause();
-            res.once('drain', () => upRes.resume());
+            r.pause();
+            res.once('drain', () => r.resume());
           }
         });
-        upRes.on('end', () => {
+        r.on('end', () => {
           if (ended) return;
-          res.end(() => complete());
+          upEnded = true;
+          if (clientGone()) complete();
+          else res.end(() => complete());
         });
-        upRes.on('error', () => {});
-        upRes.on('close', () => { if (!upRes.complete) cut('the provider connection dropped before the reply ended'); });
+        r.on('error', () => {});
+        r.on('close', () => { if (!r.complete) cut('the provider connection dropped before the reply ended'); });
       });
-      upReq.on('error', (e) => cut(res.headersSent ? 'the provider connection failed mid-reply' : `the provider could not be reached (${(e as NodeJS.ErrnoException).code ?? 'error'})`));
-      res.on('close', () => { if (!res.writableFinished) cut('the client disconnected before the reply was read to its end'); });
+      upReq.on('error', (e) => cut(upRes ? 'the provider connection failed mid-reply' : `the provider could not be reached (${(e as NodeJS.ErrnoException).code ?? 'error'})`));
+      res.on('close', () => {
+        if (res.writableFinished || ended) return;
+        client.gone = true;
+        if (!call) return cut('the client disconnected before the reply was read to its end');
+        this.#log({ level: 'info', event: 'call.client_gone', callId: call.callId, creatorId: call.run.creatorId, projectId: call.run.projectId, reason: 'the client disconnected; the reply is read to its end and charged' });
+        if (upEnded) complete();
+        else upRes?.resume();
+      });
       upReq.end(body);
     });
   }
 
-  async #settle(call: { callId: string; run: Run; model: string; started: number }, status: number, providerRequestId: string | null, m: Measured) {
+  /** Settles a call from its measured reply: exactly one of #close or #abandon. Never rejects. */
+  async #settle(call: Call, status: number, providerRequestId: string | null, m: Measured): Promise<void> {
+    let d: { close: CloseCall } | { abandon: string };
+    try { d = this.#decide(call, status, providerRequestId, m); } catch (e) {
+      d = { abandon: `the reply could not be measured (${errText(e)})` };
+    }
+    if ('close' in d) return this.#close(call, d.close, status);
+    return this.#abandon(call, d.abandon);
+  }
+
+  #decide(call: Call, status: number, providerRequestId: string | null, m: Measured): { close: CloseCall } | { abandon: string } {
     const ok = status >= 200 && status < 300;
     const ids = { callId: call.callId, creatorId: call.run.creatorId, projectId: call.run.projectId, status, providerRequestId };
-    if (m.kind === 'usage') {
-      if (m.unknownFields.length) this.#log({ level: 'warn', event: 'usage.unknown_fields', ...ids, reason: `fields not priced: ${m.unknownFields.join(', ').slice(0, 200)}` });
-      if (m.usage.model !== call.model) this.#log({ level: 'warn', event: 'usage.model_differs', ...ids, model: clip(m.usage.model, 100)!, reason: `requested ${call.model}; priced as the reply's model` });
-      const c = costUsdMicros(m.usage, this.#prices);
-      if (!c.ok) return this.#abandon(call, `${c.reason}; reported usage ${usageSummary(m.usage)}`);
-      return this.#close(call, c.costUsdMicros, m.usage, providerRequestId, status);
+    if (m.kind === 'usage' || (m.kind === 'rejected' && m.floor)) {
+      const exact = m.kind === 'usage';
+      const usage = m.kind === 'usage' ? m.usage : m.floor!.usage;
+      if (m.kind === 'rejected' && m.floor!.unknownFields.length) {
+        this.#log({ level: 'warn', event: 'usage.unknown_fields', ...ids, reason: `fields not priced: ${m.floor!.unknownFields.join(', ').slice(0, 200)}` });
+      }
+      if (usage.model !== '' && usage.model !== call.model) this.#log({ level: 'warn', event: 'usage.model_differs', ...ids, model: clip(usage.model, 100)!, reason: `requested ${call.model}; priced as the reply's model if the table has it` });
+      const p = priceReading(usage, call.model, this.#prices);
+      if (!p.ok) return { abandon: `${p.reason}; reported usage ${usageSummary(usage)}` };
+      const reasons = [exact ? null : m.reason, p.note].filter((x): x is string => !!x);
+      if (!reasons.length) return { close: { callId: call.callId, costUsdMicros: p.costUsdMicros, usage: p.usage, providerRequestId, confirmed: true } };
+      return { close: { callId: call.callId, costUsdMicros: p.costUsdMicros, usage: p.usage, providerRequestId, confirmed: false, unpricedReason: reasons.join('; ').slice(0, 2000) } };
     }
     if (m.kind === 'absent' || m.kind === 'invalid') {
-      if (ok) return this.#abandon(call, m.kind === 'absent' ? 'the reply carries no usage' : m.reason);
-      return this.#close(call, 0, ZERO_USAGE(call.model), providerRequestId, status); // an error reply with no usage
+      if (ok) return { abandon: m.kind === 'absent' ? 'the reply carries no usage' : m.reason };
+      return { close: { callId: call.callId, costUsdMicros: 0, usage: ZERO_USAGE(call.model), providerRequestId, confirmed: true } }; // an error reply with no usage
     }
-    return this.#abandon(call, m.reason);
+    return { abandon: m.reason };
   }
 
-  async #close(call: { callId: string; run: Run; model: string; started: number }, cost: number, usage: ReportedUsage, providerRequestId: string | null, status: number) {
-    try {
-      await this.#charger.closeCall({ callId: call.callId, costUsdMicros: cost, usage, providerRequestId, confirmed: true });
-      this.#log({ level: 'info', event: 'call.closed', callId: call.callId, creatorId: call.run.creatorId, projectId: call.run.projectId, model: usage.model, status, costUsdMicros: cost, providerRequestId, ms: Date.now() - call.started });
-    } catch (e) {
-      this.#log({ level: 'error', event: 'call.close_failed', callId: call.callId, creatorId: call.run.creatorId, costUsdMicros: cost, providerRequestId, reason: errText(e) });
+  /**
+   * closeCall, retried after each of closeRetryDelaysMs when it throws (W2). If every try fails, the call is
+   * abandoned with what was measured in `measured`, so the cost is never only in a log line.
+   */
+  async #close(call: Call, c: CloseCall, status: number): Promise<void> {
+    const ids = { callId: call.callId, creatorId: call.run.creatorId, projectId: call.run.projectId };
+    let last = '';
+    let tries = 0;
+    for (;;) {
+      tries++;
+      try {
+        await this.#charger.closeCall(c);
+        if (c.confirmed) this.#log({ level: 'info', event: 'call.closed', ...ids, model: c.usage.model, status, costUsdMicros: c.costUsdMicros, providerRequestId: c.providerRequestId, ms: Date.now() - call.started });
+        else this.#log({ level: 'warn', event: 'call.closed_floor', ...ids, model: c.usage.model, status, costUsdMicros: c.costUsdMicros, providerRequestId: c.providerRequestId, reason: c.unpricedReason.slice(0, 500), ms: Date.now() - call.started });
+        return;
+      } catch (e) {
+        last = errText(e);
+        this.#log({ level: 'error', event: 'call.close_failed', ...ids, costUsdMicros: c.costUsdMicros, providerRequestId: c.providerRequestId, reason: `try ${tries}: ${last}` });
+        if (tries > this.#closeDelays.length) break;
+        await sleep(this.#closeDelays[tries - 1]);
+      }
     }
+    const measured: MeasuredCall = { costUsdMicros: c.costUsdMicros, usage: c.usage, providerRequestId: c.providerRequestId, confirmed: c.confirmed };
+    if (!c.confirmed) measured.unpricedReason = c.unpricedReason;
+    this.#log({ level: 'error', event: 'call.close_gave_up', ...ids, costUsdMicros: c.costUsdMicros, providerRequestId: c.providerRequestId, reason: `the deduction failed ${tries} times; abandoning with the measured cost` });
+    return this.#abandon(call, `the deduction failed ${tries} times (last: ${last}); the measured cost is in the record, not deducted`, measured);
   }
 
-  async #abandon(call: { callId: string; run: Run; model: string; started: number }, reason: string) {
-    try {
-      await this.#charger.abandonCall({ callId: call.callId, reason });
-      this.#log({ level: 'warn', event: 'call.abandoned', callId: call.callId, creatorId: call.run.creatorId, projectId: call.run.projectId, model: call.model, reason, ms: Date.now() - call.started });
-    } catch (e) {
-      this.#log({ level: 'error', event: 'call.abandon_failed', callId: call.callId, creatorId: call.run.creatorId, reason: `${reason}; ${errText(e)}` });
+  /** abandonCall, retried like closeCall. If every try fails, the call stays open in the Charger's record. */
+  async #abandon(call: Call, reason: string, measured?: MeasuredCall): Promise<void> {
+    const ids = { callId: call.callId, creatorId: call.run.creatorId, projectId: call.run.projectId };
+    let tries = 0;
+    for (;;) {
+      tries++;
+      try {
+        await this.#charger.abandonCall(measured ? { callId: call.callId, reason, measured } : { callId: call.callId, reason });
+        this.#log({ level: 'warn', event: 'call.abandoned', ...ids, model: call.model, reason, costUsdMicros: measured?.costUsdMicros, ms: Date.now() - call.started });
+        return;
+      } catch (e) {
+        this.#log({ level: 'error', event: 'call.abandon_failed', ...ids, costUsdMicros: measured?.costUsdMicros, reason: `try ${tries}: ${reason}; ${errText(e)}` });
+        if (tries > this.#closeDelays.length) return;
+        await sleep(this.#closeDelays[tries - 1]);
+      }
     }
   }
 }
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e)).slice(0, 200);
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 
 const usageSummary = (u: ReportedUsage) => JSON.stringify(u);
