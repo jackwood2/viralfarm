@@ -49,37 +49,49 @@ Two rules were agreed for the night:
 | `worker/` | What runs in the per-job container: the render pipeline, the image | `REQ-TECH-12`, `13`, `REQ-PROD-47` |
 | `lib/ledger/` | Budget ledger: credits, caps, reservations | `REQ-TECH-08`, `REQ-PROD-42`–`45`, `51`–`53`, `REQ-MON-11` |
 | `lib/jobs/` | Jobs: stages, resume, attempts, the concurrency limit | `REQ-PROD-49`, `50`, `56` |
-| `lib/agent/` | The agent-runner interface, ceilings, a scripted stand-in | `REQ-PROD-46`, `48`, `REQ-TECH-14` |
+| `lib/agent/` | The agent-runner interface, ceilings, a scripted stand-in, the timeline's shape | `REQ-TECH-52`–`54` |
+| `lib/host/` | The worker-host interface and a hardened local Docker host | `REQ-TECH-41`–`43` |
+| `lib/pipeline/` | The worker, stage runners, the voice interface, the check stage | `REQ-TECH-56`–`60` |
+| `lib/ops/` | Health report, job history, alert delivery, scheduler, logger, cost report | `REQ-TECH-61`–`66` |
 | `supabase/migrations/` | SQL, applied to local Postgres in tests and to Supabase when deployed | `REQ-TECH-10` |
 | `tests/` | One file per requirement, named as `RTM.md` names it | all |
 | `tools/render-bench/` | The render benchmark's scripts | — |
 | `docs/research/` | Our own measurements and design research | — |
 | `docs/evidence/` | Third-party facts (Source curator only) | `REQ-EVID-01` |
+| `docs/verification/` | Each Verifier's report | — |
+| `docs/DECISIONS-PENDING.md` | Every choice made overnight, for Yesh and Jack | — |
 
 Run: `npm install`, `npm run db:up` (local Postgres in Docker, port 54329), `npm test`,
 `npm run typecheck`, `node tools/check-rtm.js`.
 
 ## Tasks
 
-Status: `todo` · `running` · `built` (Implementer's claim) · `verified` (a Verifier re-ran it) ·
-`blocked`.
+Status: `todo` · `running` · `built` (Implementer's claim) · `verified` (a Verifier re-ran it; the
+row-by-row verdicts are in `RTM.md` and `docs/verification/`) · `blocked`. Updated 2026-12-04,
+late in the night; `git log` and `docs/verification/` are the record.
 
-| # | Task | Role | Depends on | Status |
-|---|---|---|---|---|
-| 1 | Scaffold: package, test runner, local database, this plan | Orchestrator | — | built |
-| 2 | Evidence: worker-host candidates for `A4` | Source curator | — | running |
-| 3 | Evidence: provider prices for every paid step (`REQ-PROD-44`) | Source curator | — | running |
-| 4 | Research: ledgers, charging once, queues on Postgres; headless-Chrome rendering and joining segments | Source curator | — | running |
-| 5 | `A5`: the engine, a sample scene and the short guide into `engine/` | Implementer | — | running |
-| 6 | Requirements: break down `REQ-TECH-08`, `12`, `13` (`REQ-TECH-15`–`44`, v1.3-proposed), RTM rows; `02`/`14` still to do | Orchestrator | 2, 3, 4 | built — to be revised against the research notes |
-| 7 | Budget ledger | Implementer | 6 | todo |
-| 8 | Render pipeline and worker image | Implementer | 5, 6 | todo |
-| 9 | Jobs: stages, resume, attempts, concurrency | Implementer | 7 | todo |
-| 10 | Agent-runner interface, ceilings, scripted stand-in; one job end to end with stand-ins | Implementer | 8, 9 | todo |
-| 11 | Verifier pass on 5, 7, 8 | Verifier | 5, 7, 8 | todo |
-| 12 | Verifier pass on 9, 10 and the whole | Verifier | 9, 10 | todo |
-| 13 | Web app skeleton (Next.js): the routes and a plain page to exercise them | Implementer | 7, 9 | todo |
-| 14 | `docs/DEPLOYMENT.md` and `HANDOFF.md` brought up to date | Orchestrator | all | todo |
+| # | Task | Role | Status |
+|---|---|---|---|
+| 1 | Scaffold: package, test runner, local database, this plan | Orchestrator | built |
+| 2 | Evidence: worker-host candidates for `A4` (`docs/evidence/worker-hosts.md`) | Source curator | done |
+| 3 | Evidence: provider prices (`provider-prices.md`), Supabase (`supabase.md`), platform upload limits (`platform-upload-limits.md`) | Source curator | done |
+| 4 | Research: ledger, job queue, render and join, agent runtimes (`docs/research/`) | Source curator | done |
+| 5 | `A5`: the engine, a sample film and the short guide in `engine/` | Implementer, Verifier | verified, fixed, re-verified once; a third guide test is in task 12 |
+| 6 | Requirements: `REQ-TECH-15`–`66` proposed (v1.3-proposed), RTM rows | Orchestrator | built; every row waits on Yesh and Jack |
+| 7 | Budget ledger (`lib/ledger/`, `REQ-TECH-15`–`30`) | Implementer, Verifier | verified twice; third fix round built, not yet re-verified |
+| 8 | Render pipeline and worker image (`worker/`, `REQ-TECH-31`–`40`, `44`) | Implementer, Verifier | verified once (3 of 12 rows passed); fix round built; second verification running |
+| 9 | Jobs (`lib/jobs/`, `REQ-TECH-45`–`51`, `55`) | Implementer, Verifier | verified twice; third fix round built, not yet re-verified |
+| 10 | Agent interface, ceilings, timeline (`lib/agent/`, `REQ-TECH-52`–`54`) | Implementer | built; first verification running |
+| 11 | Sandbox and host interface (`lib/host/`, `REQ-TECH-41`–`43`) | Implementer | built; first verification running |
+| 12 | Second-phase verification of 8, 10, 11 | Verifier | running |
+| 13 | Pipeline: worker, voice interface, check stage, one job end to end with stand-ins (`lib/pipeline/`, `REQ-TECH-56`–`60`) | Implementer | running |
+| 14 | Watching the system (`lib/ops/`, `REQ-TECH-61`–`66`) | Implementer | built; not verified |
+| 15 | Third-phase verification of the ledger's and jobs' last fix rounds; first verification of 13 and 14 | Verifier | todo |
+| 16 | The real Claude runner behind `lib/agent`'s interface | Implementer | todo — needs an Anthropic API key and a yes to spending; how it is hosted is `docs/DECISIONS-PENDING.md` 39 |
+| 17 | Web app skeleton (Next.js): the routes and a plain page to exercise them | Implementer | todo |
+| 18 | A hosted implementation of `lib/host`'s interface | Implementer | blocked on `A4` |
+| 19 | `docs/DEPLOYMENT.md` and `HANDOFF.md` kept current | Orchestrator | running |
 
-Not started tonight, and why: `REQ-TECH-01` (waits on `A2`), `REQ-TECH-06` (waits on `A3`),
+Not started, and why: `REQ-TECH-01` (waits on `A2`), `REQ-TECH-06` (waits on `A3`), the account,
+channel, caption and posting requirements (`REQ-PROD-01`–`03`, `06`, `07`, `09`–`16`, `25`–`41`),
 anything in `REQUIREMENTS.md` §4.2.

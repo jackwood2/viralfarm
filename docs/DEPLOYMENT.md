@@ -6,13 +6,14 @@ hosting choice is made.
 
 ## The parts and where each runs
 
-| Part | What it is | Where it runs | Requirement | State |
+| Part | What it is | Where it runs | Requirement | State on the side branch |
 |---|---|---|---|---|
 | Web app | Next.js: the pages the creator sees, and the API routes (the control plane: accounts, channels, the ledger, jobs) | Vercel, at a public HTTPS URL | `REQ-TECH-07`, `09` | not built |
-| Database and sign-in | Postgres (all app data, the ledger, reservations, the job table) and magic-link Auth | Supabase | `REQ-TECH-10` | SQL in `supabase/migrations/`; no Supabase project yet |
-| Video storage | Rendered videos, readable only by their owner | Supabase Storage | `REQ-TECH-11` | not built |
-| Worker | One sandboxed container per job: the engine, headless Chromium, ffmpeg, the agent's tools | The worker host, open assumption `A4` | `REQ-TECH-12`, `13` | see `docs/BUILD-PLAN.md` |
-| Outside services | The model (agent, timeline, captions), text to speech, Stripe, the posting provider | Theirs; we hold keys | `REQ-TECH-01`–`03`, `06`, `14` | none connected |
+| Database and sign-in | Postgres (all app data, the ledger, reservations, the job table, heartbeats) and magic-link Auth | Supabase | `REQ-TECH-10` | SQL in `supabase/migrations/`, tested on plain Postgres 17 and under both of Supabase's default-grant sets; **never applied to a real Supabase project** |
+| Video storage | Rendered videos and each job's saved stage files, readable only by their owner | Supabase Storage | `REQ-TECH-11` | a storage interface with a local-folder implementation (`lib/pipeline/`); no Supabase implementation |
+| Workers | A long-running process that claims job stages and drives one sandboxed container per job | The worker host, open assumption `A4` | `REQ-TECH-12`, `13`, `58` | the worker image builds and runs locally; `lib/host/` has the interface and a hardened local Docker host; **no hosted implementation** |
+| Scheduler | One long-running process running lease expiry, the stuck-job sweep and alert delivery, each with a heartbeat | Beside the workers (Vercel has no always-on process) | `REQ-TECH-64` | built in `lib/ops/`; not deployed |
+| Outside services | The model (agent, timeline, captions), text to speech, Stripe, the posting provider, the alert address | Theirs; we hold keys | `REQ-TECH-01`–`03`, `06`, `14`, `63` | stand-ins only; no real model runner, no voice provider, no Stripe, no posting |
 
 The web app never renders a video (`HANDOFF.md`, traps). It writes a job row; a worker picks the
 job up. A worker holds no database password and no provider key beyond what its job needs
@@ -20,19 +21,47 @@ job up. A worker holds no database password and no provider key beyond what its 
 
 ## How code gets there
 
-1. **Local.** `npm install`, `npm run db:up`, `npm test`. Everything in this repo runs on one
-   machine with Docker: Postgres in a container, the worker image built and run locally,
-   stand-ins for the model, the voice and payments. This is the only stage that exists today.
+1. **Local.** `npm install`, `npm run db:up`, build the worker image (the command is in
+   `worker/README.md`), `npm test`. Everything in this repo runs on one machine with Docker:
+   Postgres in a container, the worker image built and run locally in a hardened container,
+   stand-ins for the model and the voice. **This is the only stage that exists today.** The
+   whole test suite takes many minutes because it renders video; `docs/verification/` says which
+   tests are expected to fail and why.
 2. **Supabase project.** Create the project; apply `supabase/migrations/` to it; turn on
    magic-link sign-in; create the storage bucket. Keys go into Vercel's and the worker host's
    secret stores, never into the repo.
 3. **Vercel.** Connect the GitHub repo; each push to `main` builds and deploys the web app. Set
    the environment variables listed below.
-4. **Worker host (`A4`).** Build the image in `worker/`, push it to the host's registry, and
-   give the web app the means to start a container per job (or have workers poll the job table).
+4. **Worker host (`A4`).** Build the image in `worker/`, push it to the host's registry, write
+   the host's implementation of `lib/host`'s interface (what it must guarantee is listed in
+   `lib/host/index.ts`), and run the worker process and the scheduler somewhere always on.
 5. **Outside services, one at a time**, each first in its test mode: the model, text to speech,
    Stripe (test keys, then live for the real charge, `REQ-MON-03`), the posting provider (`A2`).
 6. **Smoke test against the deployed URL** (`REQ-TECH-09`'s test), then one real job end to end.
+
+## What must be running for no job to get stuck
+
+From the Verifiers' reports (`docs/verification/`). All of it is built as functions; none is
+deployed.
+
+1. **Workers** calling `claimNextStage` continually, renewing their leases, passing each
+   stage's worst-case cost, and never passing a clock.
+2. **The scheduler** (`lib/ops`' `runScheduler` with `opsTasks`), one process, with a database
+   pool of about 8 and outbound HTTPS to the alert address. It runs:
+   - `expireLeases` about every minute (half of `LEASE_SECONDS`): ends dead workers' attempts
+     and wakes jobs waiting for budget;
+   - `sweepStaleJobs` every 1 to 5 minutes: fails stuck jobs and releases what ended jobs
+     still hold. Never the ledger's own `sweepStaleReservations` in its place;
+   - `deliverAlerts` every few seconds.
+3. **Someone reading the alerts**, at the address in `ALERT_WEBHOOK_URL`. Without one, alerts
+   stay undelivered and the health report says so.
+4. `lib/ops`' `health()` looked at, or polled: it flags a scheduler task that has not run
+   within twice its interval, leases that ran out, old reservations, and any stored total that
+   disagrees with the ledger.
+
+Supabase Cron cannot run these directly (it runs SQL; they are TypeScript). It could call an
+authenticated HTTP endpoint that runs one task, which is not built
+(`docs/evidence/supabase.md`, section 8).
 
 ## Environment variables
 
@@ -40,7 +69,18 @@ Filled in as parts are built. None may be committed; `.env` is ignored by git.
 
 | Variable | Used by | What |
 |---|---|---|
-| `DATABASE_URL` | tests, the web app's server side, migrations | Postgres connection string |
+| `DATABASE_URL` | tests, the control plane, workers' control side, the scheduler, migrations | Postgres connection string. Never given to a job's container |
+| `PLAN_MONTHLY_CREDITS`, `FREE_TIER_CREDITS` | the ledger (`REQ-MON-11`) | **no value decided**; cap changes throw until set |
+| `MAX_CONCURRENT_JOBS` | jobs (`REQ-PROD-56`) | **no value decided**; claiming throws until set |
+| `CREDIT_USD_MICROS`, `RESERVATION_MAX_AGE`, `OPERATION_TIMEOUT` | the ledger | 10000 (decided, `REQ-PROD-43`); the other two are placeholders |
+| `LEASE_SECONDS`, `BUDGET_RECHECK_SECONDS` | jobs | placeholders |
+| `AGENT_<STAGE>_MAX_ROUNDS`, `AGENT_<STAGE>_MAX_TOKENS`, `AGENT_MODEL`, `PRICE_*` | the agent's ceilings and prices (`REQ-PROD-48`) | placeholders; prices are from `docs/evidence/provider-prices.md`, not yet spot-checked |
+| `MIN_VIDEO_SECONDS`, `MAX_VIDEO_SECONDS` | timeline validation, the render | 15 and 90, proposed |
+| `ENCODE_QP`, `DRAFT_SCALE`, `DRAFT_FPS`, `SYNC_TOLERANCE_MS`, `PAGE_READY_TIMEOUT`, `FRAME_TIMEOUT` | the render (`worker/config.mjs`) | placeholders; `ENCODE_QP` decides the file size (`docs/DECISIONS-PENDING.md` 32) |
+| `JOB_CPUS`, `JOB_MEMORY_MB`, `JOB_PIDS`, `JOB_*_DISK_MB`, `JOB_SHM_MB`, `JOB_MAX_SECONDS`, `WORKER_IMAGE` | the job container's limits (`lib/host/config.ts`) | placeholders |
+| `ALERT_WEBHOOK_URL` and the intervals in `lib/ops/config.ts` | the scheduler | no address chosen; a webhook address is itself a secret |
+| `ENGINE_BROWSER` | the engine's page opener | `chrome` on a developer machine, `swiftshader` inside the worker image |
+| An Anthropic API key, a voice provider key, Stripe keys, the posting provider's key, Supabase keys | not read by any code yet | to be named when each part is built |
 
 ## Before the day: things that take lead time
 
