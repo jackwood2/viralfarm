@@ -105,7 +105,7 @@ session; anyone may add a line. Last updated 2026-12-05.
 - Rename "gateway" to "Anthropic billing proxy" in the code.
 - Upgrade the test runner (vitest 5: six audit warnings, all from it).
 - Google sign-in (`docs/setup/google-sign-in.md`).
-- `docs/DEPLOYMENT.md` brought up to date.
+- ~~`docs/DEPLOYMENT.md` brought up to date.~~ DONE 2026-12-05 (Jack, pull request #1).
 
 ## Noticed, small
 
