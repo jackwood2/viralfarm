@@ -1,0 +1,98 @@
+# Backlog: things decided or noticed, not yet done
+
+One line each, with where it comes from. Nothing here is a requirement until it has a row in
+`docs/REQUIREMENTS.md`; where a row already exists it is named. Kept by the Orchestrator
+session; anyone may add a line. Last updated 2026-12-05.
+
+## Before invited people are let in (Stripe in test mode)
+
+- The full verification pass over the work of 2026-12-05, and a fix round for what it finds
+  (`docs/verification/day3-2026-12-05.md` when written).
+- A request the provider's safety checks decline leaves a project stuck: the Agent SDK retries on
+  a model our price table does not hold and the billing proxy refuses it; the creator is told
+  "something went wrong" (`docs/evidence/model-differences.md`; being reproduced by the Verifier).
+- The web app on a public address at `clipwell.art` (taken by another person; `docs/COORDINATION.md`).
+- The worker and scheduler on Fly.io switched from the stand-in agent to real mode, when the
+  verification pass is finished and Yesh says so (they are up in stand-in mode).
+- Sign-up and password emails proven with a real inbox, once Resend shows the domain as verified
+  and Supabase is connected: a sign-up from an address outside the Supabase team, the link, a
+  password reset, not in spam, shown as "Clipwell".
+- The visible name "Clipwell" on the web pages and in emails (decision 130).
+- One real paid video through the deployed system, and the failure suite in its reduced form
+  against it (`REQ-TECH-93`).
+
+## Before real customers pay real money
+
+- Real prices: the plan, its monthly credits, the rollover cap, what is kept after a plan ends,
+  credit packs, the free allowance and how many accounts get it, how much of our cost a credit
+  covers, the price of a render and a command second. About ten more real videos first, to
+  measure cost (Yesh sets a spending limit).
+- A paid ElevenLabs plan: the present key is a free plan, not for commercial use.
+- The Anthropic key for production: a higher limit on the present one, or its own.
+- Tax: the questions for a qualified adviser in `docs/evidence/tax-on-sales.md` section 6.3;
+  then, if tax is to be collected, a requirement and the work (`automatic_tax` on the payment
+  page, the product tax code, prices shown with or without tax).
+- Stripe live: Stripe's approval of the account; `lib/payments` allowed to accept a live key;
+  products and prices created in live mode by the set-up script; the notice address registered
+  for the public address (decision 129).
+- Terms of service, privacy and refund pages, and the contact details a UK business must show on
+  its site (to be confirmed with an adviser).
+- Who receives alerts and where; who may open the team's page (`TEAM_MEMBERS`).
+- An outside monitor on `/api/health` and `/api/health/system`.
+- Backups of stored files (Supabase's daily backups cover the database, not the files), and one
+  test restore.
+
+## Email
+
+- **Move sending to its own section of the domain, `auth.clipwell.art`** (Supabase recommends a
+  separate sending subdomain so that spam complaints cannot hurt the main domain): add it as a
+  second domain in Resend, add its records, and change the sender address in Supabase to
+  `noreply@auth.clipwell.art`. No code. Today emails are sent from `noreply@clipwell.art`
+  (Yesh, 2026-12-05).
+- `support@clipwell.art` forwarded to Yesh's inbox, then set as the business email in Stripe in
+  place of the personal address, and shown again on the Stripe profile.
+- Raise Supabase's emails-per-hour limit (Authentication, Rate Limits) after custom sending is on.
+- The wording of the confirmation and reset emails: short, the product's name, nothing that
+  describes the product (Supabase's advice on spam filters; `docs/evidence/email-sending.md`).
+
+## To build next (rows exist)
+
+- The creator chooses the agent's model, changeable between messages (`REQ-PROD-82`, decisions
+  127, 128), with what `docs/evidence/model-differences.md` lists first: a model per project in
+  the runner and the billing proxy; refusals handled; the proxy's time limits raised for slower
+  models; effort set explicitly.
+- A reply the provider billed when a worker died before any usage was seen: still charged only by
+  a person (`docs/handover/settle-open-calls.md`).
+- A request our own proxy cuts off for being stalled is charged nothing although the provider
+  bills it (same file): to be judged against "absorb nothing".
+- The alert for a slow model provider never fires as built (the rule, not the threshold).
+- Counting what each creator stores and downloads is done; charging for it is not (`REQ-TECH-80`,
+  decision 88; how it enters the price is open).
+- A "report a problem" form for customers (proposed to Yesh; unanswered).
+- Keeping a message sent while the agent works, for when it next stops (decision 96: later).
+- A scheduled job that removes the content of projects marked deleted (decisions 97, 101).
+- The one-hour prompt cache or a keep-alive during long renders (a setting exists, off; decide
+  after more real videos).
+- "Look at the final before delivering" in the agent's instructions (the first video's delivery
+  message claimed things not in the film): Yesh leads video quality.
+
+## After going live
+
+- The agent's own program into the project's container (`REQ-TECH-81` to `88`, decisions 90, 124):
+  on the running product, reversible by a setting, nothing lost.
+- Retire the old design's code (`lib/ledger`, `lib/jobs`, `lib/pipeline`, `lib/agent`) and move its
+  rows to section 9.
+- Posting to social accounts and scheduling (decision 91).
+- Compare our records with each provider's own figures (`REQ-TECH-78`).
+- Rename "gateway" to "Anthropic billing proxy" in the code.
+- Upgrade the test runner (vitest 5: six audit warnings, all from it).
+- Google sign-in (`docs/setup/google-sign-in.md`).
+- `docs/DEPLOYMENT.md` brought up to date.
+
+## Noticed, small
+
+- The Fly.io image carries test helpers because the stand-in mode needs them: a real-mode image
+  should not.
+- About ten earlier Verifier tests assert behaviour that was changed on purpose; the running
+  verification pass re-judges them.
+- `tests/req-tech-60.spec.ts` (the old design's end-to-end run) takes more than six minutes here.

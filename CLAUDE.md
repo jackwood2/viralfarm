@@ -24,6 +24,7 @@ Supporting documents, all authoritative in their own area:
 | `docs/evidence/` | Market/competitor research and customer conversations a requirement cites — only the Source-curator role (see `ORCHESTRATION.md`) adds files here |
 | `docs/HANDOFF.md` | Session bridge only. Authoritative over nothing |
 | `docs/COORDINATION.md` | Who is working on what right now. Authoritative over nothing |
+| `docs/BACKLOG.md` | Things decided or noticed and not yet done. Authoritative over nothing |
 
 ## What this project is
 
