@@ -48,8 +48,9 @@ repository, a commit, a pull request or a log):
 
 Real mode only, worker: `ANTHROPIC_API_KEY`, `ELEVENLABS_API_KEY` (a paid plan first: the current one is free, not for
 commercial use), `MODAL_TOKEN_ID`, `MODAL_TOKEN_SECRET` as secrets; `AGENT_MAX_OUTPUT_TOKENS=16000`,
-`RENDER_MODE=sandbox-gpu`, `MODAL_IMAGE_ID`, `MODAL_GPU_IMAGE_ID` (the rebuilt ids from the Answers section, never the old
-ones), `MODAL_CPU_USD_PER_CORE_SECOND=0.0000131`, `MODAL_MEMORY_USD_PER_GIB_SECOND=0.00000222`,
+`RENDER_MODE=sandbox-gpu`, `MODAL_IMAGE_ID=im-o65YVodnGeCT4LjjLo3uJK`, `MODAL_GPU_IMAGE_ID=im-YCIl0sZWmcaag7rhyHLcET`
+(built from commit `d13b980`; the Answers section in `docs/COORDINATION.md` has the current ids, which change whenever
+`worker/` or `engine/` does), `MODAL_CPU_USD_PER_CORE_SECOND=0.0000131`, `MODAL_MEMORY_USD_PER_GIB_SECOND=0.00000222`,
 `MODAL_GPU_USD_PER_SECOND=T4:0.000150`, `MODAL_SANDBOX_CPU_MEMORY_MULTIPLIER=3`, and the rest `lib/host/README.md` lists.
 
 ## Steps
@@ -86,10 +87,21 @@ Modal, Anthropic and ElevenLabs are billed by them, outside this limit.
 ## The screening service from Vercel
 
 `SCREENING_URL=https://viralfarm-worker.fly.dev` on Vercel, with the same `SCREENING_SECRET`. Port 443 only, TLS by
-Fly, forwarded to `SCREENING_PORT`; every `/screen` request needs the bearer secret. The billing proxy stays on
-`127.0.0.1` and is never exposed. **Untested until `SCREENING_HOST` is on the shared branch** (the Orchestrator session
-is adding it): before that the worker listens on `127.0.0.1` only and Fly's proxy reaches nothing (the deploy warns
-that nothing listens on 0.0.0.0:4790; expected).
+Fly, forwarded to `SCREENING_PORT` (4790); `SCREENING_HOST=0.0.0.0` binds that listener only (tools/worker/README.md).
+The billing proxy stays on `127.0.0.1` and is never exposed. Fly health-checks `/health` every 15 s.
+
+Checked from outside on 2026-12-05 (curl):
+
+| Request | Answer |
+|---|---|
+| `GET https://viralfarm-worker.fly.dev/health` | 200 `{"ok":true}` |
+| `POST /screen`, no bearer / a wrong bearer | 401 / 401 |
+| `POST /screen`, the right bearer, an empty body | 200 `{"unavailable":"failed"}` (reached the screener; an empty request is not a screening) |
+| `GET /anything` | 404 |
+| `http://...:80`, `http://...:4790` | no connection |
+
+Not checked here: a full screening of a real creator's message (it would write to the shared database); that is the
+first test once the web app on Vercel is set up.
 
 ## Decisions made here that no row settles (for Yesh to confirm)
 

@@ -68,8 +68,9 @@ kill_timeout = 60
 # The screening service, for the web app on Vercel (SCREENING_URL=https://viralfarm-worker.fly.dev): port 443 only, TLS
 # by Fly, forwarded to SCREENING_PORT. No port 80, nothing else exposed. Every /screen request needs the bearer
 # SCREENING_SECRET. The billing proxy is never exposed (127.0.0.1, its own port).
-# UNTESTED until SCREENING_HOST is on the shared branch (the Orchestrator session's next push): before it, the worker
-# listens on 127.0.0.1 only and Fly's proxy reaches nothing.
+# SCREENING_HOST (tools/worker/README.md) binds the screening listener only; every other listener stays on 127.0.0.1.
+# Its own limits (body size, rate, timeouts) keep their defaults. Behind Fly's proxy every request comes from the
+# proxy's address, so SCREENING_RATE_PER_SOURCE_PER_MINUTE (120) acts as a limit on all traffic through it.
 [[services]]
   internal_port = 4790
   protocol = "tcp"
@@ -81,3 +82,13 @@ kill_timeout = 60
   [[services.ports]]
     port = 443
     handlers = ["tls", "http"]
+
+  # Fly asks the worker's /health (answered before the bearer; 200 only when ready) and stops routing to a machine that
+  # is not ready. Restarts stay with the restart policy above.
+  [[services.http_checks]]
+    interval = "15s"
+    timeout = "5s"
+    grace_period = "30s"
+    method = "get"
+    path = "/health"
+    protocol = "http"
