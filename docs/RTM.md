@@ -89,6 +89,7 @@ table's Status column until you've seen it pass yourself.
 | `REQ-PROD-75` | `tests/req-prod-75.spec.*` — the latest video plays and downloads for its owner; the link fails after its time and for another creator; an earlier version offers to be made again | planned |
 | `REQ-PROD-76` | `tests/req-prod-76.spec.*` — the balance is on every page; the plan, expiries and per-project spending are shown; each button opens the provider's hosted page; after a test payment the balance changes without a reload | planned |
 | `REQ-PROD-77` | `tests/req-prod-77.spec.*` — a paused project shows what it needs and resumes when credits arrive; a fault shows the message and the return; no response of any route holds a cost, a margin, a key or another creator's data | planned |
+| `REQ-PROD-78` | `tests/req-prod-78.spec.*` — deleting a project removes its files, conversation and code; its charges remain on the balance and in the team's records without its content; it is no longer listed, read or linked; a project being worked on is stopped first; another creator cannot delete it | planned |
 | `REQ-MON-01` | `tests/req-mon-01.spec.*` — a channel's first generated video is not blocked by the paywall; a second is | planned |
 | `REQ-MON-02` | `tests/req-mon-02.spec.*` — attempting to post live, generate a second video, or enable autopilot without an active paid plan redirects to Stripe Checkout | planned |
 | `REQ-MON-03` | Checked by hand, not a script — §7.2 "the real customer actually paid" | n/a |
