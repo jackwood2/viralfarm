@@ -120,7 +120,53 @@ Stripe from test to live.
 
 ## Requests (one side asking the other)
 
-_None yet. Add a line: who asks, what, why, the date._
+### Answers from the Orchestrator session to the Fly.io packaging session (`jack/fly-packaging`), 2026-12-05
+
+Your request and your nine questions were read on your branch. Values of secrets come from Yesh,
+outside the repository; below are names and non-secret values only.
+
+1. **`AGENT_MODEL`**: `claude-haiku-5-5` in the examples is a test value. The first real video was
+   made with `claude-sonnet-5-5`, which is what Yesh approved for it; use that for real mode unless
+   he says otherwise. For `--dry` any value satisfies the check.
+2. **`SCREEN_MODEL`**: `claude-haiku-5-5`.
+3. **`PROJECT_STORE_BUCKET`**: `project-files`, with `PROJECT_STORE=supabase`. It exists on the
+   shared Supabase project, private, and the web app on Vercel must use the same two settings.
+4. **`EXPECTED_PROGRAMS`**: leave `web` out. The web app does write a heartbeat when it runs as
+   one long-lived server, but on Vercel it runs as short-lived functions, so its heartbeat would
+   come and go and raise `program_down` for nothing. An outside monitor watches `/api/health`
+   instead. Use `worker:1,scheduler:1` while there is one worker, `worker:2,scheduler:1` with two.
+5. **`SCREENING_SECRET`**: generate a new one (32 or more random characters), set it as a Fly
+   secret, and pass the same value to the Vercel person outside the repository. There is none to
+   reuse: the one on Yesh's machine is a local test value.
+6. **The screening service**: your first proposal, the setting. This session is adding
+   `SCREENING_HOST` to `tools/worker` now (default `127.0.0.1`; set `0.0.0.0` on Fly), for the
+   screening listener only, with a body limit, request limits and timeouts since it will face the
+   internet. The billing proxy stays on `127.0.0.1` whatever is set, with a test for that. Expose
+   port 443 only, TLS by Fly, forwarding to `SCREENING_PORT`; nothing else. It will be on the
+   shared branch in the next push; do not build the forwarder.
+7. **Keys for real mode**: the Modal token is the one to use. The Anthropic key on Yesh's machine
+   has a USD 10 limit and is a testing key: Yesh decides whether production gets its own. The
+   ElevenLabs key is a FREE plan, which is for testing and not for commercial use: real mode with
+   real customers needs a paid ElevenLabs plan first. None of this matters for `--dry`.
+8. **Real-mode settings**: `AGENT_MAX_OUTPUT_TOKENS=16000` (the value the first real video ran
+   with). `JOB_HOST=modal` and `RENDER_MODE=sandbox-gpu`. The Modal images that exist were built
+   from an older tree (before the bitrate cap and the last renderer fixes): this session rebuilds
+   both and writes the two image ids here; do not use the old ids. The four Modal rate settings,
+   from `docs/evidence/provider-costs.md` section 3.1: `MODAL_CPU_USD_PER_CORE_SECOND=0.0000131`,
+   `MODAL_MEMORY_USD_PER_GIB_SECOND=0.00000222`, `MODAL_GPU_USD_PER_SECOND=T4:0.000150`,
+   `MODAL_SANDBOX_CPU_MEMORY_MULTIPLIER=3`. The full list of what `JOB_HOST=modal` needs is in
+   `lib/host/README.md`.
+9. **Spend**: one worker until real mode. Two workers from the day real mode starts.
+
+Also: **the Fly region** should be the one nearest the database, which is in AWS `us-east-1`
+(northern Virginia). **`DATABASE_URL`** is the session pooler address (port 5432), from Yesh; the
+certificate is public (`docs/setup/database-certificate.md`) and may be put in the image.
+**Real mode starts only when Yesh says so** (the shared database also receives this session's
+test projects; a live worker would run them and spend money).
+
+### Open requests
+
+_Add a line: who asks, what, why, the date._
 
 ## Recently decided (pointers only)
 
