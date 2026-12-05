@@ -104,6 +104,9 @@ final. To reverse one: edit its row in `REQUIREMENTS.md` first, then the code an
 | 96 | `REQ-PROD-74` | **A message sent while the agent is working is refused for now** (Yesh, 2026-12-05: "for now we can refuse it, but we can keep it for when the agent next stops", depending on the work). Keeping it in a queue is Future: it needs a stored queue per project, a rule for when the screening of a queued message is charged, the worker taking the next one when a turn ends, and the page showing and cancelling what is queued. |
 | 97 | `REQ-PROD-78` | **Deleting a project marks it as deleted; nothing is removed** (Yesh, 2026-12-05). The app no longer shows or serves it. Actually removing files and rows is a later job or change. |
 | 98 | `REQ-PROD-61` | **A voice request of unknown outcome must be logged** (Yesh, 2026-12-05: "We should definitely log that. Because that is a problem"). It is: each one raises a `voice_unconfirmed` alert to the team. Whether to retry after one, and who carries the charge, is still open with him. |
+| 99 | `REQ-PROD-80` | **A voice attempt of unknown outcome: the charge stays, and the team can refund** (Yesh, 2026-12-05: "After one, I think charge, and then we can always refund"). The Orchestrator read "after one" as: no automatic retry after such an attempt; told to Yesh, to be corrected if wrong. |
+| 100 | `REQ-PROD-79` | **The team needs one clear place to see a creator's data and give a refund** (Yesh, 2026-12-05). Not built: the data and the refund entry exist, no page. |
+| 101 | `REQ-PROD-78` | **Real deletion must exist, behind a switch** (Yesh, 2026-12-05: "it should be like a flip of the switch to turn on proper deleting"). Off by default: deleting marks; on: it also removes the content. |
 
 Config constants still without a value, and what each waits on: `PLAN_MONTHLY_CREDITS`,
 `FREE_TIER_CREDITS`, `MAX_CONCURRENT_JOBS` (one real job's measured cost, `REQ-MON-11`);
