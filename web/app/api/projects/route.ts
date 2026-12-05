@@ -1,0 +1,53 @@
+// GET /api/projects: the creator's projects with their states (REQ-PROD-73).
+// POST /api/projects (multipart: description, wants = "plan" | "video", pictures...): a new project, its reference
+// pictures (within REQ-PROD-69's limits: lib/projects reduces and counts them), and the idea sent (screened first).
+import { balance, } from '@backend/credits';
+import { addReference, createProject, FfmpegMedia, readProjectSetting } from '@backend/projects';
+import { asCreator, asCreatorChanging, HttpError, json } from '@/server/http';
+import { projectsView } from '@/server/views';
+import { pool } from '@/server/db';
+import { store } from '@/server/store';
+import { send, textOf, wantsOf } from '@/server/send';
+import { UPLOAD_MAX_BYTES } from '@/server/constants';
+
+export const dynamic = 'force-dynamic';
+
+export async function GET(): Promise<Response> {
+  return asCreator(async (c) => json(await projectsView(c.creatorId)));
+}
+
+export async function POST(req: Request): Promise<Response> {
+  return asCreatorChanging(req, async (c) => {
+    const declared = Number(req.headers.get('content-length') ?? NaN);
+    const maxCount = readProjectSetting('REFERENCE_MAX_COUNT');
+    if (Number.isFinite(declared) && declared > UPLOAD_MAX_BYTES * maxCount + 100_000) throw new HttpError(413, 'Too large.');
+    let form: FormData;
+    try {
+      form = await req.formData();
+    } catch {
+      throw new HttpError(400, 'Send the form.');
+    }
+    const text = textOf(form.get('description'));
+    const wants = wantsOf(form.get('wants'));
+    const pictures = form.getAll('pictures').filter((f): f is File => typeof f === 'object' && f !== null && 'arrayBuffer' in f && (f as File).size > 0);
+    if (pictures.length > maxCount) throw new HttpError(400, `At most ${maxCount} pictures for a project.`);
+    if (pictures.some((p) => p.size > UPLOAD_MAX_BYTES)) throw new HttpError(413, `A picture may be at most ${UPLOAD_MAX_BYTES / 1_000_000} MB.`);
+    const db = pool();
+    if ((await balance(db, c.creatorId)) <= 0) throw new HttpError(409, 'Your credit balance is at zero. Add credits first, then start a project.');
+
+    const title = text.replace(/\s+/g, ' ').slice(0, 80);
+    const { projectId } = await createProject(db, { creatorId: c.creatorId, title });
+    const referenceIds: string[] = [];
+    for (const p of pictures) {
+      try {
+        const r = await addReference({ db, store: store(), shrinker: new FfmpegMedia() }, { projectId, creatorId: c.creatorId, bytes: Buffer.from(await p.arrayBuffer()) });
+        referenceIds.push(r.referenceId);
+      } catch (e) {
+        const m = e instanceof Error ? e.message.replace(/\s*\(([A-Z_]{3,})\)/g, '') : 'refused';
+        return json({ projectId, sent: false, message: `The project was made, but a picture was refused (${m.slice(0, 200)}). Send your idea from the project's page.` }, 201);
+      }
+    }
+    const a = await send(projectId, c.creatorId, { kind: 'idea', text, wants, referenceIds: referenceIds.length ? referenceIds : undefined });
+    return json({ projectId, sent: a.ok, outcome: a.outcome, message: a.message }, 201);
+  });
+}
