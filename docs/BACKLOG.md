@@ -35,10 +35,14 @@ session; anyone may add a line. Last updated 2026-12-05.
 
 ## Before real customers pay real money
 
-- Real prices: the plan, its monthly credits, the rollover cap, what is kept after a plan ends,
-  credit packs, the free allowance and how many accounts get it, how much of our cost a credit
-  covers, the price of a render and a command second. About ten more real videos first, to
-  measure cost (Yesh sets a spending limit).
+- Prices DECIDED as a starting position (decision 137): 2.5 times cost; plans USD 9 / 29 / 99 with
+  9,000 / 32,000 / 120,000 credits; carry-over two months' worth; 5,000 kept after a plan ends; a
+  pack of 10,000 credits for USD 10; 4,000 free credits for the first 20 accounts. STILL TO DO:
+  five real videos to confirm the costs behind them (Yesh to state the spending limit; after the
+  verification pass, which is using the graphics card); the Stripe set-up script made to create
+  the whole list of plans and run in test mode; the settings changed on Vercel and Fly.io; the
+  web app showing the three plans by name; the render and command second prices set from Modal's
+  rates (`REQ-TECH-80`).
 - ~~A paid ElevenLabs plan~~ DONE: the account is on the Creator plan (decision 136).
 - The Anthropic key for production: a higher limit on the present one, or its own.
 - Tax: the questions for a qualified adviser in `docs/evidence/tax-on-sales.md` section 6.3;
