@@ -189,8 +189,7 @@ now `REQ-PROD-84` (83 was already the support messages), its test `tests/req-pro
    answers 500 on `clipwell.art` today (reproduced by this session with a throwaway account):
    the page reads `REFERENCE_MAX_COUNT`, which is not set on Vercel. So nobody who signs in can
    use the site until the settings are in. **Copy every value from `web/local.settings.env`** (31
-   settings, test values, the same ones the Fly worker uses); Yesh has been asked to confirm, and
-   until real prices exist there is nothing else they could be. Then load `/` signed in.
+   settings, test values, the same ones the Fly worker uses); **Yesh has confirmed** (decision 133). Then load `/` signed in.
 2. **Stripe, test mode** (identifiers, not secrets; printed by `tools/payments/setup-stripe.ts`
    today): `STRIPE_PLAN_PRICE_ID=price_1Uj7zeJZPmrlQbBPi4FPXC3P`, with `PLAN_PRICE_CENTS=1900` and
    `PLAN_CURRENCY=usd` from the local settings (one plan; leave `PLANS` unset: the single-plan
@@ -203,14 +202,15 @@ now `REQ-PROD-84` (83 was already the support messages), its test `tests/req-pro
    with the worker and scheduler.
 4. **`PROJECT_STORE=supabase`, `PROJECT_STORE_BUCKET=project-files`**, the same as the worker, or
    videos made on Fly.io will not be found by the web app.
-5. **Which branch goes live**: Yesh's to decide; this session's recommendation to him is a
-   separate branch `release` that is moved forward deliberately, because the shared branch
-   receives unverified work many times a day. Until he answers, keep deploying by hand.
+5. **Which branch goes live: `main`** (Yesh, 2026-12-05, decision 132). Set Vercel's production
+   branch to `main`, with automatic deploys from it and none from other branches. `main` is moved
+   forward to the shared branch deliberately, on Yesh's word, by the Orchestrator session; nobody
+   else pushes to it. Until it has been moved the first time, keep the present deployment.
 6. **The sign-in pages**: Google sign-in is switched on in Supabase (Yesh, 2026-12-05) and reaches
    Google; a Google sign-up created the account and its row; what failed after it was item 1.
 7. **The landing page promises a free plan ("Free to start", "£0", "Make your first videos for
    free") and shows pounds.** Nothing free exists yet (the free allowance has no values and is
-   off) and prices are in US dollars. Yesh has been asked; do not change it until he answers.
+   off) and prices are in US dollars. Yesh: to be corrected later, the app working comes first (decision 134).
 
 ### Open requests
 

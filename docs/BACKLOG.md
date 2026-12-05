@@ -27,6 +27,9 @@ session; anyone may add a line. Last updated 2026-12-05.
   another site; (3) the wording of the reset email reviewed; (4) test again from a fresh address,
   to Gmail and to one other provider. A new sending domain also has no reputation yet.
 - The visible name "Clipwell" on the web pages and in emails (decision 130).
+- The landing page promises a free plan ("Free to start", "£0", "Make your first videos for
+  free") and shows pounds: nothing free exists yet and prices are in US dollars. Correct the
+  wording, or switch the free allowance on with real numbers (decision 134: later).
 - One real paid video through the deployed system, and the failure suite in its reduced form
   against it (`REQ-TECH-93`).
 
