@@ -5,8 +5,13 @@
 // data. The exceptions: the sign-in, sign-up, forgot-password and reset-password pages, the sign-in service's routes under
 // /auth/ (callback, sign-in, sign-up, reset, sign-out), and Stripe's webhook (it proves itself by its signature).
 // Every route checks the session again itself (web/server/session.ts): this is the first gate, not the only one.
+//
+// It also sets the security headers of every page and route (server/headers.ts): a content security policy with a fresh
+// nonce per request (Next.js reads the nonce from the policy on the request and gives it to the scripts it puts in the
+// page), HSTS, no-sniff, frame denial, the referrer policy, and no caching.
 import { createServerClient } from '@supabase/ssr';
 import { NextResponse, type NextRequest } from 'next/server';
+import { API_CSP, contentSecurityPolicy, NO_STORE, STATIC_SECURITY_HEADERS, supabaseOrigin } from './server/headers';
 
 const PUBLIC_PAGES = new Set(['/sign-in', '/sign-up', '/forgot-password', '/reset-password']);
 const PUBLIC_PREFIXES = ['/auth/'];
@@ -16,12 +21,30 @@ function isPublic(pathname: string): boolean {
   return PUBLIC_PAGES.has(pathname) || PUBLIC_API.has(pathname) || PUBLIC_PREFIXES.some((p) => pathname.startsWith(p));
 }
 
+function secured<T extends Response>(r: T, csp: string, pathname: string): T {
+  // An API route's answer is data or a file, never a page: the strictest policy (the routes set the same: server/http.ts).
+  r.headers.set('content-security-policy', pathname.startsWith('/api/') ? API_CSP : csp);
+  for (const [k, v] of STATIC_SECURITY_HEADERS) r.headers.set(k, v);
+  r.headers.set('cache-control', NO_STORE);
+  return r;
+}
+
 export async function proxy(request: NextRequest) {
   const { pathname } = request.nextUrl;
-  // The webhook's raw body and headers go to its route untouched; no session is read for it.
-  if (PUBLIC_API.has(pathname)) return NextResponse.next({ request });
+  const nonce = Buffer.from(crypto.getRandomValues(new Uint8Array(18))).toString('base64');
+  const appOrigin = process.env.APP_ORIGIN?.trim() ?? '';
+  const csp = contentSecurityPolicy({ nonce, supabase: supabaseOrigin(), https: appOrigin.startsWith('https://'), dev: process.env.NODE_ENV === 'development' });
+  // The request goes on with the policy in its headers: that is where Next.js finds the nonce.
+  const forward = () => {
+    const headers = new Headers(request.headers);
+    headers.set('content-security-policy', csp);
+    return NextResponse.next({ request: { headers } });
+  };
 
-  let response = NextResponse.next({ request });
+  // The webhook's raw body and headers go to its route untouched; no session is read for it.
+  if (PUBLIC_API.has(pathname)) return secured(forward(), csp, pathname);
+
+  let response = forward();
   const url = process.env.SUPABASE_URL?.trim().replace(/\/+$/, '');
   const key = (process.env.SUPABASE_PUBLISHABLE_KEY || process.env.SUPABASE_ANON_KEY)?.trim();
   let signedIn = false;
@@ -33,7 +56,7 @@ export async function proxy(request: NextRequest) {
         },
         setAll(cookiesToSet, headers) {
           cookiesToSet.forEach(({ name, value }) => request.cookies.set(name, value));
-          response = NextResponse.next({ request });
+          response = forward();
           cookiesToSet.forEach(({ name, value, options }) => response.cookies.set(name, value, options));
           Object.entries(headers ?? {}).forEach(([k, v]) => response.headers.set(k, v));
         },
@@ -44,11 +67,11 @@ export async function proxy(request: NextRequest) {
     signedIn = Boolean(data?.claims?.sub) && data?.claims?.role === 'authenticated';
   }
 
-  if (signedIn || isPublic(pathname)) return response;
+  if (signedIn || isPublic(pathname)) return secured(response, csp, pathname);
 
   let denied: NextResponse;
   if (pathname.startsWith('/api/')) {
-    denied = NextResponse.json({ error: 'Please sign in.' }, { status: 401, headers: { 'cache-control': 'private, no-store' } });
+    denied = NextResponse.json({ error: 'Please sign in.' }, { status: 401 });
   } else {
     const to = request.nextUrl.clone();
     to.pathname = '/sign-in';
@@ -58,9 +81,20 @@ export async function proxy(request: NextRequest) {
   }
   // Keep any cookie the refresh changed (a cleared session, for one).
   response.cookies.getAll().forEach((c) => denied.cookies.set(c));
-  return denied;
+  return secured(denied, csp, pathname);
 }
 
+// Every path but Next's static files, and only requests WITHOUT a body: a request with one (any POST of our pages, Stripe's
+// notices) goes straight to its route, which checks the origin, the session and the body's size itself (server/http.ts),
+// and sets the same security headers (server/headers.ts). Why: server/bodies.ts.
 export const config = {
-  matcher: ['/((?!_next/static|_next/image|favicon.ico).*)'],
+  matcher: [
+    {
+      source: '/((?!_next/static|_next/image|favicon.ico).*)',
+      missing: [
+        { type: 'header', key: 'content-length' },
+        { type: 'header', key: 'transfer-encoding' },
+      ],
+    },
+  ],
 };

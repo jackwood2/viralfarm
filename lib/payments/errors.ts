@@ -6,7 +6,9 @@ export type PaymentsErrorCode =
   | 'not_found' // no such creator, or no Stripe customer for them yet
   | 'no_paid_plan' // REQ-MON-13: extra credits are sold only to a creator on a paid plan
   | 'already_subscribed' // a creator with an active plan (or a plan page just paid) is not given a second subscription
-  | 'plan_needs_payment'; // a creator whose plan is overdue is sent to the portal to pay it (PlanNeedsPaymentError)
+  | 'plan_needs_payment' // a creator whose plan is overdue is sent to the portal to pay it (PlanNeedsPaymentError)
+  | 'busy' // another payment request of the creator is still talking to Stripe: try again in a moment (claim.ts)
+  | 'rate_limited'; // the creator opened too many payment pages in the current window (claim.ts, CheckoutLimitError)
 
 export class PaymentsError extends Error {
   constructor(message: string, readonly code: PaymentsErrorCode, readonly status?: number) {

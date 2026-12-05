@@ -11,3 +11,7 @@ export { ensureCustomer, customerOf, startPlanCheckout, startPackCheckout, start
 export { createStripeWebhookHandler, handleStripeEvent, parseEvent, type WebhookDeps, type StripeEvent, type HandleResult, type Outcome } from './webhook';
 export { planFor, hasActivePlan, ACTIVE_STATUSES, LIVE_STATUSES, NEEDS_PAYMENT_STATUSES, type CreatorPlan, type ReadOptions } from './plan';
 export { DUPLICATE_MARKER } from './subscriptions';
+export {
+  ClaimBusyError, CheckoutLimitError, readCheckoutLimit, claimCreator, releaseClaim, CLAIM_HOLD_SECONDS, STRIPE_WORK_MS,
+  CHECKOUT_WAIT_MS, NOTICE_WAIT_MS, type CheckoutLimit,
+} from './claim';

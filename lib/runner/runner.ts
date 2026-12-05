@@ -18,7 +18,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { query, type SDKMessage, type SDKUserMessage, type SessionStore, type SessionStoreEntry } from '@anthropic-ai/claude-agent-sdk';
+import { query, type SDKMessage, type SDKUserMessage, type SessionStore, type SessionStoreEntry, type SpawnOptions, type SpawnedProcess } from '@anthropic-ai/claude-agent-sdk';
 import type { Gateway } from '../gateway';
 import { isCreditRefusal } from '../gateway/refusal';
 import type { CreatorInput, RunTurnInput, RunTurnResult, Runner, SessionRecordStore, TurnHooks, TurnOutcome } from './contract';
@@ -54,6 +54,8 @@ export interface SdkRunnerOptions {
   /** Sees every SDK message (tests and the smoke run). */
   onMessage?: (m: SDKMessage) => void;
   pathToClaudeCodeExecutable?: string;
+  /** Starts the Agent SDK's program instead of the SDK's own spawn (tools/worker: so it ends when the worker dies). */
+  spawnClaudeCodeProcess?: (options: SpawnOptions) => SpawnedProcess;
 }
 
 const here = (): string => (typeof __dirname === 'string' ? __dirname : path.dirname(fileURLToPath(import.meta.url)));
@@ -230,6 +232,7 @@ export function createSdkRunner(o: SdkRunnerOptions): Runner {
           ...(cfg.effort ? { effort: cfg.effort } : {}),
           ...(input.sessionId ? { resume: input.sessionId } : {}),
           ...(o.pathToClaudeCodeExecutable ? { pathToClaudeCodeExecutable: o.pathToClaudeCodeExecutable } : {}),
+          ...(o.spawnClaudeCodeProcess ? { spawnClaudeCodeProcess: o.spawnClaudeCodeProcess } : {}),
           hooks: {
             PostToolBatch: [{ hooks: [async () => (state.outcome ? { continue: false, stopReason: 'The turn ended: the creator has your question, plan or video.' } : {})] }],
           },

@@ -1,13 +1,14 @@
 // What the creator's pages show, built from the back end's read functions for the creator signed in (REQ-PROD-73 to 77).
 // Everything leaving here is chosen field by field: no provider cost, no margin, no rate, no storage key, no internal
 // reason, no other creator's data (REQ-PROD-77). Credits are shown rounded down (lib/credits' formatCredits).
+import { createHash } from 'node:crypto';
 import {
-  codeVersions, conversation, currentStep, listProjects, projectState, remakeableVersions,
+  codeVersions, conversation, currentStep, projectState, remakeableVersions, ProjectsError,
   type ConversationItem, type ProjectState, type ProjectStatus,
 } from '@backend/projects';
 import { balance, balanceParts, formatCredits, projectReport, COST_KINDS, type CostKind } from '@backend/credits';
 import { customerOf, planFor, readPacks, readPlan } from '@backend/payments';
-import { pool } from './db';
+import { pool, DB_ROLE } from './db';
 import { videoLinkFor } from './media';
 import { paymentsEnv } from './payments';
 
@@ -35,22 +36,64 @@ export async function balanceView(creatorId: string) {
   return { balanceText: credits(b), inDeficit: b < 0 };
 }
 
+/**
+ * The list of projects (REQ-PROD-73), polled by the page: ONE query (the projects with their latest kept video and the
+ * outcome of their last ended turn, as lib/projects' projectState reads them), instead of one projectState per project
+ * (about nine statements each). Measured with 200 projects: docs/handover/fix-web-payments.md.
+ */
 export async function projectsView(creatorId: string) {
-  const db = pool();
-  const list = await listProjects(db, { creatorId });
-  const items = [];
-  for (const p of list) {
-    const s = await projectState(db, { projectId: p.id, creatorId });
-    items.push({
-      id: p.id,
-      title: p.title,
-      createdAt: p.createdAt,
-      status: s.status,
-      statusLabel: statusLabel(s.status, stoppedByYou(s)),
-      hasVideo: s.latestVideo !== null,
-    });
-  }
-  return { projects: items };
+  const { rows } = await pool().query(
+    `select p.id, p.title, p.status, p.created_at,
+            exists (select 1 from public.project_files f where f.project_id = p.id and f.kind = 'video' and f.deleted_at is null) as has_video,
+            (select t.outcome from public.project_turns t
+              where t.project_id = p.id and t.ended_at is not null and t.outcome <> 'crashed'
+              order by t.ended_at desc, t.started_at desc limit 1) as last_outcome
+       from public.projects p
+      where p.creator_id = $1
+      order by p.created_at desc, p.id`,
+    [creatorId],
+  );
+  return {
+    projects: rows.map((r) => ({
+      id: r.id as string,
+      title: r.title as string | null,
+      createdAt: (r.created_at as Date).toISOString(),
+      status: r.status as ProjectStatus,
+      statusLabel: statusLabel(r.status as ProjectStatus, r.status === 'awaiting_input' && r.last_outcome === 'stopped'),
+      hasVideo: r.has_video === true,
+    })),
+  };
+}
+
+/**
+ * A stamp of everything the project's page shows, from ONE query on indexed columns (the project's row, its turns,
+ * inputs, live references, code versions, stop requests, the conversation's record and the creator's credit entries):
+ * when the page's `since` equals it, nothing it shows has changed and the page keeps what it has. The page asks for the
+ * whole view now and then anyway (components/poll.ts), and whenever its video link is near its end.
+ */
+export async function projectStamp(creatorId: string, projectId: string): Promise<string | null> {
+  const { rows } = await pool().query(
+    `select p.status, p.updated_at, p.title,
+            (select max(e.seq) from public.project_session_entries e where e.project_id = p.id) as seq,
+            (select count(*) || '/' || coalesce(max(coalesce(t.ended_at, t.started_at))::text, '') from public.project_turns t where t.project_id = p.id) as turns,
+            (select count(*) || '/' || count(*) filter (where i.screening <> 'pending') from public.project_inputs i where i.project_id = p.id) as inputs,
+            (select count(*) from public.project_files f where f.project_id = p.id and f.kind in ('reference', 'video') and f.deleted_at is null) as files,
+            (select max(v.version) from public.project_code_versions v where v.project_id = p.id) as version,
+            (select count(*) from public.project_stop_requests s where s.project_id = p.id) as stops,
+            (select max(c.id) from public.credit_entries c where c.creator_id = p.creator_id) as credit
+       from public.projects p where p.id = $1 and p.creator_id = $2`,
+    [projectId, creatorId],
+  );
+  if (!rows.length) return null;
+  return createHash('sha256').update(JSON.stringify(rows[0])).digest('base64url').slice(0, 22);
+}
+
+/** The project's page data, or {unchanged: true} when the page's `since` is still the project's stamp. */
+export async function projectPoll(creatorId: string, projectId: string, since: string | null) {
+  const stamp = await projectStamp(creatorId, projectId);
+  if (stamp === null) throw new ProjectsError('no such project for this creator', 'not_found');
+  if (since && since === stamp) return { unchanged: true as const, stamp };
+  return { ...(await projectView(creatorId, projectId)), stamp };
 }
 
 type CreatorLine = Extract<ConversationItem, { from: 'creator' }>;
@@ -130,19 +173,12 @@ export async function creditsView(creatorId: string) {
   const db = pool();
   const env = paymentsEnv();
   const parts = await balanceParts(db, creatorId);
-  const plan = await planFor(db, creatorId);
+  const plan = await planFor(db, creatorId, { dbRole: DB_ROLE });
   const now = Date.now();
   const bought = parts.purchases
     .filter((l) => !l.expired && l.remaining > 0 && l.expiresAt.getTime() > now)
     .map((l) => ({ boughtAt: l.boughtAt.toISOString(), expiresAt: l.expiresAt.toISOString(), leftText: credits(l.remaining), boughtText: credits(l.bought) }));
-  const projects = await listProjects(db, { creatorId });
-  const spending = [];
-  for (const p of projects) {
-    const r = await projectReport(db, p.id, { creatorId });
-    const byKind = {} as Record<CostKind, string>;
-    for (const k of COST_KINDS) byKind[k] = credits(r.byKind[k].microCreditsDeducted);
-    spending.push({ id: p.id, title: p.title, byKind, totalText: credits(r.total.microCreditsDeducted), returnedText: credits(r.refundedMicroCredits) });
-  }
+  const spending = await spendingByProject(creatorId);
   let packs: { key: string; creditsText: string; price: string }[] = [];
   let planPrice: string | null = null;
   try {
@@ -163,9 +199,67 @@ export async function creditsView(creatorId: string) {
     planPrice,
     packs,
     paymentsReady: planPrice !== null,
-    canManage: (await customerOf(db, creatorId)) !== null,
+    canManage: (await customerOf(db, creatorId, { dbRole: DB_ROLE })) !== null,
     spending,
   };
+}
+
+/**
+ * What each project used, in credits only (REQ-PROD-76, 77), from ONE query: the credits deducted by kind (a voice
+ * return counts under voice, as lib/credits' projectReport counts it) and the credits given back, for the creator's
+ * entries of each of their projects. The provider's cost is not even read here.
+ */
+async function spendingByProject(creatorId: string) {
+  const { rows } = await pool().query(
+    `select p.id, p.title,
+            coalesce(e.model, 0)::bigint as model, coalesce(e.voice, 0)::bigint as voice,
+            coalesce(e.renderer, 0)::bigint as renderer, coalesce(e.screening, 0)::bigint as screening,
+            coalesce(e.refunded, 0)::bigint as refunded
+       from public.projects p
+       left join (
+         select project_id,
+                sum(-micro_credits) filter (where kind = 'model') as model,
+                sum(-micro_credits) filter (where kind in ('voice', 'voice_return')) as voice,
+                sum(-micro_credits) filter (where kind = 'renderer') as renderer,
+                sum(-micro_credits) filter (where kind = 'screening') as screening,
+                sum(micro_credits) filter (where kind = 'refund') as refunded
+           from public.credit_entries
+          where creator_id = $1 and project_id is not null
+            and kind in ('model', 'voice', 'voice_return', 'renderer', 'screening', 'refund')
+          group by project_id
+       ) e on e.project_id = p.id
+      where p.creator_id = $1
+      order by p.created_at desc, p.id`,
+    [creatorId],
+  );
+  return rows.map((r) => {
+    const by = { model: Number(r.model), voice: Number(r.voice), renderer: Number(r.renderer), screening: Number(r.screening) } as Record<CostKind, number>;
+    const byKind = {} as Record<CostKind, string>;
+    for (const k of COST_KINDS) byKind[k] = credits(by[k]);
+    return {
+      id: r.id as string, title: r.title as string | null, byKind,
+      totalText: credits(COST_KINDS.reduce((a, k) => a + by[k], 0)), returnedText: credits(Number(r.refunded)),
+    };
+  });
+}
+
+/** The credits page's stamp: the creator's credit entries, plan and projects, from one query. */
+async function creditsStamp(creatorId: string): Promise<string> {
+  const { rows } = await pool().query(
+    `select (select max(c.id) from public.credit_entries c where c.creator_id = $1) as credit,
+            (select max(s.fetched_at) from public.payments_subscriptions s where s.creator_id = $1) as plan,
+            (select count(*) || '/' || coalesce(max(p.updated_at)::text, '') from public.projects p where p.creator_id = $1) as projects,
+            (select count(*) from public.payments_customers m where m.creator_id = $1) as customer`,
+    [creatorId],
+  );
+  return createHash('sha256').update(JSON.stringify(rows[0])).digest('base64url').slice(0, 22);
+}
+
+/** The credits page's figures, or {unchanged: true} when the page's `since` is still their stamp. */
+export async function creditsPoll(creatorId: string, since: string | null) {
+  const stamp = await creditsStamp(creatorId);
+  if (since && since === stamp) return { unchanged: true as const, stamp };
+  return { ...(await creditsView(creatorId)), stamp };
 }
 
 function money(cents: number, currency: string): string {

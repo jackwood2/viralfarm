@@ -3,8 +3,9 @@
 // again every PROJECT_POLL_MS: no reload), the box to answer or ask for a change, the stop button, the latest video with
 // its download link, the earlier versions, and the paused-for-credits and fault states.
 import Link from 'next/link';
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import { getJson, postJson } from './api';
+import { useCallback, useRef, useState, type FormEvent } from 'react';
+import { postJson } from './api';
+import { usePoll } from './poll';
 
 type Line =
   | { from: 'you'; at: string; kind: string; wants: string | null; text: string | null; version: number | null; references: number; marks: number; screening: string; refusal: string | null }
@@ -70,19 +71,19 @@ export function ProjectPage({ initial, pollMs }: { initial: View; pollMs: number
   const [video, setVideo] = useState(initial.video);
   const id = initial.project.id;
 
-  const refresh = useCallback(async () => {
-    const r = await getJson<View>(`/api/projects/${id}`);
-    if (!r.ok) return;
-    setV(r.body);
+  const show = useCallback((body: View) => {
+    setV(body);
     // The player's link is kept while it is the same video, so a refresh does not reset the player; if the link
     // expires under the player (a seek after MEDIA_LINK_SECONDS), onError below takes the latest one.
-    setVideo((old) => (old && r.body.video && old.fileId === r.body.video.fileId ? old : r.body.video));
-  }, [id]);
-
-  useEffect(() => {
-    const t = setInterval(refresh, pollMs);
-    return () => clearInterval(t);
-  }, [refresh, pollMs]);
+    setVideo((old) => (old && body.video && old.fileId === body.video.fileId ? old : body.video));
+  }, []);
+  // The whole view is asked for again when the page's link to the video is past half its life (a fresh one comes back).
+  const linkEnds = useRef<number>(initial.video ? Date.parse(initial.video.expiresAt) : 0);
+  linkEnds.current = v.video ? Date.parse(v.video.expiresAt) : 0;
+  const refresh = usePoll<View>(`/api/projects/${id}`, pollMs, show, {
+    stamped: true,
+    wantFull: () => linkEnds.current > 0 && linkEnds.current - Date.now() < 120_000,
+  });
 
   async function sendBody(body: Record<string, unknown>) {
     setBusy(true); setError(null); setNotice(null);
@@ -169,7 +170,7 @@ export function ProjectPage({ initial, pollMs }: { initial: View; pollMs: number
       )}
 
       <h2>Conversation</h2>
-      <ol data-testid="conversation" style={{ listStyle: 'none', padding: 0 }}>
+      <ol data-testid="conversation" className="conversation">
         {v.conversation.map((l, i) => <LineView key={i} l={l} />)}
       </ol>
 

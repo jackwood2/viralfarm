@@ -3,8 +3,9 @@
 // with their expiry, what each project spent by kind (in credits only), and the buttons that open Stripe's hosted pages.
 // After paying, the creator comes back here; the figures are asked for again every few seconds, so the new balance
 // shows once Stripe's notice has arrived, without a reload.
-import { useEffect, useState } from 'react';
-import { getJson, postJson } from './api';
+import { useState } from 'react';
+import { postJson } from './api';
+import { usePoll } from './poll';
 
 export interface CreditsViewData {
   balanceText: string;
@@ -26,19 +27,15 @@ export function CreditsPage({ initial, pollMs, returned }: { initial: CreditsVie
   const [v, setV] = useState(initial);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  useEffect(() => {
-    const t = setInterval(async () => {
-      const r = await getJson<CreditsViewData>('/api/credits');
-      if (r.ok) setV(r.body);
-    }, pollMs);
-    return () => clearInterval(t);
-  }, [pollMs]);
+  usePoll<CreditsViewData>('/api/credits', pollMs, (b) => setV(b), { stamped: true });
 
   async function open(url: string, body: Record<string, unknown>) {
     setBusy(true); setError(null);
-    const r = await postJson<{ url?: string }>(url, body);
+    const r = await postJson<{ url?: string; portalUrl?: string }>(url, body);
     setBusy(false);
     if (r.ok && r.body.url) { window.location.href = r.body.url; return; }
+    // A plan with a payment due: Stripe's portal, where the creator pays it (not a second subscription).
+    if (r.status === 409 && r.body.portalUrl) { window.location.href = r.body.portalUrl; return; }
     setError(r.body.error ?? 'Something went wrong. Please try again.');
   }
 

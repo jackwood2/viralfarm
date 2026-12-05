@@ -2,8 +2,9 @@
 // message and the return; no response of any route holds a cost, a margin, a key or another creator's data.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { randomUUID } from 'node:crypto';
-import { refund } from '../lib/credits';
-import { pageFetch, startProject, startWebApp, waitStatus, type WebApp } from './helpers/web-app';
+import os from 'node:os';
+import { refund, projectReport, formatCredits, COST_KINDS } from '../lib/credits';
+import { pageFetch, startProject, startWebApp, waitStatus, ROOT, type WebApp } from './helpers/web-app';
 import { scriptedWorker } from './helpers/web-scripted-worker';
 
 let h: WebApp;
@@ -107,5 +108,30 @@ describe('REQ-PROD-77: what the creator sees, and what they never see', () => {
     const hits = forbidden.filter((f) => (f === 'in_' || f === 'sub_' || f === 'cus_' ? new RegExp(`\\b${f}[A-Za-z0-9]{8,}`).test(allButCss) : allButCss.includes(f)));
     const near = hits.map((f) => { const i = allButCss.indexOf(f); return `${f}: ${allButCss.slice(Math.max(0, i - 80), i + 80)}`; });
     expect(near.join("\n----\n")).toBe("");
+
+    // Values, not only names (fix round of 2026-12-05, item 5): the spending table shows each kind's credits as
+    // lib/credits counts them, and no answer holds this creator's provider costs or margins in any form a page could
+    // print them (millionths of a dollar, dollars to four or six places), nor an internal path or a stack.
+    const creditsAnswer = await pageFetch(creator.page, '/api/credits');
+    const values: string[] = [];
+    for (const id of projects) {
+      const r = await projectReport(h.db.pool, id, { creatorId: creator.creatorId });
+      const row = creditsAnswer.json.spending.find((x: { id: string }) => x.id === id);
+      for (const k of COST_KINDS) {
+        expect(row.byKind[k], `${id} ${k}`).toBe(formatCredits(r.byKind[k].microCreditsDeducted, 2));
+        for (const v of [r.byKind[k].providerCostUsdMicros, r.byKind[k].differenceUsdMicros, r.byKind[k].creditsValueUsdMicros]) {
+          if (Math.abs(v) >= 1000) values.push(String(v), (v / 1e6).toFixed(6), (v / 1e6).toFixed(4));
+        }
+      }
+      expect(row.totalText).toBe(formatCredits(r.total.microCreditsDeducted, 2));
+      expect(row.returnedText).toBe(formatCredits(r.refundedMicroCredits, 2));
+      for (const v of [r.total.providerCostUsdMicros, r.total.differenceUsdMicros]) if (Math.abs(v) >= 1000) values.push(String(v), (v / 1e6).toFixed(6), (v / 1e6).toFixed(4));
+    }
+    // The expensive project cost the provider something: there are values to look for.
+    expect(values.length).toBeGreaterThan(0);
+    const shown = [...new Set(values)].filter((v) => !/^-?0\.0+$/.test(v));
+    const paths = [h.storeDir, os.tmpdir() + '/vf-', ROOT.replace(/\/$/, ''), '/home/', 'node_modules', 'file://', '    at '];
+    const valueHits = [...shown, ...paths].filter((v) => allButCss.includes(v)).map((v) => { const i = allButCss.indexOf(v); return `${v}: ${allButCss.slice(Math.max(0, i - 80), i + 80)}`; });
+    expect(valueHits.join("\n----\n")).toBe("");
   });
 });

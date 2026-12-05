@@ -17,6 +17,7 @@ export interface StripeClientOptions {
   /** For tests only: a stand-in for Stripe's API. Not read from the environment, so a deployment cannot be pointed elsewhere by a setting. */
   apiBase?: string;
   fetch?: typeof fetch;
+  /** Each request's own timeout (default 10 s). */
   timeoutMs?: number;
 }
 
@@ -54,12 +55,24 @@ export class StripeClient {
   private readonly base: string;
   private readonly fetcher: typeof fetch;
   private readonly timeoutMs: number;
+  /** When set (within()), every request ends by then: its timeout is cut to what is left, and none starts after it. */
+  private deadlineAt: number | null = null;
 
   constructor(o: StripeClientOptions) {
     this.key = assertTestKey(o.secretKey);
     this.base = (o.apiBase ?? 'https://api.stripe.com').replace(/\/+$/, '');
     this.fetcher = o.fetch ?? fetch;
-    this.timeoutMs = o.timeoutMs ?? 30_000;
+    this.timeoutMs = o.timeoutMs ?? 10_000;
+  }
+
+  /**
+   * The same client, for one piece of work: all its requests end within `ms` from now (claim.ts: the work's Stripe
+   * requests must end before the creator's claim does). The key is not copied out; the copy shares this client's.
+   */
+  within(ms: number): StripeClient {
+    const c = Object.create(this) as StripeClient;
+    c.deadlineAt = Date.now() + ms;
+    return c;
   }
 
   async request(method: 'GET' | 'POST' | 'DELETE', path: string, params: Params = {}, o: { idempotencyKey?: string } = {}): Promise<StripeObject> {
@@ -72,9 +85,11 @@ export class StripeClient {
     };
     if (method === 'POST') headers['content-type'] = 'application/x-www-form-urlencoded';
     if (o.idempotencyKey && method === 'POST') headers['idempotency-key'] = o.idempotencyKey;
+    const left = this.deadlineAt === null ? this.timeoutMs : Math.min(this.timeoutMs, this.deadlineAt - Date.now());
+    if (left <= 0) throw new StripeApiError(`Stripe ${method} ${path}: not sent, the work's time with Stripe ran out`, 0);
     let res: Response;
     try {
-      res = await this.fetcher(url, { method, headers, body: method === 'POST' ? body : undefined, signal: AbortSignal.timeout(this.timeoutMs) });
+      res = await this.fetcher(url, { method, headers, body: method === 'POST' ? body : undefined, signal: AbortSignal.timeout(left) });
     } catch (e) {
       throw new StripeApiError(`Stripe ${method} ${path}: no response (${(e as Error).name})`, 0);
     }

@@ -14,7 +14,16 @@
 //     lib/screening's GatewayScreener through this process's gateway, so only this process holds the model key.
 //   - the sweep that carries a project paused for credits on by itself once credits arrive (REQ-PROD-63, 77): a
 //     project paused, whose creator received credits (a grant, a purchase or a refund) after the pause and whose
-//     balance is above zero, is sent a resume (lib/projects' sendInput).
+//     balance is above zero, is sent a resume (lib/projects' sendInput). It goes through ALL such projects, 50 at a
+//     time, in turn (a cursor that starts again at the beginning once it reaches the end), so none waits for ever.
+//   - the Agent SDK's program of each turn ends when this process ends, however it ends; what an earlier worker left
+//     running is swept at start (./agent-process.ts).
+//   - a normal stop (SIGTERM, SIGINT): no new work is taken; each running turn goes on to its next save point, is
+//     stopped there and handed over (lib/projects' ProjectWorker.drain: closed with nothing after its save lost, the
+//     project queued again, so another worker carries the same conversation on at once: nothing is done or charged
+//     twice); then the process ends. A turn that reaches no save point within WORKER_STOP_GRACE_MS (default 20000) is
+//     left as it is when the process ends, as before: the next worker takes it up once its lease runs out, closes it as
+//     crashed (raised to the team), and the work after its last save is done, and charged, again.
 // Not run here: lib/ops' scheduler (tools/ops/run-scheduler.ts, its own process); the command container (lib/commands).
 //
 // Settings (environment): DATABASE_URL (or SUPABASE_DB_URL; the pool is lib/db's servicePool: every statement as
@@ -43,6 +52,7 @@ import {
 import { createSdkRunner, StandInViewer, StandInVoice, type FrameViewer, type Renderer, type VoiceTool } from '../../lib/runner';
 import { GatewayScreener } from '../../lib/screening';
 import { ElevenLabsVoice } from '../../lib/voice';
+import { spawnWithLifeline, sweepLeftovers } from './agent-process';
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../..');
 
@@ -61,19 +71,37 @@ const log = (e: Record<string, unknown>) => {
 
 const NO_SCREENING: Screener = { screen: async () => { throw new ScreeningUnavailable('a resume is not screened'); } };
 
-export async function resumeFundedProjects(pool: pg.Pool, store: ProjectStore, env: Record<string, string | undefined>): Promise<string[]> {
+/** Where the sweep goes on from: the last project it looked at, in (updated_at, id) order; null: from the start. */
+export interface SweepCursor { after: { updatedAt: string; id: string } | null }
+const defaultCursor: SweepCursor = { after: null };
+/** How many paused projects one sweep looks at. */
+export const SWEEP_PAGE = 50;
+
+/**
+ * One sweep: the next SWEEP_PAGE candidates after the cursor (oldest first), each resumed if its creator's balance is
+ * above zero; the cursor moves past them, and back to the start when fewer than a page were left. A candidate whose
+ * creator is still at or below zero no longer keeps the others waiting: the next sweep looks further on.
+ */
+export async function resumeFundedProjects(pool: pg.Pool, store: ProjectStore, env: Record<string, string | undefined>, cursor: SweepCursor = defaultCursor): Promise<string[]> {
+  const after = cursor.after;
   const { rows } = await pool.query(
-    `select p.id, p.creator_id from public.projects p
+    `select p.id, p.creator_id, p.updated_at::text as ts from public.projects p
       where p.status = 'paused_no_credits'
+        and ($1::timestamptz is null or (p.updated_at, p.id) > ($1::timestamptz, $2::uuid))
         and exists (
           select 1 from public.credit_entries e
            where e.creator_id = p.creator_id and e.micro_credits > 0 and e.kind in ('plan_grant', 'purchase', 'refund')
              and e.created_at > coalesce((select max(t.ended_at) from public.project_turns t where t.project_id = p.id), p.updated_at))
-      order by p.updated_at limit 50`,
+      order by p.updated_at, p.id limit ${SWEEP_PAGE}`,
+    [after?.updatedAt ?? null, after?.id ?? null],
   );
+  // The time as Postgres' text (microseconds), not a JS Date (milliseconds), so the next page starts exactly after it.
+  cursor.after = rows.length < SWEEP_PAGE ? null : { updatedAt: rows[rows.length - 1].ts as string, id: rows[rows.length - 1].id as string };
   const resumed: string[] = [];
+  const balances = new Map<string, number>();
   for (const r of rows) {
-    if ((await balance(pool, r.creator_id, { env })) <= 0) continue;
+    if (!balances.has(r.creator_id)) balances.set(r.creator_id, await balance(pool, r.creator_id, { env }));
+    if ((balances.get(r.creator_id) ?? 0) <= 0) continue;
     try {
       const a = await sendInput({ db: pool, store, screener: NO_SCREENING, env }, { projectId: r.id, creatorId: r.creator_id, input: { kind: 'resume' } });
       if (a.ok) { resumed.push(r.id); log({ event: 'project.resumed_after_credits', projectId: r.id }); }
@@ -169,6 +197,12 @@ async function main(): Promise<void> {
 
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) if (v !== undefined) env[k] = v;
+  const graceRaw = process.env.WORKER_STOP_GRACE_MS?.trim();
+  const stopGraceMs = graceRaw ? Number(graceRaw) : 20_000;
+  if (!Number.isSafeInteger(stopGraceMs) || stopGraceMs < 0 || stopGraceMs > 3_600_000) { process.stderr.write('refusing to start: WORKER_STOP_GRACE_MS must be a whole number of milliseconds from 0 to 3600000\n'); process.exit(2); }
+  // What an earlier worker on this machine left running (the Agent SDK's programs of a worker that was killed).
+  const swept = sweepLeftovers();
+  if (swept.length) log({ event: 'leftovers_swept', processes: swept.length });
   const dataDir = path.resolve(process.env.WORKER_DATA_DIR?.trim() || path.join(ROOT, 'tmp', 'worker'));
   for (const d of ['work', 'scratch']) fs.mkdirSync(path.join(dataDir, d), { recursive: true });
 
@@ -206,6 +240,8 @@ async function main(): Promise<void> {
     settings: env, scratchDir: path.join(dataDir, 'scratch'),
     baseEnv: { PATH: process.env.PATH, LANG: 'C.UTF-8' },
     log: (e) => log({ src: 'runner', ...(e as unknown as Record<string, unknown>) }),
+    // The program ends when this worker ends, however it ends (./agent-process.ts).
+    spawnClaudeCodeProcess: spawnWithLifeline,
   });
   const worker = new ProjectWorker({
     pool, store, runner, sessions, workRoot: path.join(dataDir, 'work'), workerId: `worker-${os.hostname()}-${process.pid}`,
@@ -222,8 +258,9 @@ async function main(): Promise<void> {
 
   const loop = worker.loop({ signal: stop.signal, idleMs: 400 });
   const sweep = (async () => {
+    const cursor: SweepCursor = { after: null };
     while (!stop.signal.aborted) {
-      try { await resumeFundedProjects(pool, store, env); } catch (e) { log({ event: 'resume_sweep_failed', error: String((e as Error)?.message ?? e).slice(0, 200) }); }
+      try { await resumeFundedProjects(pool, store, env, cursor); } catch (e) { log({ event: 'resume_sweep_failed', error: String((e as Error)?.message ?? e).slice(0, 200) }); }
       await new Promise((r) => setTimeout(r, 3000));
     }
   })();
@@ -234,10 +271,13 @@ async function main(): Promise<void> {
   const shutdown = async (sig: string) => {
     if (stopping) return;
     stopping = true;
-    log({ event: 'stopping', signal: sig });
+    log({ event: 'stopping', signal: sig, graceMs: stopGraceMs });
+    // No new work; each running turn is handed over at its next save point (lib/projects' drain).
+    worker.drain();
     stop.abort();
     server.close();
-    await Promise.race([Promise.all([loop, sweep]), new Promise((r) => setTimeout(r, 5000))]);
+    const ended = await Promise.race([Promise.all([loop, sweep]).then(() => true), new Promise<boolean>((r) => setTimeout(() => r(false), stopGraceMs))]);
+    if (!ended) log({ event: 'stopping_with_turns_open', note: 'turns not at a save point within WORKER_STOP_GRACE_MS: the next worker takes them up after their lease' });
     await gw.close({ graceMs: 2000 }).catch(() => {});
     await closeUpstream().catch(() => {});
     await pool.end().catch(() => {});

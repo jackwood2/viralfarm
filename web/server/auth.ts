@@ -3,16 +3,29 @@
 // message; Supabase's own rate limit (repeated attempts) is shown as a plain message too.
 import { config } from './config';
 
-/** A path on this app to go to next: only "/..." (not "//", no scheme); anything else is "/". */
-export function safeNext(v: unknown): string {
-  if (typeof v !== 'string' || !v.startsWith('/') || v.startsWith('//') || v.includes('\\') || v.length > 500) return '/';
+/**
+ * A path on this app to go to next, decided by parsing, never by looking at how the text starts: the value is resolved
+ * against this app's address, must land on this app's origin, and the path and query kept from it must land there
+ * AGAIN when a browser resolves them (a Location header, a link): `/.//evil.example` resolves to the path
+ * `//evil.example`, which a browser reads as another site, so it is refused. Anything else is "/".
+ */
+export function safeNext(v: unknown, origin = config().appOrigin): string {
+  if (typeof v !== 'string' || v.length > 500) return '/';
+  let u: URL;
   try {
-    const u = new URL(v, config().appOrigin);
-    if (u.origin !== config().appOrigin) return '/';
-    return `${u.pathname}${u.search}`;
+    u = new URL(v, `${origin}/`);
   } catch {
     return '/';
   }
+  if (u.origin !== origin) return '/';
+  const kept = `${u.pathname}${u.search}`;
+  try {
+    const again = new URL(kept, `${origin}/`);
+    if (again.origin !== origin || `${again.pathname}${again.search}` !== kept) return '/';
+  } catch {
+    return '/';
+  }
+  return kept;
 }
 
 export const callbackUrl = (next: string) => `${config().appOrigin}/auth/callback?next=${encodeURIComponent(next)}`;

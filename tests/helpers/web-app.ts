@@ -12,7 +12,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright-core';
@@ -61,24 +61,103 @@ export const STRIPE_SETTINGS: Record<string, string> = {
   CREDIT_PACKS: JSON.stringify(PACKS),
 };
 
-/** Builds web/ (next build) unless the build is newer than every source file of web/ and lib/. */
-export function ensureBuilt(force = false, extraEnv: Record<string, string> = {}): void {
-  const id = path.join(WEB, '.next', 'BUILD_ID');
-  if (!force && fs.existsSync(id)) {
-    const built = fs.statSync(id).mtimeMs;
-    const newer = (dir: string): boolean => {
-      for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-        if (e.name === 'node_modules' || e.name === '.next' || e.name.startsWith('.')) continue;
-        const p = path.join(dir, e.name);
-        if (e.isDirectory() ? newer(p) : fs.statSync(p).mtimeMs > built) return true;
-      }
-      return false;
-    };
-    if (!newer(WEB) && !newer(path.join(ROOT, 'lib'))) return;
+/**
+ * The build folder the web tests use, inside web/: `.next` by default, or VF_WEB_DIST_DIR (`.next-<name>`, as
+ * web/next.config.ts accepts) so a run builds and serves its own copy and never replaces a build another process is
+ * serving. A test that builds with a special environment passes its own folder (tests/req-tech-91.spec.ts).
+ */
+export const WEB_DIST = process.env.VF_WEB_DIST_DIR?.trim() || '.next';
+
+/** The file inside a build folder that records what it was built from (sourcesHash, envHash). */
+export const BUILD_STAMP = 'vf-build-stamp.json';
+
+/** The files of lib/ the web app's build compiles: those reached from web/'s imports (`@backend/...`, `../lib/...`). */
+export function libFilesOfWeb(webFiles: string[]): string[] {
+  const LIB = path.join(ROOT, 'lib');
+  const seen = new Set<string>();
+  const resolve = (base: string): string | null => {
+    for (const c of [base, `${base}.ts`, `${base}.tsx`, `${base}.js`, `${base}.mjs`, path.join(base, 'index.ts'), path.join(base, 'index.js')]) {
+      if (fs.existsSync(c) && fs.statSync(c).isFile()) return c;
+    }
+    return null;
+  };
+  const visit = (file: string) => {
+    const text = fs.readFileSync(file, 'utf8');
+    for (const m of text.matchAll(/(?:import|export)\s[^'"]*?from\s*['"]([^'"]+)['"]|import\(\s*['"]([^'"]+)['"]\s*\)|require\(\s*['"]([^'"]+)['"]\s*\)/g)) {
+      const spec = m[1] ?? m[2] ?? m[3];
+      let target: string | null = null;
+      if (spec.startsWith('@backend/')) target = resolve(path.join(LIB, spec.slice('@backend/'.length)));
+      else if (spec.startsWith('.')) target = resolve(path.resolve(path.dirname(file), spec));
+      if (!target || !target.startsWith(LIB + path.sep) || seen.has(target)) continue;
+      seen.add(target);
+      visit(target);
+    }
+  };
+  for (const f of webFiles) if (/\.(ts|tsx|mjs|js)$/.test(f)) visit(f);
+  return [...seen].sort();
+}
+
+/**
+ * A hash of every file the build is made from, by path and CONTENT (not modification times: a file changed and given
+ * an old time, by a checkout, a copy or a restore, is still a change; a file touched without change is not): web/ (but
+ * node_modules, every build folder `.next*`, and next-env.d.ts and *.tsbuildinfo, which Next itself rewrites), and the
+ * files of lib/ the web app imports, directly or through other files of lib/ (libFilesOfWeb). A change elsewhere in
+ * lib/ (another process's work) cannot change the build and does not force one.
+ */
+export function sourcesHash(): string {
+  const webFiles: string[] = [];
+  const walk = (dir: string) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (e.name === 'node_modules' || e.name.startsWith('.next') || e.name === 'next-env.d.ts' || e.name.endsWith('.tsbuildinfo')) continue;
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) walk(p);
+      else if (e.isFile()) webFiles.push(p);
+    }
+  };
+  walk(WEB);
+  const h = createHash('sha256');
+  for (const f of [...webFiles.sort(), ...libFilesOfWeb(webFiles)]) h.update(`${path.relative(ROOT, f)}\0`).update(fs.readFileSync(f)).update('\0');
+  return h.digest('hex');
+}
+
+const envHash = (env: Record<string, string>) => createHash('sha256').update(JSON.stringify(Object.entries(env).sort())).digest('hex');
+
+/**
+ * Whether the build in `dist` was made from the sources as they are now (and, unless `anyEnv`, with this build
+ * environment), by the stamp recorded in it at the end of the build. A build with no stamp (made by hand, or by an older
+ * helper) is not fresh.
+ */
+export function buildIsFresh(dist = WEB_DIST, extraEnv: Record<string, string> = {}, o: { anyEnv?: boolean } = {}): boolean {
+  try {
+    const stamp = JSON.parse(fs.readFileSync(path.join(WEB, dist, BUILD_STAMP), 'utf8')) as { sources?: string; env?: string };
+    if (!fs.existsSync(path.join(WEB, dist, 'BUILD_ID'))) return false;
+    return stamp.sources === sourcesHash() && (o.anyEnv === true || stamp.env === envHash(extraEnv));
+  } catch {
+    return false;
   }
-  execFileSync(process.execPath, [path.join(WEB, 'node_modules', 'next', 'dist', 'bin', 'next'), 'build'], {
-    cwd: WEB, stdio: 'pipe', env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? os.tmpdir(), NEXT_TELEMETRY_DISABLED: '1', ...extraEnv }, timeout: 600_000,
-  });
+}
+
+/**
+ * Builds web/ (next build) into `dist` unless that folder holds a build of the current sources (and build environment;
+ * `anyEnv`: any). Returns whether it built. A web test must never serve a build older than the sources.
+ */
+export function ensureBuilt(force = false, extraEnv: Record<string, string> = {}, dist = WEB_DIST, o: { anyEnv?: boolean } = {}): boolean {
+  if (!force && buildIsFresh(dist, extraEnv, o)) return false;
+  const sources = sourcesHash();
+  // Next rewrites tsconfig.json (adds `<folder>/types/**`) and next-env.d.ts (imports `<folder>/types/...`) for a build
+  // folder: a test's folder is not kept in them.
+  const kept = ['tsconfig.json', 'next-env.d.ts'].map((f) => path.join(WEB, f)).filter((f) => fs.existsSync(f)).map((f) => [f, fs.readFileSync(f, 'utf8')] as const);
+  try {
+    execFileSync(process.execPath, [path.join(WEB, 'node_modules', 'next', 'dist', 'bin', 'next'), 'build'], {
+      cwd: WEB, stdio: 'pipe', env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? os.tmpdir(), NEXT_TELEMETRY_DISABLED: '1', ...extraEnv, ...(dist === '.next' ? {} : { VF_WEB_DIST_DIR: dist }) }, timeout: 600_000,
+    });
+  } finally {
+    for (const [f, text] of kept) if (fs.readFileSync(f, 'utf8') !== text) fs.writeFileSync(f, text);
+  }
+  // Recorded only after a build that succeeded, from the sources as they were when it began: a file changed during the
+  // build makes the next check rebuild.
+  fs.writeFileSync(path.join(WEB, dist, BUILD_STAMP), JSON.stringify({ sources, env: envHash(extraEnv) }));
+  return true;
 }
 
 function waitForLine(child: ChildProcess, re: RegExp, ms: number, what: string): Promise<RegExpMatchArray> {
@@ -123,12 +202,18 @@ export interface WebApp {
 export interface WebAppOptions {
   worker?: 'dry' | 'none';
   env?: Record<string, string>;
-  /** Skip the build check (a test that built the app itself). */
+  /**
+   * The test built the app itself (with its own build environment): it is not built again for that environment, but
+   * it IS rebuilt (without it) if the sources changed since. A stale build is never served.
+   */
   noBuild?: boolean;
+  /** The build folder inside web/ to serve (default WEB_DIST). */
+  dist?: string;
 }
 
 export async function startWebApp(label: string, o: WebAppOptions = {}): Promise<WebApp> {
-  if (!o.noBuild) ensureBuilt();
+  const dist = o.dist ?? WEB_DIST;
+  ensureBuilt(false, {}, dist, { anyEnv: o.noBuild === true });
   const db = await createLedgerTestDb(label, { poolSize: 6 });
   const appRole = `vf_web_${label.replace(/[^a-z0-9]/gi, '').toLowerCase()}_${randomBytes(4).toString('hex')}`;
   const pw = randomBytes(12).toString('hex');
@@ -189,6 +274,7 @@ export async function startWebApp(label: string, o: WebAppOptions = {}): Promise
     SCREENING_SECRET: screeningSecret,
     MEDIA_LINK_SECRET: randomBytes(24).toString('hex'),
     VF_TEST_STRIPE_API_BASE: stripe.url,
+    ...(dist === '.next' ? {} : { VF_WEB_DIST_DIR: dist }),
   };
   // The app's port must be known before it starts (APP_ORIGIN): take a free one.
   const free = await new Promise<number>((resolve) => {

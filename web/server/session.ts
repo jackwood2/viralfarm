@@ -44,9 +44,26 @@ export async function ensureCreator(userId: string): Promise<string> {
   return found.rows[0].id as string;
 }
 
+/**
+ * The creator account of a user, remembered in this process for CREATOR_CACHE_MS (the row never changes once made: a
+ * user's creator id is fixed), so a page that polls costs no database work to say who is asking. The session itself is
+ * verified on every request (signedInUser).
+ */
+const known = new Map<string, { creatorId: string; at: number }>();
+const CREATOR_CACHE_MS = 5 * 60_000;
+export async function creatorFor(userId: string): Promise<string> {
+  const now = Date.now();
+  const hit = known.get(userId);
+  if (hit && hit.at > now - CREATOR_CACHE_MS) return hit.creatorId;
+  const creatorId = await ensureCreator(userId);
+  if (known.size > 50_000) known.clear();
+  known.set(userId, { creatorId, at: now });
+  return creatorId;
+}
+
 /** The signed-in creator, or throws Unauthenticated. Every page and API route but the exceptions of REQ-PROD-39 calls it. */
 export async function requireCreator(): Promise<Creator> {
   const u = await signedInUser();
   if (!u) throw new Unauthenticated();
-  return { ...u, creatorId: await ensureCreator(u.userId) };
+  return { ...u, creatorId: await creatorFor(u.userId) };
 }

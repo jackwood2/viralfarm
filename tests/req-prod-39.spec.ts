@@ -12,9 +12,11 @@ const PAGES = ['/', '/credits', `/projects/${SOME_ID}`];
 const API: [string, string][] = [
   ['GET', '/api/me'], ['GET', '/api/credits'], ['GET', '/api/projects'], ['POST', '/api/projects'],
   ['GET', `/api/projects/${SOME_ID}`], ['POST', `/api/projects/${SOME_ID}/send`], ['POST', `/api/projects/${SOME_ID}/stop`],
-  ['POST', `/api/projects/${SOME_ID}/references`], ['GET', `/api/media/video?p=${SOME_ID}&f=${SOME_ID}&e=1&s=x`],
-  ['GET', `/api/media/reference?p=${SOME_ID}&f=${SOME_ID}&e=1&s=x`], ['POST', '/api/payments/checkout'], ['POST', '/api/payments/portal'],
-  ['GET', '/api/no-such-route'],
+  // The local store's signed-link route (the earlier /api/media/video and /api/media/reference were removed in 7c6ab58;
+  // their paths are now no route at all, like the last line).
+  ['POST', `/api/projects/${SOME_ID}/references`], ['GET', '/api/media/file?t=x'],
+  ['POST', '/api/payments/checkout'], ['POST', '/api/payments/portal'],
+  ['GET', '/api/no-such-route'], ['GET', `/api/media/video?p=${SOME_ID}&f=${SOME_ID}&e=1&s=x`],
 ];
 
 describe('REQ-PROD-39: signed out, nothing but the sign-in pages and the webhook', () => {

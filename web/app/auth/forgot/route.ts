@@ -1,13 +1,13 @@
 // POST /auth/forgot {email}: asks Supabase Auth to email a link to choose a new password (REQ-PROD-41). The same answer
 // whether or not an account exists.
-import { assertSameOrigin, errorResponse, json, readJson } from '@/server/http';
+import { assertSameOrigin, BODY, errorResponse, json, readJson } from '@/server/http';
 import { supabaseServer } from '@/server/supabase';
 import { authMessage, callbackUrl, emailOf, MESSAGES } from '@/server/auth';
 
 export async function POST(req: Request): Promise<Response> {
   try {
     assertSameOrigin(req);
-    const b = await readJson(req);
+    const b = await readJson(req, BODY.auth);
     const email = emailOf(b.email);
     if (!email) return json({ error: MESSAGES.badEmail }, 400);
     const supabase = await supabaseServer();

@@ -1,20 +1,14 @@
 'use client';
 // The list of the creator's projects with their states, and the form to start one (REQ-PROD-73).
 import Link from 'next/link';
-import { useEffect, useState, type FormEvent } from 'react';
-import { getJson } from './api';
+import { useState, type FormEvent } from 'react';
+import { usePoll } from './poll';
 
 export interface ProjectItem { id: string; title: string | null; createdAt: string; status: string; statusLabel: string; hasVideo: boolean }
 
 export function ProjectsList({ initial, pollMs }: { initial: ProjectItem[]; pollMs: number }) {
   const [items, setItems] = useState(initial);
-  useEffect(() => {
-    const t = setInterval(async () => {
-      const r = await getJson<{ projects?: ProjectItem[] }>('/api/projects');
-      if (r.ok && r.body.projects) setItems(r.body.projects);
-    }, pollMs);
-    return () => clearInterval(t);
-  }, [pollMs]);
+  usePoll<{ projects?: ProjectItem[] }>('/api/projects', pollMs, (b) => { if (b.projects) setItems(b.projects); });
   if (!items.length) return <p className="muted">No projects yet. Start one above.</p>;
   return (
     <ul data-testid="projects">

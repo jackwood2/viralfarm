@@ -32,7 +32,8 @@ import { ACTIVE_STATUSES } from './plan';
 import { checkRoleName, lockCreator, withRole } from './role';
 import { verifyStripeSignature } from './signature';
 import type { StripeClient, StripeObject } from './stripe';
-import { fetchSubscription, isLive, settleDuplicates, type SubscriptionCopy } from './subscriptions';
+import { fetchSubscription, isLive, settleDuplicates, type Settled, type SubscriptionCopy } from './subscriptions';
+import { claimCreator, NOTICE_WAIT_MS, releaseClaim, STRIPE_WORK_MS } from './claim';
 
 export interface WebhookDeps {
   pool: pg.Pool;
@@ -201,7 +202,11 @@ export async function handleStripeEvent(deps: WebhookDeps, event: StripeEvent): 
   } else {
     apply = await prepare(deps, event, env);
   }
+  return applyEvent(deps, event, env, apply);
+}
 
+/** The event's one transaction: everything it writes, and its own record. Retried on a serialization failure. */
+async function applyEvent(deps: WebhookDeps, event: StripeEvent, env: Env, apply: Apply): Promise<HandleResult> {
   for (let attempt = 1; ; attempt++) {
     const client = await deps.pool.connect();
     try {
@@ -278,18 +283,28 @@ async function creatorOfCustomer(deps: WebhookDeps, customer: string | null): Pr
 }
 
 /**
- * A creator never holds two live subscriptions (subscriptions.ts): run inside the event's transaction, under the
- * creator's lock (lockCreator, an advisory lock: SELECT ... FOR UPDATE would need UPDATE rights on payments_customers,
- * which service_role does not hold). Every live subscription but one is cancelled at Stripe now; the cancelled copies
- * are stored and the cancellation raised. Returns the ids cancelled.
+ * A creator never holds two live subscriptions (subscriptions.ts). Settled BEFORE the event's transaction, under the
+ * creator's claim (claim.ts; the plan page takes the same one, so the two never decide at the same time), with no
+ * database connection or lock held while Stripe is asked: every live subscription but one is cancelled at Stripe now.
+ * The claim covers the Stripe requests only and is given back at once: what they changed is written by the event's
+ * transaction (settledIn), which takes the creator's lock as every payment write does.
  */
-async function settleCustomer(tx: Tx, ctx: Ctx, stripe: StripeClient, creatorId: string, customer: string): Promise<Set<string>> {
-  const r = await settleDuplicates(stripe, customer);
-  for (const c of r.cancelled) await storeSubscription(tx, creatorId, c);
-  if (r.cancelled.length) {
-    await ctx.alert('payment_second_subscription', { creator: creatorId, keeper: r.keeper, cancelled: r.cancelled.map((c) => c.id) });
+async function settleOutside(deps: WebhookDeps, creatorId: string, customer: string): Promise<{ settled: Settled; creatorId: string }> {
+  const token = await claimCreator(deps.pool, deps.dbRole, creatorId, { waitMs: NOTICE_WAIT_MS });
+  try {
+    return { settled: await settleDuplicates(deps.stripe.within(STRIPE_WORK_MS), customer), creatorId };
+  } finally {
+    await releaseClaim(deps.pool, deps.dbRole, creatorId, token).catch(() => {});
   }
-  return new Set(r.cancelled.map((c) => c.id));
+}
+
+/** In the event's transaction: the cancelled copies are stored and the cancellation raised. Returns the ids cancelled. */
+async function settledIn(tx: Tx, ctx: Ctx, s: { settled: Settled; creatorId: string }): Promise<Set<string>> {
+  for (const c of s.settled.cancelled) await storeSubscription(tx, s.creatorId, c);
+  if (s.settled.cancelled.length) {
+    await ctx.alert('payment_second_subscription', { creator: s.creatorId, keeper: s.settled.keeper, cancelled: s.settled.cancelled.map((c) => c.id) });
+  }
+  return new Set(s.settled.cancelled.map((c) => c.id));
 }
 
 /** Stores the copy unless a later-fetched copy is stored already; then sets creators.has_active_plan from all of them. */
@@ -396,12 +411,13 @@ async function prepareInvoicePaid(deps: WebhookDeps, invoiceId: string, env: Env
   if (typeof start !== 'number') return alertOnly('payment_unexpected_invoice', creatorId, { invoice: inv.id, why: 'no line period' });
   const billingMonth = utcMonth(start);
   const sub = await fetchSubscription(deps.stripe, subscriptionId);
+  const settle = await settleOutside(deps, creatorId, customer as string);
 
   return async (tx, ctx) => {
     await lockCreator(tx, creatorId);
     if (sub && sub.customer === customer) await storeSubscription(tx, creatorId, sub);
     const detail = { invoice: inv.id, subscription: subscriptionId, billingMonth };
-    const cancelledNow = await settleCustomer(tx, ctx, deps.stripe, creatorId, customer as string);
+    const cancelledNow = await settledIn(tx, ctx, settle);
     // The paid invoice of a second subscription (cancelled now, or earlier by us): nothing granted; the creator was
     // charged, so it is raised for a refund by hand (DECISIONS-PENDING 92: no automatic refund for the pilot).
     if (cancelledNow.has(subscriptionId) || (sub?.id === subscriptionId && sub.cancelledAsDuplicate)) {
@@ -494,10 +510,11 @@ async function prepareCheckoutCompleted(deps: WebhookDeps, sessionId: string): P
     if (s.mode !== 'subscription') return alertOnly('payment_checkout_mismatch', rec.creatorId, { session: s.id, why: `mode ${String(s.mode)}` });
     // The plan's credits come with its paid invoice (invoice.paid); here only the subscription's state is recorded.
     const sub = await fetchSubscription(deps.stripe, idOf(s.subscription));
+    const settle = await settleOutside(deps, rec.creatorId, rec.customer);
     return async (tx, ctx) => {
       await lockCreator(tx, rec.creatorId);
       if (sub && sub.customer === rec.customer) await storeSubscription(tx, rec.creatorId, sub);
-      await settleCustomer(tx, ctx, deps.stripe, rec.creatorId, rec.customer);
+      await settledIn(tx, ctx, settle);
       const detail = { session: s.id, subscription: sub?.id ?? null, status: sub?.status ?? null };
       return { outcome: ctx.alerts.length ? 'alerted' : 'recorded', creatorId: rec.creatorId, detail };
     };
@@ -556,10 +573,11 @@ async function prepareSubscription(deps: WebhookDeps, subscriptionId: string, ty
   if (!sub) return alertOnly('payment_unknown_object', null, { subscription: subscriptionId });
   const creatorId = await creatorOfCustomer(deps, sub.customer);
   if (!creatorId) return alertOnly('payment_unknown_customer', null, { subscription: sub.id, customer: sub.customer });
+  const settle = isLive(sub.status) ? await settleOutside(deps, creatorId, sub.customer) : null;
   return async (tx, ctx) => {
     await lockCreator(tx, creatorId);
     await storeSubscription(tx, creatorId, sub);
-    if (isLive(sub.status)) await settleCustomer(tx, ctx, deps.stripe, creatorId, sub.customer);
+    if (settle) await settledIn(tx, ctx, settle);
     const detail = { subscription: sub.id, status: sub.status };
     if (type === 'customer.subscription.deleted' || sub.status === 'canceled') {
       await ctx.alert('payment_subscription_cancelled', { creator: creatorId, ...detail });

@@ -8,7 +8,8 @@ import type { Db, Tx } from '../credits/db';
 import { readAddresses, readPacks, readPlan, type Env } from './config';
 import { PaymentsError, PlanNeedsPaymentError } from './errors';
 import { ACTIVE_STATUSES, NEEDS_PAYMENT_STATUSES, type ReadOptions } from './plan';
-import { checkRoleName, lockCreator, withRole } from './role';
+import { checkRoleName, withRole } from './role';
+import { assertClaimHeld, CHECKOUT_WAIT_MS, claimCreator, readCheckoutLimit, releaseClaim, STRIPE_WORK_MS } from './claim';
 import { isLive, listSubscriptions } from './subscriptions';
 import { StripeApiError, type StripeClient, type StripeObject } from './stripe';
 
@@ -96,40 +97,75 @@ function hostedPage(s: StripeObject, mode: 'subscription' | 'payment'): HostedPa
 /** How long a page we opened may still be open at Stripe: at most 24 hours after it was made (Stripe's longest expiry). */
 const PAGE_LIFETIME_HOURS = 25;
 
-/**
- * Expires every plan page (subscription mode) the customer still has open at Stripe: those Stripe lists, and those we
- * recorded in the last day (in case Stripe's list lags). Stripe: "A Checkout Session can be expired when it is in one
- * of these statuses: open"; "After it expires, a customer can't complete a Checkout Session". A page that can no longer
- * be expired because it was just paid means a subscription is on its way: refused (`already_subscribed`).
- */
-async function expireOpenPlanPages(tx: Tx, deps: PaymentsDeps, creatorId: string, customer: string): Promise<void> {
-  const open = new Map<string, StripeObject>();
-  const list = await deps.stripe.request('GET', '/v1/checkout/sessions', { customer, status: 'open', limit: 100 });
-  for (const s of (Array.isArray(list.data) ? list.data : []) as StripeObject[]) {
-    if (s.mode === 'subscription' && s.status === 'open') open.set(s.id, s);
-  }
-  const { rows } = await tx.query(
+/** The plan pages we recorded for the creator in the last day (a short transaction of its own). */
+async function recordedPlanPages(deps: PaymentsDeps, creatorId: string): Promise<string[]> {
+  const { rows } = await withRole(deps.db, deps.dbRole, (tx) => tx.query(
     `select stripe_session_id from public.payments_checkouts
       where creator_id = $1 and kind = 'plan' and created_at > now() - make_interval(hours => $2)
       order by created_at desc limit 10`,
     [creatorId, PAGE_LIFETIME_HOURS],
-  );
-  for (const r of rows) {
-    const id = r.stripe_session_id as string;
+  ));
+  return rows.map((r) => r.stripe_session_id as string);
+}
+
+/**
+ * Expires every plan page (subscription mode) the customer still has open at Stripe: those Stripe lists, and those we
+ * recorded in the last day (in case Stripe's list lags). Stripe: "A Checkout Session can be expired when it is in one
+ * of these statuses: open"; "After it expires, a customer can't complete a Checkout Session". A page that can no longer
+ * be expired because it was just paid means a subscription is on its way: refused (`already_subscribed`). Run under
+ * the creator's claim, with no database connection held.
+ */
+async function expireOpenPlanPages(stripe: StripeClient, customer: string, recorded: string[]): Promise<void> {
+  const open = new Map<string, StripeObject>();
+  const list = await stripe.request('GET', '/v1/checkout/sessions', { customer, status: 'open', limit: 100 });
+  for (const s of (Array.isArray(list.data) ? list.data : []) as StripeObject[]) {
+    if (s.mode === 'subscription' && s.status === 'open') open.set(s.id, s);
+  }
+  for (const id of recorded) {
     if (open.has(id)) continue;
-    const s = await deps.stripe.retrieve(`/v1/checkout/sessions/${encodeURIComponent(id)}`);
+    const s = await stripe.retrieve(`/v1/checkout/sessions/${encodeURIComponent(id)}`);
     if (s && s.status === 'open') open.set(id, s);
   }
   for (const id of open.keys()) {
     try {
-      await deps.stripe.request('POST', `/v1/checkout/sessions/${encodeURIComponent(id)}/expire`);
+      await stripe.request('POST', `/v1/checkout/sessions/${encodeURIComponent(id)}/expire`);
     } catch (e) {
       if (!(e instanceof StripeApiError)) throw e;
-      const now = await deps.stripe.retrieve(`/v1/checkout/sessions/${encodeURIComponent(id)}`);
+      const now = await stripe.retrieve(`/v1/checkout/sessions/${encodeURIComponent(id)}`);
       if (now?.status === 'expired') continue;
       if (now?.status === 'complete') throw new PaymentsError('a plan page of this creator was just paid; the plan is on its way', 'already_subscribed');
       throw e;
     }
+  }
+}
+
+/**
+ * Runs `work` under the creator's claim (claim.ts): its Stripe requests within STRIPE_WORK_MS, no connection held
+ * meanwhile; `record` is the short transaction that writes what Stripe answered, refused unless the claim is still
+ * ours. A page Stripe made that could not be recorded is expired again (best effort), so no page stays open unrecorded.
+ */
+async function underClaim(
+  deps: PaymentsDeps,
+  creatorId: string,
+  work: (stripe: StripeClient) => Promise<{ page: HostedPage; record: (tx: Tx) => Promise<unknown> }>,
+): Promise<HostedPage> {
+  const env = deps.env ?? process.env;
+  const token = await claimCreator(deps.db, deps.dbRole, creatorId, { waitMs: CHECKOUT_WAIT_MS, count: readCheckoutLimit(env) });
+  try {
+    const stripe = deps.stripe.within(STRIPE_WORK_MS);
+    const { page, record } = await work(stripe);
+    try {
+      await withRole(deps.db, deps.dbRole, async (tx) => {
+        await assertClaimHeld(tx, creatorId, token);
+        await record(tx);
+      });
+    } catch (e) {
+      await deps.stripe.within(10_000).request('POST', `/v1/checkout/sessions/${encodeURIComponent(page.sessionId)}/expire`).catch(() => {});
+      throw e;
+    }
+    return page;
+  } finally {
+    await releaseClaim(deps.db, deps.dbRole, creatorId, token).catch(() => {});
   }
 }
 
@@ -150,7 +186,10 @@ async function portalFor(deps: PaymentsDeps, customer: string): Promise<{ url: s
  *     subscription of theirs that is past_due, unpaid, incomplete or paused: they pay it in the portal;
  *   - any plan page of theirs still open at Stripe is expired before the new one is opened, so two tabs or a double
  *     click leave one page that can be paid.
- * All of it under the creator's lock (the receiver's too), so two calls at once run one after the other.
+ * All of it under the creator's claim (claim.ts; the receiver takes the same one when it settles a second
+ * subscription), so two calls at once run one after the other; no database connection or lock is held while Stripe is
+ * asked. Counted against the per-creator limit on payment pages (CHECKOUT_LIMIT): CheckoutLimitError beyond it;
+ * ClaimBusyError when another payment request of the creator did not finish within CHECKOUT_WAIT_MS.
  */
 export async function startPlanCheckout(deps: PaymentsDeps, input: { creatorId: string }): Promise<HostedPage> {
   const env = deps.env ?? process.env;
@@ -158,17 +197,16 @@ export async function startPlanCheckout(deps: PaymentsDeps, input: { creatorId: 
   const pages = readAddresses(env);
   const creatorId = creatorIdOf(input.creatorId);
   const customer = await ensureCustomer(deps, creatorId);
-  return withRole(deps.db, deps.dbRole, async (tx) => {
-    await lockCreator(tx, creatorId);
+  return underClaim(deps, creatorId, async (stripe) => {
     // Stripe's current list decides, not our copy (a notice may not have arrived yet, in either direction).
-    const live = (await listSubscriptions(deps.stripe, customer)).filter((s) => isLive(s.status));
+    const live = (await listSubscriptions(stripe, customer)).filter((s) => isLive(s.status));
     if (live.some((s) => s.status === 'active' || s.status === 'trialing')) {
       throw new PaymentsError('this creator already has an active plan at Stripe; open the portal to change it', 'already_subscribed');
     }
     const overdue = live.find((s) => (NEEDS_PAYMENT_STATUSES as readonly string[]).includes(s.status));
-    if (overdue) throw new PlanNeedsPaymentError((await portalFor(deps, customer)).url, overdue.status);
-    await expireOpenPlanPages(tx, deps, creatorId, customer);
-    const s = await deps.stripe.request('POST', '/v1/checkout/sessions', {
+    if (overdue) throw new PlanNeedsPaymentError((await portalFor({ ...deps, stripe }, customer)).url, overdue.status);
+    await expireOpenPlanPages(stripe, customer, await recordedPlanPages(deps, creatorId));
+    const s = await stripe.request('POST', '/v1/checkout/sessions', {
       mode: 'subscription',
       customer,
       client_reference_id: creatorId,
@@ -180,19 +218,22 @@ export async function startPlanCheckout(deps: PaymentsDeps, input: { creatorId: 
       subscription_data: { metadata: { creator_id: creatorId } },
     });
     const page = hostedPage(s, 'subscription');
-    await tx.query(
-      `insert into public.payments_checkouts (stripe_session_id, creator_id, stripe_customer_id, kind, price_id, amount_cents, currency, had_paid_plan)
-       values ($1, $2, $3, 'plan', $4, $5, $6, false)`,
-      [page.sessionId, creatorId, customer, plan.priceId, plan.amountCents, plan.currency],
-    );
-    return page;
+    return {
+      page,
+      record: (tx) => tx.query(
+        `insert into public.payments_checkouts (stripe_session_id, creator_id, stripe_customer_id, kind, price_id, amount_cents, currency, had_paid_plan)
+         values ($1, $2, $3, 'plan', $4, $5, $6, false)`,
+        [page.sessionId, creatorId, customer, plan.priceId, plan.amountCents, plan.currency],
+      ),
+    };
   });
 }
 
 /**
  * REQ-MON-13: a credit pack's hosted payment page (one-off payment, quantity one, not adjustable). Refused
  * (`no_paid_plan`) unless the creator has an active plan. The pack's credits and price are recorded here, from our
- * settings, with the page; the webhook grants what is recorded, never what the notice says.
+ * settings, with the page; the webhook grants what is recorded, never what the notice says. Under the creator's claim
+ * and counted against the same limit as the plan's page.
  */
 export async function startPackCheckout(deps: PaymentsDeps, input: { creatorId: string; packKey: string }): Promise<HostedPage> {
   const env = deps.env ?? process.env;
@@ -206,23 +247,27 @@ export async function startPackCheckout(deps: PaymentsDeps, input: { creatorId: 
     if (!(await activePlanIn(tx, creatorId))) throw new PaymentsError('extra credits are sold only on a paid plan (REQ-MON-13)', 'no_paid_plan');
   });
   const customer = await ensureCustomer(deps, creatorId);
-  const s = await deps.stripe.request('POST', '/v1/checkout/sessions', {
-    mode: 'payment',
-    customer,
-    client_reference_id: creatorId,
-    line_items: [{ price: pack.priceId, quantity: 1 }],
-    success_url: pages.successUrl,
-    cancel_url: pages.cancelUrl,
-    metadata: { creator_id: creatorId, kind: 'pack', pack: pack.key },
-    payment_intent_data: { metadata: { creator_id: creatorId, pack: pack.key } },
+  return underClaim(deps, creatorId, async (stripe) => {
+    const s = await stripe.request('POST', '/v1/checkout/sessions', {
+      mode: 'payment',
+      customer,
+      client_reference_id: creatorId,
+      line_items: [{ price: pack.priceId, quantity: 1 }],
+      success_url: pages.successUrl,
+      cancel_url: pages.cancelUrl,
+      metadata: { creator_id: creatorId, kind: 'pack', pack: pack.key },
+      payment_intent_data: { metadata: { creator_id: creatorId, pack: pack.key } },
+    });
+    const page = hostedPage(s, 'payment');
+    return {
+      page,
+      record: (tx) => tx.query(
+        `insert into public.payments_checkouts (stripe_session_id, creator_id, stripe_customer_id, kind, pack_key, price_id, amount_cents, currency, credits, had_paid_plan)
+         values ($1, $2, $3, 'pack', $4, $5, $6, $7, $8, true)`,
+        [page.sessionId, creatorId, customer, pack.key, pack.priceId, pack.amountCents, pack.currency, pack.credits],
+      ),
+    };
   });
-  const page = hostedPage(s, 'payment');
-  await withRole(deps.db, deps.dbRole, (tx) => tx.query(
-    `insert into public.payments_checkouts (stripe_session_id, creator_id, stripe_customer_id, kind, pack_key, price_id, amount_cents, currency, credits, had_paid_plan)
-     values ($1, $2, $3, 'pack', $4, $5, $6, $7, $8, true)`,
-    [page.sessionId, creatorId, customer, pack.key, pack.priceId, pack.amountCents, pack.currency, pack.credits],
-  ));
-  return page;
 }
 
 /** Stripe's hosted customer portal (cancel the plan, change the card). Needs a customer: one who has paid before. */

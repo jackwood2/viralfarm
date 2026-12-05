@@ -17,7 +17,7 @@ import { CREDIT, newCreator } from './helpers/credits-db';
 import { createLedgerTestDb } from './helpers/ledger-db';
 import {
   startPlanCheckout, startPackCheckout, startPortal, planFor, hasActivePlan, customerOf, ensureCustomer, signStripePayload,
-  createStripeWebhookHandler, PaymentsError, PlanNeedsPaymentError,
+  createStripeWebhookHandler, PaymentsError, PlanNeedsPaymentError, claimCreator, releaseClaim,
 } from '../lib/payments';
 
 let h: PaymentsHarness;
@@ -341,7 +341,7 @@ describe('the mutation survivors of slice D', () => {
     expect(await activePlanFlag(h, creatorId)).toBe(true);
   });
 
-  it('W25: the receiver serializes a creator\'s payment writes on the creator lock that the plan page also takes', async () => {
+  it('W25: the receiver serializes a creator\'s payment writes on the creator lock; the plan page waits for the creator\'s claim, holding nothing', async () => {
     const creatorId = await h.creator();
     const s = await subscribe(h, creatorId, '2027-01');
     const holder = await h.t.pool.connect();
@@ -358,21 +358,23 @@ describe('the mutation survivors of slice D', () => {
     } finally {
       holder.release();
     }
-    // The plan page takes the same lock.
-    const holder2 = await h.t.pool.connect();
+    // The plan page and a notice that settles a second subscription at Stripe share the creator's CLAIM instead
+    // (lib/payments/claim.ts, migration 20261205070000): a row with an expiry, taken and given back in short
+    // transactions, so no database connection or lock is held while Stripe is asked (verification of 2026-12-05, B1
+    // new fault 1). While another holds it, the plan page waits for it (holding nothing) and then opens.
     const other = await h.creator();
+    await ensureCustomer(h.deps, other);
+    const token = await claimCreator(h.t.pool, undefined, other, { waitMs: 1000 });
     let opened = false;
-    try {
-      await holder2.query('begin');
-      await holder2.query(`select pg_advisory_xact_lock(hashtextextended($1, 7042))`, [`payments_creator:${other}`]);
-      const p = startPlanCheckout(h.deps, { creatorId: other }).then((r) => ((opened = true), r));
-      await new Promise((r) => setTimeout(r, 600));
-      expect(opened, 'the plan page waits for the creator lock').toBe(false);
-      await holder2.query('commit');
-      expect((await p).url).toMatch(/^https:\/\//);
-    } finally {
-      holder2.release();
-    }
+    const p = startPlanCheckout(h.deps, { creatorId: other }).then((r) => ((opened = true), r));
+    await new Promise((r) => setTimeout(r, 600));
+    expect(opened, 'the plan page waits for the creator\'s claim').toBe(false);
+    // Meanwhile nothing of the pool is held: another creator's statement runs at once.
+    const t0 = Date.now();
+    await h.t.pool.query('select 1');
+    expect(Date.now() - t0).toBeLessThan(500);
+    await releaseClaim(h.t.pool, undefined, other, token);
+    expect((await p).url).toMatch(/^https:\/\//);
   });
 
   it('W26: a subscription updated to canceled (not deleted) is raised as cancelled and the plan flag drops', async () => {

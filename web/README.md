@@ -20,6 +20,22 @@ plain data from `server/views.ts`.
 | Projects, the conversation, the video, credits and paying | `app/(app)/*`, `app/api/*`, `components/*`, `server/views.ts` |
 | Stripe's notices, raw body to lib/payments' receiver | `app/api/stripe/webhook/route.ts` |
 
+What every answer carries (`server/headers.ts`, set by `proxy.ts` and by the routes): a content security policy (pages:
+`default-src 'self'; script-src 'self' 'nonce-<per request>' 'strict-dynamic'; style-src 'self'; img-src 'self';
+media-src 'self' <SUPABASE_URL>; connect-src 'self' <SUPABASE_URL>; font-src 'self'; manifest-src 'self'; frame-src
+'none'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'` (+ `upgrade-insecure-requests` on
+https); anything under `/api/`: `default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`),
+HSTS, `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: same-origin`, `Cache-Control: private, no-store`. Every
+page is rendered per request (the nonce).
+
+Bodies (`server/bodies.ts`): a request WITH a body does not go through the proxy (its matcher), because Next.js waits
+for the whole body whenever the proxy runs; each route checks the origin and the session first, then reads its body as
+it arrives up to what it needs (`readBody`), 413 past it. Polling (`server/limits.ts`, `components/poll.ts`): a bucket
+per signed-in user (`POLL_BURST` 40, `POLL_PER_SECOND` 2, per server process), 429 with Retry-After given after a pause;
+the project and credits pages send the stamp of what they show (`since`) and get `{unchanged: true}` from one query.
+What a creator is told: plain words only (`server/plain.ts`); a withheld detail or a fault goes to the log and an
+`alerts` row (`web_detail_withheld`, `web_server_error`, at most one a minute per kind).
+
 The work is done by a separate process, `tools/worker/run-worker.ts` (the project worker, the screening service the
 app calls, stop requests, carrying on after credits arrive).
 
@@ -53,7 +69,8 @@ the root `.env`. Names: `web/.env.example`.
 
 ## Tests
 
-`tests/req-prod-38` ... `41`, `73` ... `77`, `tests/req-tech-91`, `92` (each its own vitest run), on the built app in
+`tests/req-prod-38` ... `41`, `73` ... `77`, `tests/req-tech-91`, `92`, `tests/web-fix-surface` (each its own vitest
+run; `VF_WEB_DIST_DIR=.next-<name>` builds and serves a folder of its own, `req-tech-91` always `.next-tech91`), on the built app in
 Chrome, local Postgres, `tests/helpers/auth-standin.ts` for Supabase Auth, `tests/helpers/stripe-standin.ts` for Stripe,
 the worker in `--dry` mode. `tests/web-supabase-remote.spec.ts` runs against the real project with
 `SUPABASE_REMOTE_TESTS=1`.

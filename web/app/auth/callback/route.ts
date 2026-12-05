@@ -39,7 +39,8 @@ export async function GET(request: NextRequest): Promise<Response> {
       return NextResponse.redirect(new URL('/auth/error', origin), 303);
     }
     await ensureCreator(userId);
-    return NextResponse.redirect(new URL(type === 'recovery' ? '/reset-password' : next, origin), 303);
+    const to = new URL(type === 'recovery' ? '/reset-password' : next, origin);
+    return NextResponse.redirect(to.origin === origin ? to : new URL('/', origin), 303);
   } catch {
     return fail('link_invalid');
   }

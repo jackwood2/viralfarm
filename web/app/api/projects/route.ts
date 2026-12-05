@@ -2,8 +2,8 @@
 // POST /api/projects (multipart: description, wants = "plan" | "video", pictures...): a new project, its reference
 // pictures (within REQ-PROD-69's limits: lib/projects reduces and counts them), and the idea sent (screened first).
 import { balance, } from '@backend/credits';
-import { addReference, createProject, FfmpegMedia, readProjectSetting } from '@backend/projects';
-import { asCreator, asCreatorChanging, HttpError, json } from '@/server/http';
+import { addReference, createProject, FfmpegMedia, ProjectsError, readProjectSetting } from '@backend/projects';
+import { asCreatorChanging, asCreatorPolling, creatorMessage, HttpError, json, readBody } from '@/server/http';
 import { projectsView } from '@/server/views';
 import { pool } from '@/server/db';
 import { store } from '@/server/store';
@@ -13,17 +13,18 @@ import { UPLOAD_MAX_BYTES } from '@/server/constants';
 export const dynamic = 'force-dynamic';
 
 export async function GET(): Promise<Response> {
-  return asCreator(async (c) => json(await projectsView(c.creatorId)));
+  return asCreatorPolling(async (c) => json(await projectsView(c.creatorId)));
 }
 
 export async function POST(req: Request): Promise<Response> {
   return asCreatorChanging(req, async (c) => {
-    const declared = Number(req.headers.get('content-length') ?? NaN);
     const maxCount = readProjectSetting('REFERENCE_MAX_COUNT');
-    if (Number.isFinite(declared) && declared > UPLOAD_MAX_BYTES * maxCount + 100_000) throw new HttpError(413, 'Too large.');
+    // Read only after the origin and the session were checked, and only up to the most the form can need: the pictures
+    // allowed at their largest, and the text.
+    const raw = await readBody(req, UPLOAD_MAX_BYTES * maxCount + 100_000);
     let form: FormData;
     try {
-      form = await req.formData();
+      form = await new Response(new Uint8Array(raw), { headers: { 'content-type': req.headers.get('content-type') ?? '' } }).formData();
     } catch {
       throw new HttpError(400, 'Send the form.');
     }
@@ -43,8 +44,9 @@ export async function POST(req: Request): Promise<Response> {
         const r = await addReference({ db, store: store(), shrinker: new FfmpegMedia() }, { projectId, creatorId: c.creatorId, bytes: Buffer.from(await p.arrayBuffer()) });
         referenceIds.push(r.referenceId);
       } catch (e) {
-        const m = e instanceof Error ? e.message.replace(/\s*\(([A-Z_]{3,})\)/g, '') : 'refused';
-        return json({ projectId, sent: false, message: `The project was made, but a picture was refused (${m.slice(0, 200)}). Send your idea from the project's page.` }, 201);
+        if (!(e instanceof ProjectsError)) throw e;
+        const m = creatorMessage(e, 'new_project_picture');
+        return json({ projectId, sent: false, message: `The project was made, but a picture was refused: ${m} Send your idea from the project's page.` }, 201);
       }
     }
     const a = await send(projectId, c.creatorId, { kind: 'idea', text, wants, referenceIds: referenceIds.length ? referenceIds : undefined });

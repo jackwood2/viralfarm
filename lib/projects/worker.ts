@@ -93,7 +93,7 @@ export type RunOnceResult =
        * The outcome recorded; `paused_before_run` when the balance was already at zero; `lease_lost` when nothing was
        * recorded; `stopped` when the creator stopped the turn (also a dead worker's turn the creator had asked to stop).
        */
-      outcome: RecordedOutcome['kind'] | 'paused_before_run' | 'lease_lost';
+      outcome: RecordedOutcome['kind'] | 'paused_before_run' | 'lease_lost' | 'handed_over';
       /** Turns of dead workers closed as crashed by this claim. */
       crashed: string[];
     };
@@ -145,6 +145,16 @@ export class ProjectWorker {
 
   private log(entry: Record<string, unknown>) {
     this.o.log?.({ worker: this.o.workerId, ...entry });
+  }
+
+  private draining = false;
+  /**
+   * The worker is stopping (tools/worker/run-worker.ts on SIGTERM): each running turn is stopped right after its NEXT
+   * save point and handed over (handOver): nothing after that save is lost, so nothing is done or charged again, and
+   * another worker carries the same conversation on at once. Stop claiming new work with the loop's own signal.
+   */
+  drain(): void {
+    this.draining = true;
   }
 
   /** Runs until the signal is aborted: a turn when one is waiting, otherwise a pause of idleMs. */
@@ -285,6 +295,48 @@ export class ProjectWorker {
     });
   }
 
+  /**
+   * drain(): the turn stopped right after a save point is closed and its project queued again, in one transaction fenced
+   * on this claim (nothing is written if the lease was lost). The turn is closed as `crashed` (the only outcome the schema
+   * has for a turn that ends without a result) with `ours`, what it was charged, and what was charged after its last save
+   * (nothing: it stopped at that save) as lost; no alert is raised (it was not a fault); the creator is told only that the
+   * work went on. The input counts as delivered if the conversation's record grew, so the next turn resumes it.
+   */
+  private async handOver(c: Claim): Promise<'handed_over' | 'lease_lost'> {
+    const r = await atomically(this.o.pool, async (tx) => {
+      const p = await tx.query(
+        `select 1 from public.projects where id = $1 and fence = $2 and lease_token = $3 and status = 'running' and lease_expires_at > now() for update`,
+        [c.projectId, c.fence, c.token],
+      );
+      if (!p.rows.length) return 'lease_lost' as const;
+      const t = (await tx.query(`select * from public.project_turns where id = $1 and ended_at is null for update`, [c.turnId])).rows[0];
+      if (!t) return 'lease_lost' as const;
+      const cost = await chargedSince(tx, c.projectId, int(t.credit_mark));
+      const lost = await chargedSince(tx, c.projectId, int(t.last_save_credit_mark ?? t.credit_mark));
+      const grew = (await tx.query(`select exists (select 1 from public.project_session_entries where project_id = $1 and seq > $2) as g`, [c.projectId, int(t.session_mark)])).rows[0].g;
+      if (grew) await tx.query(`update public.project_inputs set delivered = true where id = $1 and not delivered`, [t.input_id]);
+      await tx.query(
+        `update public.project_turns set ended_at = now(), outcome = 'crashed', ours = true,
+                outcome_detail = $2::jsonb, internal_reason = $3,
+                cost_usd_micros = $4, micro_credits = $5, lost_cost_usd_micros = $6, lost_micro_credits = $7
+          where id = $1`,
+        [
+          t.id,
+          JSON.stringify({ message: 'The work went on with another of our workers, from where it was saved.' }),
+          `handed over at a save point: worker ${this.o.workerId} was stopping`,
+          cost.usd, cost.credits, lost.usd, lost.credits,
+        ],
+      );
+      await tx.query(
+        `update public.projects set status = 'queued', lease_token = null, lease_holder = null, lease_expires_at = null where id = $1`,
+        [c.projectId],
+      );
+      return 'handed_over' as const;
+    });
+    this.log({ event: r === 'handed_over' ? 'turn.handed_over' : 'lease.lost', projectId: c.projectId, turnId: c.turnId });
+    return r;
+  }
+
   /** Closes the open turn of a project whose worker stopped renewing its lease, as crashed, and reports it. */
   private async closeCrashedTurn(tx: Tx, projectId: string, holder: string | null): Promise<string | null> {
     const t = (await tx.query(`select * from public.project_turns where project_id = $1 and ended_at is null for update`, [projectId])).rows[0];
@@ -320,7 +372,7 @@ export class ProjectWorker {
   // The turn
   // -------------------------------------------------------------------------------------------------
 
-  private async runTurn(c: Claim): Promise<RecordedOutcome['kind'] | 'lease_lost'> {
+  private async runTurn(c: Claim): Promise<RecordedOutcome['kind'] | 'lease_lost' | 'handed_over'> {
     const dir = path.join(path.resolve(this.o.workRoot), c.projectId, c.turnId);
     const ws = path.join(dir, 'workspace');
     const scratch = path.join(dir, 'scratch');
@@ -366,6 +418,8 @@ export class ProjectWorker {
     };
     const stopTimer = setInterval(() => void checkStop(), Math.max(10, this.o.stopPollMs ?? STOP_POLL_MS));
     let commands: TurnCommandSession | null = null;
+    // drain(): stopped right after a save point, to be handed over.
+    let handedOver = false;
 
     try {
       if (c.remake) return await this.remake(c, ws, scratch, abort.signal, () => lost, () => stopped);
@@ -386,6 +440,11 @@ export class ProjectWorker {
         onSavePoint: async (label: string) => {
           if (lost) throw new ProjectsError('the worker lost the project\'s lease; nothing was saved', 'lease_lost');
           await this.save(c, ws, label, made);
+          if (this.draining && !stopped && !lost && !handedOver) {
+            handedOver = true;
+            abort.abort(new ProjectsError('the worker is stopping: the turn is handed over at this save point', 'handed_over'));
+            this.log({ event: 'turn.handing_over', projectId: c.projectId, turnId: c.turnId, at: label });
+          }
         },
         onToolOutput: async (o: ToolOutput) => {
           if (lost) throw new ProjectsError('the worker lost the project\'s lease', 'lease_lost');
@@ -453,7 +512,7 @@ export class ProjectWorker {
         if (stopped) throw new ProjectsError('stopped before the runner started', 'stopped');
         result = await run(c.sessionId, c.recap, c.runnerInput);
         outcome = result.outcome;
-        if (outcome.kind === 'resume_failed' && c.sessionId && !lost && !stopped) {
+        if (outcome.kind === 'resume_failed' && c.sessionId && !lost && !stopped && !handedOver) {
           // REQ-TECH-75: the runner could not resume the conversation; a new one starts at once, from the saved
           // files, told what was being done.
           await raiseAlert(this.o.pool, 'session_record_unresumable', { projectId: c.projectId, sessionId: c.sessionId, turnId: c.turnId, why: outcome.reason.slice(0, 500), seenBy: 'runner' });
@@ -466,6 +525,10 @@ export class ProjectWorker {
         if (outcome.kind === 'resume_failed') outcome = { kind: 'failed', reason: `resume_failed: ${outcome.reason}`, ours: true };
       } catch (e) {
         outcome = { kind: 'failed', reason: `the runner threw: ${errText(e)}`, ours: true };
+      }
+      if (handedOver && !stopped && !lost) {
+        await commands?.close('the worker is stopping');
+        return await this.handOver(c);
       }
       // REQ-PROD-74: a turn the creator stopped is recorded as stopped, not failed. What the runner showed anyway (a
       // question, a plan, a video, a pause for credits) is kept: the work had ended by itself.

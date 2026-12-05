@@ -4,6 +4,11 @@
 // admin API (so no email is ever sent) and deleted afterwards with every row they caused; a run that died is swept at
 // the start of the next.
 //
+// Also REQ-PROD-41's emailed links on the real Auth: a recovery link is made with the admin API's generate_link (no email
+// is sent) and played through the app's /auth/callback: once (the reset), again (refused), and after a newer link
+// replaced it (refused). A link that EXPIRES is not played: the project's link lifetime (an hour unless changed in
+// the dashboard) is too long for a test.
+//
 // Run (loads only the SUPABASE_* lines of .env):
 //   (set -a; . <(grep '^SUPABASE_' .env); set +a; SUPABASE_REMOTE_TESTS=1 npx vitest run tests/web-supabase-remote.spec.ts)
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -320,6 +325,57 @@ describe.skipIf(!ON)('the web app on the real Supabase project', () => {
     }
     expect(scrub(logs.join(''))).not.toContain(cfg().secret);
   }, 240_000);
+
+  it('REQ-PROD-41 on the real Auth: a reset link (made by the Auth admin API, no email sent) signs in once and sets the new password; the same link used again, or one replaced by a newer link, is refused plainly', async () => {
+    const u = await makeUser('reset');
+    // A recovery link exactly as the emailed one would carry it, without sending any email (admin generate_link).
+    const link = async () => {
+      const r = await admin('/auth/v1/admin/generate_link', { method: 'POST', body: { type: 'recovery', email: u.email } });
+      if (r.status !== 200) throw new Error(`generate_link failed: HTTP ${r.status}`);
+      const hashed = r.body?.hashed_token ?? r.body?.properties?.hashed_token;
+      if (typeof hashed !== 'string' || !hashed) throw new Error('generate_link gave no hashed token');
+      return hashed as string;
+    };
+    const ctx = await browser!.newContext({ baseURL: appUrl });
+    const page = await ctx.newPage();
+
+    // A link replaced by a newer one (Auth keeps one recovery token per user): the older one no longer works.
+    const older = await link();
+    const token = await link();
+    const stale = await fetch(`${appUrl}/auth/callback?token_hash=${encodeURIComponent(older)}&type=recovery`, { redirect: 'manual' });
+    expect(stale.status).toBe(303);
+    const staleTo = new URL(stale.headers.get('location')!, appUrl);
+    console.log(`replaced link: ${staleTo.pathname}?${scrub(staleTo.searchParams.toString())}`);
+    expect(staleTo.pathname).toBe('/auth/error');
+    expect(staleTo.searchParams.get('for')).toBe('reset');
+
+    // The link itself: signed in for the reset, the new password set through the page, then it is the password.
+    await page.goto(`/auth/callback?token_hash=${encodeURIComponent(token)}&type=recovery`);
+    await page.waitForURL(/\/reset-password$/, { timeout: 30_000 });
+    const fresh = `${randomBytes(12).toString('base64url')}A1`;
+    await page.getByLabel(/^New password/).fill(fresh);
+    await page.getByRole('button', { name: 'Save the new password' }).click();
+    await page.waitForURL(`${appUrl}/`, { timeout: 30_000 });
+    await page.getByRole('button', { name: 'Sign out' }).click();
+    await page.waitForURL(/\/sign-in/);
+    // The old password no longer signs in; the new one does.
+    const old = await fetch(`${appUrl}/auth/sign-in`, { method: 'POST', headers: { origin: appUrl, 'content-type': 'application/json' }, body: JSON.stringify({ email: u.email, password: u.password }) });
+    expect(old.status).toBe(400);
+    expect((await old.json()).error).toBe('The email or password is not right.');
+    await signIn(page, u.email, fresh);
+    u.password = fresh;
+
+    // The same link used again: refused, and the page says so plainly and offers a new link.
+    const again = await ctx.newPage();
+    await again.goto(`/auth/callback?token_hash=${encodeURIComponent(token)}&type=recovery`);
+    await again.waitForURL(/\/auth\/error/, { timeout: 30_000 });
+    const code = new URL(again.url()).searchParams.get('code');
+    console.log(`reused link: code ${scrub(code ?? '')}`);
+    expect(await again.getByRole('alert').first().textContent()).toContain('This link has expired or was already used.');
+    expect(await again.getByRole('button', { name: 'Email me a link' }).count()).toBe(1);
+    await ctx.close();
+    expect(scrub(logs.join(''))).not.toContain(cfg().secret);
+  }, 180_000);
 
   it('PROJECT_STORE=supabase: the worker keeps the video in the private bucket; the page links it through a Supabase signed link, counted for its creator', async () => {
     const a = made[0];

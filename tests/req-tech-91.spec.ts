@@ -21,12 +21,16 @@ const MARKERS: Record<string, string> = {
   SUPABASE_DB_URL: 'postgresql://postgres.MARKER91ref:MARKER91dbPassword@aws-0-marker91.pooler.supabase.com:5432/postgres',
 };
 
+// Its own build folder (web/.next-tech91): this file builds with the markers in the environment, and must not replace
+// the build another test or process is serving (web/.next).
+const DIST = '.next-tech91';
+
 let h: WebApp;
 let evil: http.Server;
 let evilUrl = '';
 beforeAll(async () => {
-  ensureBuilt(true, MARKERS); // a fresh build WITH the secrets in its environment
-  h = await startWebApp('tech91', { noBuild: true, env: MARKERS });
+  ensureBuilt(true, MARKERS, DIST); // a fresh build WITH the secrets in its environment
+  h = await startWebApp('tech91', { noBuild: true, env: MARKERS, dist: DIST });
   evil = http.createServer((req, res) => {
     const target = decodeURIComponent((req.url ?? '/').slice(1));
     res.writeHead(200, { 'content-type': 'text/html' });
@@ -54,7 +58,7 @@ function filesUnder(dir: string): string[] {
 
 describe('REQ-TECH-91: who is asking, from the session alone; nothing secret leaves the server', () => {
   it('the build (every page, script chunk and server file) holds none of the secrets', () => {
-    const files = filesUnder(path.join(WEB, '.next')).filter((f) => !f.includes(`${path.sep}cache${path.sep}`));
+    const files = filesUnder(path.join(WEB, DIST)).filter((f) => !f.includes(`${path.sep}cache${path.sep}`));
     expect(files.some((f) => f.includes(`${path.sep}static${path.sep}chunks${path.sep}`))).toBe(true);
     const secrets = [...Object.values(MARKERS), 'MARKER91'];
     const hits: string[] = [];

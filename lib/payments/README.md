@@ -29,8 +29,9 @@ Set-up, once per Stripe account (idempotent; prints ids, never the key):
 ## Functions
 
 - `startPlanCheckout(deps, {creatorId})` → `{url, sessionId}`: the plan's hosted page, subscription mode, the one plan
-  price, quantity one. **A creator never holds two subscriptions that charge.** Under the creator's lock (the same one
-  the receiver takes, so two calls at once run one after the other), Stripe's own list of the creator's subscriptions
+  price, quantity one. **A creator never holds two subscriptions that charge.** Under the creator's claim (below; the
+  receiver takes the same one when it settles a second subscription, so two calls at once run one after the other),
+  Stripe's own list of the creator's subscriptions
   (`status=all`, read now, so a notice that has not arrived yet changes nothing) decides:
   - an `active` or `trialing` one: refused, `PaymentsError` code `already_subscribed`;
   - a `past_due`, `unpaid`, `incomplete` or `paused` one: refused with `PlanNeedsPaymentError` (code
@@ -54,6 +55,28 @@ Set-up, once per Stripe account (idempotent; prints ids, never the key):
 
 The caller establishes who the creator is (their session); these functions never take the creator from a request body.
 Returning to `CHECKOUT_SUCCESS_URL` changes nothing (`REQ-MON-08`): only the webhook grants or activates.
+
+## No connection or lock held while Stripe is asked (`claim.ts`)
+
+Every piece of work that talks to Stripe for a creator (opening a plan or pack page, settling a second subscription
+in the receiver) first CLAIMS the creator: one short transaction sets `payments_creator_claims.holder` to its token
+until an expiry (`CLAIM_HOLD_SECONDS`, 60), then it asks Stripe with no database connection held, then a second short
+transaction checks the claim is still its own and records what Stripe answered, and the claim is given back. A second
+request of the same creator waits for the claim by asking again now and then (nothing held between tries) for
+`CHECKOUT_WAIT_MS` (15 s; a notice `NOTICE_WAIT_MS`, 10 s), then is refused: `ClaimBusyError` (code `busy`; the
+receiver answers 500 and Stripe delivers again). A holder that died is replaced once its claim expires. A page Stripe
+made whose claim ran out before it was recorded is expired again at Stripe and nothing is recorded.
+
+Timeouts: each Stripe request 10 s (`StripeClient` `timeoutMs`); all the requests of one piece of work share a deadline
+of `STRIPE_WORK_MS` (30 s, `StripeClient.within`), shorter than the claim, so a claim never runs out under work still
+talking to Stripe.
+
+How often a page may be opened: `CHECKOUT_LIMIT` (default 10) plan and pack pages together per
+`CHECKOUT_LIMIT_WINDOW_SECONDS` (default 600) per creator; beyond it `CheckoutLimitError` (code `rate_limited`,
+`retryAfterSeconds`) before anything is asked of Stripe. Neither default is a product value.
+
+The receiver's event transaction still takes the creator's advisory lock (`lockCreator`) to order a creator's
+payment WRITES, but nothing inside it calls Stripe any more. Migration: `20261205070000_payments_creator_claims.sql`.
 
 ## The receiver
 
@@ -86,7 +109,7 @@ recorded as `ignored`.
   for a later notice. A plan checked when the page was opened is honoured if it lapsed before the payment landed.
 - **A second subscription** (two pages paid before this rule existed, one made in Stripe's dashboard, a race we did not
   foresee): on `invoice.paid`, a plan's `checkout.session.completed` and a live subscription's `created`/`updated`, the
-  receiver lists the customer's subscriptions at Stripe, inside the event's transaction and under the creator's lock.
+  receiver lists the customer's subscriptions at Stripe, before the event's transaction and under the creator's claim.
   If more than one is live, one is kept (good standing first: active or trialing, then past_due, unpaid or paused, then
   incomplete; then the oldest by Stripe's `created`) and every other is cancelled at Stripe at once (`DELETE
   /v1/subscriptions/:id`, no proration, no final invoice, `cancellation_details.comment` set to `DUPLICATE_MARKER`),

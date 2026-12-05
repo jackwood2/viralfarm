@@ -6,15 +6,21 @@ import { Readable } from 'node:stream';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createStripeWebhookHandler } from '@backend/payments';
 import { webhookDeps } from '@/server/payments';
+import { ANSWER_HEADERS, HttpError, json, readBody } from '@/server/http';
 
 export const dynamic = 'force-dynamic';
 
 const MAX = 1024 * 1024;
 
 export async function POST(req: Request): Promise<Response> {
-  const declared = Number(req.headers.get('content-length') ?? NaN);
-  if (Number.isFinite(declared) && declared > MAX) return Response.json({ error: 'body too large' }, { status: 413 });
-  const body = Buffer.from(await req.arrayBuffer());
+  // At most 1 MiB, read as it arrives (a body without a length is cut off as soon as it passes the limit).
+  let body: Buffer;
+  try {
+    body = await readBody(req, MAX);
+  } catch (e) {
+    if (e instanceof HttpError && e.status === 413) return json({ error: 'body too large' }, 413, { connection: 'close' });
+    throw e;
+  }
   const nodeReq = Readable.from(body.length ? [body] : []) as unknown as IncomingMessage;
   Object.assign(nodeReq, { method: 'POST', url: '/api/stripe/webhook', headers: Object.fromEntries([...req.headers.entries()]) });
 
@@ -36,5 +42,5 @@ export async function POST(req: Request): Promise<Response> {
   };
   const nodeRes = res as unknown as ServerResponse;
   await createStripeWebhookHandler(webhookDeps())(nodeReq, nodeRes);
-  return new Response(out, { status, headers: { 'content-type': 'application/json', ...headers, 'cache-control': 'no-store' } });
+  return new Response(out, { status, headers: { ...headers, ...ANSWER_HEADERS, 'content-type': 'application/json' } });
 }

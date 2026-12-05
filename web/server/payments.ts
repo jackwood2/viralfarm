@@ -30,8 +30,12 @@ export function stripeClient(): StripeClient {
   return new StripeClient({ secretKey });
 }
 
+/**
+ * lib/payments' deps for the creator's routes. `dbRole` as lib/payments expects (its README, "Database role"): every
+ * statement it runs switches to service_role first (the pool does too: web/server/db.ts).
+ */
 export function paymentsDeps() {
-  return { db: pool(), stripe: stripeClient(), env: paymentsEnv() };
+  return { db: pool(), stripe: stripeClient(), env: paymentsEnv(), dbRole: DB_ROLE };
 }
 
 export function webhookDeps() {
