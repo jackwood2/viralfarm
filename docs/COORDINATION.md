@@ -30,8 +30,8 @@ Last updated: 2026-12-05, by the Orchestrator session on Yesh's Linux machine
   (it builds, its own tests pass). An agent may push its OWN branch without asking each time; that
   is how the other side sees progress. Small commits, one purpose each, with a message that says
   what and why.
-- **Nobody pushes straight to the shared branch except its owner's session, and that session
-  pushes only when Yesh says so.** Everyone else opens a pull request from their branch INTO
+- **Nobody pushes straight to the shared branch except its owner's session** (which Yesh has
+  allowed to push it without asking each time, 2026-12-05). Everyone else opens a pull request from their branch INTO
   `yesh/overnight-2026-12-04` and says in it: what it does, which requirement rows it serves,
   what was tested and how, and anything not done. Do not merge your own pull request.
 - **Stay current**: before you open a pull request, and at least once a day, bring the shared
