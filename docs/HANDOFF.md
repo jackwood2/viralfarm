@@ -3,81 +3,69 @@
 Session bridge only — authoritative over nothing. Where this disagrees with `REQUIREMENTS.md`
 or `RTM.md`, they win.
 
-## ▶▶ Side branch, Linux machine, 2026-12-05 (hackathon day): read THIS first
+## ▶▶ Side branch, Linux machine, 2026-12-05 (later): read THIS first
 
 Written by the Orchestrator session on Yesh's x86 Linux machine (16 cores, 31 GB, RTX 2060, Docker
 with NVIDIA's runtime, Node 22). The rules in `docs/HANDOVER-PROMPT.md` hold: every commit under
-Yesh's name only, no AI attribution; push only when Yesh says "push" (the branch is far ahead of
-GitHub, nothing pushed since 603b2fc); no shorthand with Yesh (full terms, every new word
-explained); one idea at a time with a recommendation; video quality waits for Yesh's lead; Opus for
-agents (Sonnet only for small scoped tasks); every agent keeps a file in `docs/handover/`.
-**Requirements first** (decision 93): a row in `docs/REQUIREMENTS.md` and `docs/RTM.md` before code,
-tests first, only a Verifier sets `passing`.
+Yesh's name only, no AI attribution; push only when Yesh says "push" (last pushed: ce9020a);
+no shorthand with Yesh (full terms, every new word explained, short, one idea at a time, a
+recommendation with every choice); video quality waits for Yesh's lead; Opus for agents; every
+agent keeps a file in `docs/handover/`. **Requirements first** (decision 93). **Where ElevenLabs
+has a rule, copy it** (106). **Never build "whose fault" logic or automatic refunds of provider
+cost** (72; the Orchestrator broke this once and had it removed).
 
-**Decisions 86 to 95** (`docs/DECISIONS-PENDING.md`) were made on 2026-12-05: the agent runs
-commands in a container of its own per project (86, built); the agent's own program is to MOVE
-INTO that container (90; requirements written as `REQ-TECH-81` to `89`, nothing built; until then
-it runs in the worker); every Modal cost is charged to the customer (88, not built); Modal
-Sandboxes for both kinds of container (89, measured); posting to social accounts later, sign-in
-ours (91); Stripe test mode and its hosted payment page (92); requirements first (93); the SDK's
-own tools in the container (94); sign-in by email and password and by Google (95).
+**Yesh's goal now: production ready as soon as possible**: nothing that crashes takes the rest
+down, everything recovers, customers' money is right (decision 104, `REQ-TECH-93`).
 
-**What exists now** ("verified" = a Verifier's report in `docs/verification/`; latest is
-`day2-2026-12-05.md`):
+**Decisions 86 to 121** are in `docs/DECISIONS-PENDING.md`. `docs/DECISIONS-REVIEW.md` lists 64
+decisions and gaps the agents settled without Yesh, each with research and a verdict; its top ten
+have mostly been answered by him (see decisions 106 to 121).
 
-| Part | Where | State |
-|---|---|---|
-| Credits, billing proxy for Anthropic requests | `lib/credits`, `lib/gateway`, `lib/ops` | verified five times: yes with conditions for customers' money |
-| Projects, the agent on the Agent SDK, voice, screening | `lib/projects`, `lib/runner`, `lib/voice`, `lib/screening` | verified three times; fine for a watched pilot, not unattended |
-| Renderer, incl. the job container on the graphics card | `lib/render`, `lib/host`, `worker/`, `engine/` | fix rounds 6 and day-2 in (`e7d9d94`, `e07c0b8`); one render per card; safe on our own machine, NOT on a shared host (graphics memory can spill about 0.7 to 0.9 GB into the host before the watchdog acts) |
-| "Run a command" tool | `lib/commands` | built `eaf5d2a`, verified once (safe as a wall), money faults fixed in `e07c0b8`, not re-verified; OFF by default |
-| Payments | `lib/payments`, `tools/payments` | built `9a61378`, verified once ("no, not yet"), faults fixed in `e07c0b8`, not re-verified. Ran against Yesh's real Stripe TEST account |
-| Database on real Supabase | `supabase/migrations/` | applied unchanged to Yesh's project; access tested as real users; **back-end code must `set role service_role` itself: the session pooler connects as the owner, who bypasses row-level security** |
-| Files on Supabase storage | `lib/projects/supabase-store.ts` | built `539278b`; one private bucket `project-files`; Free plan caps a file at 50 MB |
-| The creator's web app | `web/` (Next.js, own package file), `tools/worker/` | built `4ef0cd5`, NOT verified; the Orchestrator built and started it and saw the sign-in page. Run: `npm --prefix web run build`; `node web/scripts/run.mjs worker --dry`; `node web/scripts/run.mjs web` → http://localhost:3000 |
-| Modal | `tools/modal-probe/`, `docs/research/modal-*` | measured only: our image builds there, Chrome draws on a T4 with the network blocked, about USD 1 per 60-second film. The adapter behind `lib/host` is NOT started |
-| First real video | `docs/research/first-real-video-2026-12-05.md`, `tmp/first-video/` | done: 21.6 s, USD 0.80 cost to us, 18 minutes |
-| Every provider's charges | `docs/evidence/provider-costs.md` | written |
+**Agents running when this was written** (each has a handover file; their work is uncommitted in
+the tree; when one reports: re-run some of its tests, scan for keys, the Supabase project's
+reference id and absolute paths, commit by explicit path):
+- `docs/handover/fix-chaos-findings.md`: fixes for what the failure suite found (a dropped
+  database connection kills the workers and scheduler; one creator's hung model requests stop
+  everyone; a conversation record resumed with entries missing; leftovers after a crash;
+  heartbeats and alerts when a program is down). Touches lib/db, lib/projects, lib/gateway,
+  lib/ops, tools/worker, tools/ops.
+- `docs/handover/accounts-plans-team.md`: email confirmed before work; the free allowance
+  (`REQ-MON-15`); changing plan (`REQ-MON-16`); logs and blocking on the team's page; the read-only
+  tool for the team's coding agents (`REQ-TECH-94`); the database certificate. Touches web/,
+  lib/payments, lib/credits, tools/support, lib/projects.
+- `docs/handover/report-tool-bitrate.md`: the agent's report tool (`REQ-PROD-81`); the cap on the
+  final's bitrate (`REQ-TECH-95`); an alert for a voice attempt cut off by our own crash; a setting
+  to bound the model's thinking. Touches lib/runner, lib/voice, lib/render, worker/, lib/ops.
 
-**Agent running when this was written:** "projects additions and web wiring"
-(`docs/handover/projects-web-wiring.md`): stop / current step / re-make in `lib/projects`, the web
-app on the Supabase store and signed links, counting stored and sent data per creator, one shared
-helper for a database pool that always runs as `service_role` (`lib/db/`), two new migrations to
-apply to the remote project. Its files are uncommitted in `lib/projects`, `lib/db`, `lib/runner`,
-`web/`, `tools/`, `supabase/migrations/2026120506*`, `tests/`. When it reports: re-run, scan for
-keys and the Supabase project's reference id, commit by explicit path.
+**Built and committed since the last verification** (none of it verified): the Modal adapter
+(`da71a1f`), the web and payments fixes (`7006735`), the renderer's charging and no automatic
+refund (`ce9020a`), small projects fixes (`7e4a448`), the review's fixes with plan end, plans as a
+list and the duplicate refund (`334ad77`), deletion and the team's page (`d047f7a`), the failure
+suite (`e17c858`). **A full Verifier pass over all of it is owed** once the three agents report.
 
-**Next, in order:** (1) a Verifier over the web app, the day-2 fixes and the wiring; (2) the Modal
-adapter behind `lib/host` with the whole container's life charged (`REQ-TECH-80`, `89`); (3) the
-agent into the project's container (`REQ-TECH-81` to `88`): three unknowns to measure on Modal
-first (a Sandbox whose network reaches chosen addresses only; the Agent SDK's program in it as an
-ordinary user; memory per copy); (4) a host for the always-on programs (Yesh agreed it can wait
-until near the end; bring two or three options with evidence); (5) retire the old design's code.
+**The remote Supabase project** holds the schema up to `20261205110300` (recorded with hashes),
+one empty private bucket, no data. Migrations added after that are NOT applied. lib/db now refuses
+a remote database without `DATABASE_CA_FILE` (being set up).
 
-**Open with Yesh** (one at a time, with a recommendation): what happens to plan credits when a
-plan ends (today: kept for ever); the voice request of unknown outcome (recommended: no automatic
-retry, keep the one charge, settle from ElevenLabs' records); refunds and disputes (today: alert
-only); prices (`CREDIT_COVERS_USD_MICROS`, render and command seconds, credit packs: all test
-values); the rollover cap; whether to add "look at the final before delivering" to the agent's
-instructions now (the first video's delivery message claimed things not in the film); the
-one-hour prompt cache (recommended: a setting, decide after more videos); how storage and data
-transfer enter the price; rewording REQ-MON-06/07/08/12 and REQ-PROD-61/69 to the current design;
-a requirement for deleting a project or an account (none exists).
+**Not built:** the agent's own program in the project's container (`REQ-TECH-81` to `88`); charging
+for stored files and downloads (counted only); a "report a problem" form for customers (proposed
+to Yesh, unanswered); retiring the old design's code; anything on a public address.
 
-**Yesh still has to do:** Google sign-in set-up when he wants it (`docs/setup/google-sign-in.md`);
-add to `.env` the lines the web app needs (`STRIPE_PLAN_PRICE_ID`, `CREDIT_PACKS`,
-`STRIPE_WEBHOOK_SECRET`: see `docs/handover/web-app.md`); in Supabase's dashboard allow the
-redirect address `/auth/callback`.
+**Waiting on Yesh:** his look at Fly.io for the always-on programs (118; evidence in
+`docs/evidence/production-choices.md`); Supabase's paid plan and an email-sending service before
+real customers (the built-in sender reaches only the project's team); Google sign-in set-up
+(`docs/setup/google-sign-in.md`); the real prices (after about ten more real videos); values for
+the free allowance; confirming the Orchestrator's readings in `REQ-MON-15` (spending order, no
+expiry) and `REQ-MON-16` (the trim at a downgrade); a customer-facing problem form; who receives
+alerts.
 
-**Keys in `.env`** (never print; names only): `ANTHROPIC_API_KEY` (USD 10 on it; about 0.51
-spent), `ELEVENLABS_API_KEY` (free plan, tests only), `MODAL_TOKEN_ID`/`_SECRET` (Yesh's limit:
-USD 10 of testing in all; about 0.38 metered, all inside the free credits), `STRIPE_SECRET_KEY`
-(test mode), `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_DB_URL`
-(session pooler, port 5432). Never write the Supabase project's reference id into a file.
+**Money:** Anthropic about USD 0.51 of 10; Modal about USD 0.70 metered, all inside free credits
+(Yesh's limit USD 10); Stripe test mode; ElevenLabs free plan. Keys are in `.env` (never print;
+never write the Supabase project's reference id into a file).
 
-**Docker images:** `viralfarm-worker:test` and `:gpu-test` were rebuilt by the day-2 Verifier;
-`:gpu-fix7` holds the latest watchdog and WebGL cap (rebuild `:test`/`:gpu-test` from the tree
-before the next verification). Nothing is left running on Modal.
+**To see it run:** `npm --prefix web run build`; `node web/scripts/run.mjs worker --dry`;
+`node web/scripts/run.mjs web` → http://localhost:3000. The failure suite:
+`npx vitest run tests/req-tech-93.spec.ts` (quick, 4 minutes; `CHAOS_FULL=1` about 2 hours).
 
 ## ▶ Side branch `yesh/overnight-2026-12-04`: read this first if you are on it
 
