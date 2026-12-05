@@ -1,0 +1,629 @@
+// The database scripts on the REAL Supabase project, as its real roles and through its real Data API
+// (docs/research/supabase-first-apply-2026-12-05.md). SKIPPED unless SUPABASE_REMOTE_TESTS=1, so the ordinary
+// suite never touches the remote project.
+//
+// Needs SUPABASE_URL, SUPABASE_ANON_KEY (the publishable key), SUPABASE_SERVICE_ROLE_KEY (the secret key) and
+// SUPABASE_DB_URL (the session pooler, TLS) in the environment. Load only those, e.g.
+//   set -a; . <(grep '^SUPABASE_' .env); set +a; SUPABASE_REMOTE_TESTS=1 npx vitest run tests/supabase-remote.spec.ts
+// The scripts must already be applied to the project. Nothing secret is printed: every error that leaves this file
+// has the project's host, reference and keys replaced by <project>.
+//
+// What it does: makes two throwaway Auth users (vf-remote-test-<random>-a/b@example.com) with the admin API, signs each
+// in, gives each a creator, a channel, a plan grant, a charge, a project and a job through lib/credits, lib/projects
+// and lib/jobs working as service_role (A's project is worked through one turn with a video, as
+// tests/projects-db.spec.ts does locally), then checks, through the Data API and through SQL with the real roles:
+// each creator reads exactly their own rows of every table a creator may read; never another's; never a money table,
+// a cost or rate column, a private schema or a service-only function; nothing is written; anon reads nothing; the
+// secret key reads what the back end needs and still cannot delete. Afterwards it removes every row it made and the
+// two users, and checks that nothing is left. A run that dies leaves users named vf-remote-test-*: the next run
+// removes them and their rows first.
+import pg from 'pg';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { balance, charge, grantPlanCredits } from '../lib/credits';
+import { createJob } from '../lib/jobs';
+import { createProject, listProjects, LocalDirProjectStore, PostgresSessionRecordStore, ProjectWorker, sendInput } from '../lib/projects';
+import { expectedMicroCredits } from './helpers/credits-db';
+import { fakeMp4, PROJECT_ENV, ScriptedRunner, StandInScreener, standInFrames, tempDir } from './helpers/projects-fakes';
+
+const ON = process.env.SUPABASE_REMOTE_TESTS === '1';
+const EMAIL_PREFIX = 'vf-remote-test-';
+
+// ---------------------------------------------------------------------------------------------------------------
+// Settings, and keeping them out of every message
+// ---------------------------------------------------------------------------------------------------------------
+const NEEDED = ['SUPABASE_URL', 'SUPABASE_ANON_KEY', 'SUPABASE_SERVICE_ROLE_KEY', 'SUPABASE_DB_URL'] as const;
+const cfg = () => {
+  const missing = NEEDED.filter((k) => !process.env[k]);
+  if (missing.length) throw new Error(`SUPABASE_REMOTE_TESTS=1 needs ${missing.join(', ')} in the environment`);
+  return {
+    url: (process.env.SUPABASE_URL as string).replace(/\/+$/, ''),
+    publishable: process.env.SUPABASE_ANON_KEY as string,
+    secret: process.env.SUPABASE_SERVICE_ROLE_KEY as string,
+    db: process.env.SUPABASE_DB_URL as string,
+  };
+};
+
+/** Replaces anything that names the project or is a key with <project>. */
+function scrub(s: string): string {
+  if (!ON) return s;
+  const c = cfg();
+  const words = new Set<string>([c.publishable, c.secret]);
+  for (const u of [c.url, c.db]) {
+    try {
+      const p = new URL(u);
+      words.add(p.hostname);
+      if (p.password) words.add(decodeURIComponent(p.password));
+      if (p.password) words.add(p.password);
+      if (p.username) words.add(p.username);
+      for (const part of [...p.hostname.split('.'), ...p.username.split('.')]) if (/^[a-z0-9]{16,}$/.test(part)) words.add(part);
+    } catch {
+      /* not a URL */
+    }
+  }
+  let out = s;
+  for (const w of [...words].filter((w) => w.length >= 6).sort((a, b) => b.length - a.length)) out = out.split(w).join('<project>');
+  return out;
+}
+
+async function scrubbed<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (e) {
+    const err = e as Error & { code?: string };
+    const clean = new Error(scrub(err?.message ?? String(e))) as Error & { code?: string };
+    clean.code = err?.code;
+    clean.stack = scrub(err?.stack ?? '');
+    throw clean;
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The Data API and Auth over HTTPS
+// ---------------------------------------------------------------------------------------------------------------
+interface ApiReply {
+  status: number;
+  body: any;
+  code?: string;
+}
+
+/** A Data API or Auth call. `who`: 'anon' (publishable key alone), 'service' (secret key) or a user's access token. */
+async function api(
+  path: string,
+  who: 'anon' | 'service' | { token: string },
+  init: { method?: string; body?: unknown; profile?: string; prefer?: string } = {},
+): Promise<ApiReply> {
+  return scrubbed(async () => {
+    const c = cfg();
+    const headers: Record<string, string> = { 'content-type': 'application/json' };
+    if (who === 'anon') headers.apikey = c.publishable;
+    else if (who === 'service') {
+      headers.apikey = c.secret;
+      headers.authorization = `Bearer ${c.secret}`;
+    } else {
+      headers.apikey = c.publishable;
+      headers.authorization = `Bearer ${who.token}`;
+    }
+    if (init.profile) {
+      headers['accept-profile'] = init.profile;
+      headers['content-profile'] = init.profile;
+    }
+    if (init.prefer) headers.prefer = init.prefer;
+    const r = await fetch(c.url + path, { method: init.method ?? 'GET', headers, body: init.body === undefined ? undefined : JSON.stringify(init.body) });
+    const text = await r.text();
+    let body: any = text;
+    try {
+      body = text ? JSON.parse(text) : null;
+    } catch {
+      /* not JSON */
+    }
+    return { status: r.status, body, code: body && typeof body === 'object' && !Array.isArray(body) ? body.code : undefined };
+  });
+}
+
+/** What a refusal for lack of privilege looks like through the Data API: Postgres's 42501, 401 for anon, 403 for a user. */
+function expectDenied(r: ApiReply, what: string) {
+  expect({ what, code: r.code, deniedStatus: r.status === 401 || r.status === 403 }).toEqual({ what, code: '42501', deniedStatus: true });
+}
+
+interface TestUser {
+  authId: string;
+  email: string;
+  token: string;
+  creatorId: string;
+  channelId: string;
+  projectIds: string[];
+}
+
+async function createAuthUser(tag: string): Promise<{ authId: string; email: string; token: string }> {
+  const email = `${EMAIL_PREFIX}${randomUUID().slice(0, 8)}-${tag}@example.com`;
+  const password = randomBytes(24).toString('base64url');
+  const made = await api('/auth/v1/admin/users', 'service', { method: 'POST', body: { email, password, email_confirm: true } });
+  if (made.status !== 200 || !made.body?.id) throw new Error(`creating a test user failed: HTTP ${made.status} ${made.code ?? ''}`);
+  const signed = await api('/auth/v1/token?grant_type=password', 'anon', { method: 'POST', body: { email, password } });
+  if (signed.status !== 200 || !signed.body?.access_token) {
+    await api(`/auth/v1/admin/users/${made.body.id}`, 'service', { method: 'DELETE' });
+    throw new Error(`signing in a test user failed: HTTP ${signed.status} ${signed.body?.error_code ?? ''}`);
+  }
+  return { authId: made.body.id, email, token: signed.body.access_token };
+}
+
+async function testAuthUsers(): Promise<{ id: string; email: string }[]> {
+  const out: { id: string; email: string }[] = [];
+  for (let page = 1; page < 50; page++) {
+    const r = await api(`/auth/v1/admin/users?page=${page}&per_page=200`, 'service');
+    if (r.status !== 200) throw new Error(`listing users failed: HTTP ${r.status}`);
+    const users: { id: string; email?: string }[] = r.body?.users ?? [];
+    for (const u of users) if (u.email?.startsWith(EMAIL_PREFIX) && u.email.endsWith('@example.com')) out.push({ id: u.id, email: u.email });
+    if (users.length < 200) break;
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// SQL: the owner's connection (postgres), service_role, and a role played as on the Data API
+// ---------------------------------------------------------------------------------------------------------------
+let admin: pg.Pool;
+let service: pg.Pool;
+
+function pool(role: 'postgres' | 'service_role', max: number): pg.Pool {
+  const p = new pg.Pool({ connectionString: cfg().db, ssl: { rejectUnauthorized: false }, max });
+  p.on('error', () => {});
+  // The session pooler ignores a startup option such as `-c role=service_role` (the connection stays postgres), so
+  // the role is set on each new connection; pg runs it before any query the pool hands that connection to.
+  if (role === 'service_role') p.on('connect', (c) => void c.query('set role service_role').catch(() => {}));
+  return p;
+}
+
+/** Runs fn as `role` (with `userId` as the token's subject, as the Data API sets it), in a transaction rolled back. */
+async function as<T>(role: 'anon' | 'authenticated' | 'service_role', userId: string | null, fn: (c: pg.PoolClient) => Promise<T>): Promise<T> {
+  return scrubbed(async () => {
+    const c = await admin.connect();
+    try {
+      await c.query('begin');
+      await c.query(`select set_config('request.jwt.claims', $1, true)`, [JSON.stringify(userId ? { sub: userId, role } : { role })]);
+      await c.query(`set local role ${role}`);
+      return await fn(c);
+    } finally {
+      await c.query('rollback').catch(() => {});
+      c.release();
+    }
+  });
+}
+
+async function sqlDenied(role: 'anon' | 'authenticated' | 'service_role', userId: string | null, sql: string): Promise<string | undefined> {
+  try {
+    await as(role, userId, (c) => c.query(sql));
+    return 'allowed';
+  } catch (e) {
+    return (e as { code?: string }).code;
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// What a creator may read, and how to tell whose a row is
+// ---------------------------------------------------------------------------------------------------------------
+/** Every relation a creator may read: the columns asked for, the key compared, and (for $1 = a creator) their rows. */
+const READABLE: Record<string, { cols: string; key: string; own: string }> = {
+  creators: { cols: 'id,user_id', key: 'id', own: `id = $1` },
+  channels: { cols: 'id,creator_id', key: 'id', own: `creator_id = $1` },
+  budget_caps: { cols: 'id,creator_id', key: 'id', own: `creator_id = $1` },
+  cap_periods: { cols: 'cap_id,period_start', key: 'cap_id', own: `cap_id in (select id from public.budget_caps where creator_id = $1)` },
+  reservations: { cols: 'id,creator_id', key: 'id', own: `creator_id = $1` },
+  ledger_entries: { cols: 'id,creator_id', key: 'id', own: `creator_id = $1` },
+  jobs: { cols: 'id,creator_id', key: 'id', own: `creator_id = $1` },
+  job_stages: { cols: 'job_id,stage', key: 'job_id', own: `job_id in (select id from public.jobs where creator_id = $1)` },
+  credit_entries: { cols: 'id,creator_id', key: 'id', own: `creator_id = $1` },
+  credit_balances: { cols: 'creator_id,micro_credits', key: 'creator_id', own: `creator_id = $1` },
+  projects: { cols: 'id,creator_id', key: 'id', own: `creator_id = $1` },
+  project_inputs: { cols: 'id,creator_id', key: 'id', own: `creator_id = $1` },
+  project_turns: { cols: 'id,creator_id', key: 'id', own: `creator_id = $1` },
+  project_code_versions: { cols: 'project_id,version', key: 'project_id', own: `project_id in (select id from public.projects where creator_id = $1)` },
+  project_files: { cols: 'id,project_id', key: 'id', own: `project_id in (select id from public.projects where creator_id = $1)` },
+};
+/**
+ * Relations this test fills for both users (A also has a turn, a code version and files). The rest may be empty here:
+ * job_stages (a stage row appears when a worker claims it), cap_periods, reservations and ledger_entries (the old
+ * budget ledger's, not driven here); for those the check proves only that nothing else is visible.
+ */
+const FILLED_FOR_BOTH = ['creators', 'channels', 'budget_caps', 'jobs', 'credit_entries', 'credit_balances', 'projects', 'project_inputs'];
+const FILLED_FOR_A = [...FILLED_FOR_BOTH, 'project_turns', 'project_code_versions', 'project_files'];
+/** Must never be readable by a creator: money, costs, provider calls, alerts, the agent's record and commands. */
+const NEVER_READABLE = [
+  'credit_accounts', 'credit_model_calls', 'cost_log', 'cost_log_calls', 'provider_calls', 'provider_call_closes', 'alerts',
+  'alert_delivery_attempts', 'ops_task_runs', 'job_attempts', 'job_events', 'job_budget_refusals', 'project_sessions',
+  'project_session_entries', 'project_commands', 'cap_period_total_mismatches',
+];
+/** Columns that hold a cost, a rate, a lease or internal detail: never readable by a creator. */
+const SECRET_COLUMNS: Record<string, string[]> = {
+  credit_entries: ['provider_cost_usd_micros', 'credit_covers_usd_micros', 'credits_per_usd', 'rollover_cap_micro_credits', 'refund_by', 'idempotency_key'],
+  project_turns: ['cost_usd_micros', 'micro_credits', 'lost_cost_usd_micros', 'lost_micro_credits', 'internal_reason', 'credit_mark', 'worker'],
+  projects: ['lease_token', 'lease_holder', 'fence', 'session_id'],
+  project_inputs: ['delivered'],
+  project_files: ['sha256', 'turn_id', 'purged_at'],
+  project_code_versions: ['turn_id'],
+};
+const PRIVATE_SCHEMAS = ['ledger_private', 'jobs_private', 'ops_private', 'credits_private', 'credits_read', 'projects_private', 'supabase_migrations'];
+
+async function ownKeys(table: string, creatorId: string): Promise<string[]> {
+  const t = READABLE[table];
+  const { rows } = await admin.query(`select ${t.key}::text as k from public.${table} where ${t.own}`, [creatorId]);
+  return rows.map((r) => r.k as string).sort();
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Making the rows, and removing them
+// ---------------------------------------------------------------------------------------------------------------
+const billingMonth = () => new Date().toISOString().slice(0, 7);
+const GRANT_MICRO = Number(PROJECT_ENV.PLAN_MONTHLY_CREDITS) * 1_000_000;
+const CHARGE_USD_MICROS = 1_234;
+
+async function makeCreatorFor(authId: string): Promise<{ creatorId: string; channelId: string }> {
+  const c = await admin.query(`insert into public.creators (user_id, has_active_plan) values ($1, true) returning id`, [authId]);
+  const ch = await admin.query(`insert into public.channels (creator_id) values ($1) returning id`, [c.rows[0].id]);
+  return { creatorId: c.rows[0].id, channelId: ch.rows[0].id };
+}
+
+/** A project worked through one turn with a video, as service_role (tests/projects-db.spec.ts's workedProject). */
+async function workedProject(creatorId: string): Promise<string> {
+  const root = tempDir('remote');
+  const store = new LocalDirProjectStore(`${root}/store`);
+  const sessions = new PostgresSessionRecordStore(service);
+  const runner = new ScriptedRunner(service, sessions).then(async (c) => {
+    c.write('film/film.js', 'f');
+    await c.modelCall(4_000);
+    await c.save('s');
+    await c.render('o.mp4', fakeMp4('v'));
+    return { kind: 'video', mp4Path: 'o.mp4', summary: 's' };
+  });
+  const { projectId } = await createProject(service, { creatorId, title: 'remote test' });
+  await sendInput({ db: service, store, screener: new StandInScreener(service), env: PROJECT_ENV }, { projectId, creatorId, input: { kind: 'idea', text: 'x', wants: 'video' } });
+  const worker = new ProjectWorker({ pool: service, store, runner, sessions, workRoot: `${root}/work`, workerId: 'remote-test', frames: standInFrames, env: PROJECT_ENV });
+  const ran = await worker.runOnce();
+  if ((ran as { outcome?: string }).outcome !== 'video') throw new Error(`the worked project ended ${JSON.stringify(ran)}`);
+  return projectId;
+}
+
+/**
+ * Removes every row belonging to these creators. Most tables refuse DELETE to every role, the owner included, by
+ * trigger; so, in ONE transaction as the owner: user triggers off on the tables touched, the rows deleted children
+ * first, the triggers back on, a check that no user trigger in public is left disabled, then commit. Any failure rolls
+ * the whole thing back, so the guards are never off outside this transaction.
+ */
+async function removeRows(creatorIds: string[]): Promise<void> {
+  if (!creatorIds.length) return;
+  const c = await admin.connect();
+  try {
+    await c.query('begin');
+    await c.query(`set local lock_timeout = '20s'`);
+    const { rows: tables } = await c.query(
+      `select c.relname from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public' and c.relkind = 'r' order by 1`,
+    );
+    for (const t of tables) await c.query(`alter table public.${pg.escapeIdentifier(t.relname)} disable trigger user`);
+    const C = creatorIds;
+    const P = `(select id from public.projects where creator_id = any($1))`;
+    const J = `(select id from public.jobs where creator_id = any($1))`;
+    for (const sql of [
+      `delete from public.project_session_entries where project_id in ${P}`,
+      `delete from public.project_sessions where project_id in ${P}`,
+      `delete from public.project_commands where project_id in ${P}`,
+      `delete from public.project_files where project_id in ${P}`,
+      `delete from public.project_code_versions where project_id in ${P}`,
+      `delete from public.project_turns where project_id in ${P} or creator_id = any($1)`,
+      // projects.work_input_id and project_inputs.project_id refer to each other (and a check forbids clearing the
+      // first while it is in use), so both go in one statement: the foreign keys are checked at its end.
+      `with i as (delete from public.project_inputs where project_id in ${P} or creator_id = any($1) returning 1)
+       delete from public.projects where creator_id = any($1)`,
+      `delete from public.credit_model_calls where creator_id = any($1)`,
+      `delete from public.credit_entries where creator_id = any($1)`,
+      `delete from public.credit_accounts where creator_id = any($1)`,
+      `delete from public.alerts where job_id in ${J}`,
+      `delete from public.provider_call_closes where call_id in (select call_id from public.provider_calls where job_id in ${J})`,
+      `delete from public.cost_log_calls where call_id in (select call_id from public.provider_calls where job_id in ${J})`,
+      `delete from public.cost_log where job_id in ${J}`,
+      `delete from public.provider_calls where job_id in ${J}`,
+      `delete from public.job_attempts where job_id in ${J}`,
+      `delete from public.job_events where job_id in ${J}`,
+      `delete from public.job_budget_refusals where job_id in ${J}`,
+      `delete from public.job_stages where job_id in ${J}`,
+      `delete from public.ledger_entries where creator_id = any($1)`,
+      `delete from public.reservations where creator_id = any($1)`,
+      `delete from public.jobs where creator_id = any($1)`,
+      `delete from public.creators where id = any($1)`, // channels, budget_caps, cap_periods follow by cascade
+    ]) {
+      await c.query(sql, sql.includes('$1') ? [C] : []);
+    }
+    for (const t of tables) await c.query(`alter table public.${pg.escapeIdentifier(t.relname)} enable trigger user`);
+    const off = await c.query(
+      `select count(*)::int as n from pg_trigger t join pg_class c on c.oid = t.tgrelid join pg_namespace n on n.oid = c.relnamespace
+        where n.nspname = 'public' and not t.tgisinternal and t.tgenabled = 'D'`,
+    );
+    if (off.rows[0].n !== 0) throw new Error(`${off.rows[0].n} triggers would be left disabled; rolled back`);
+    await c.query('commit');
+  } catch (e) {
+    await c.query('rollback').catch(() => {});
+    throw e;
+  } finally {
+    c.release();
+  }
+}
+
+/** Removes the rows and the Auth users of every earlier or current test user (vf-remote-test-*@example.com). */
+async function removeTestUsers(): Promise<{ users: number }> {
+  return scrubbed(async () => {
+    const users = await testAuthUsers();
+    const ids = users.map((u) => u.id);
+    if (ids.length) {
+      const { rows } = await admin.query(`select id from public.creators where user_id = any($1::uuid[])`, [ids]);
+      await removeRows(rows.map((r) => r.id as string));
+    }
+    for (const u of users) {
+      const r = await api(`/auth/v1/admin/users/${u.id}`, 'service', { method: 'DELETE' });
+      if (r.status !== 200) throw new Error(`deleting a test user failed: HTTP ${r.status}`);
+    }
+    return { users: users.length };
+  });
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The run
+// ---------------------------------------------------------------------------------------------------------------
+let A: TestUser;
+let B: TestUser;
+const made: { balanceA?: number; grantA?: number; chargeA?: number; listedA?: string[]; jobs: string[] } = { jobs: [] };
+
+describe.skipIf(!ON)('the real Supabase project: roles, row-level security and the Data API', () => {
+  beforeAll(async () => {
+    await scrubbed(async () => {
+      admin = pool('postgres', 3);
+      service = pool('service_role', 4);
+      const who = await service.query('select current_user as u');
+      expect(who.rows[0].u).toBe('service_role');
+      await removeTestUsers(); // leftovers of a run that died
+      const users: TestUser[] = [];
+      for (const tag of ['a', 'b']) {
+        const u = await createAuthUser(tag);
+        const { creatorId, channelId } = await makeCreatorFor(u.authId);
+        users.push({ ...u, creatorId, channelId, projectIds: [] });
+      }
+      [A, B] = users;
+
+      // The back end's work, through the libraries, as service_role.
+      for (const u of users) {
+        const g = await grantPlanCredits(service, { creatorId: u.creatorId, billingMonth: billingMonth(), hasPaidPlan: true }, { env: PROJECT_ENV });
+        const { projectId } = await createProject(service, { creatorId: u.creatorId, title: 'remote test' });
+        u.projectIds.push(projectId);
+        const ch = await charge(
+          service,
+          { creatorId: u.creatorId, projectId, kind: 'model', providerCostUsdMicros: CHARGE_USD_MICROS, idempotencyKey: `remote-test:${randomUUID()}` },
+          { env: PROJECT_ENV },
+        );
+        if (u === A) {
+          made.grantA = Number(g.entry.microCredits);
+          made.chargeA = Number(ch.entry.microCredits);
+        }
+        await sendInput(
+          { db: service, store: new LocalDirProjectStore(`${tempDir('remote-send')}/store`), screener: new StandInScreener(service), env: PROJECT_ENV },
+          { projectId, creatorId: u.creatorId, input: { kind: 'idea', text: 'y', wants: 'intermediate' } },
+        );
+        const job = await createJob(service, { channelId: u.channelId, projectId, flow: 'manual', kind: 'first', creatorId: u.creatorId });
+        made.jobs.push(job.id);
+      }
+      made.balanceA = await balance(service, A.creatorId, { env: PROJECT_ENV });
+      made.listedA = (await listProjects(service, { creatorId: A.creatorId })).map((p) => p.id);
+      A.projectIds.push(await workedProject(A.creatorId));
+    });
+  });
+
+  afterAll(async () => {
+    if (!admin) return;
+    try {
+      const removed = await removeTestUsers();
+      expect(removed.users).toBeGreaterThanOrEqual(0);
+      // Nothing of theirs is left.
+      const ids = [A?.creatorId, B?.creatorId].filter(Boolean) as string[];
+      if (ids.length) {
+        for (const t of ['creators', 'channels', 'credit_entries', 'credit_accounts', 'projects', 'project_inputs', 'project_turns', 'jobs']) {
+          const col = t === 'creators' ? 'id' : 'creator_id';
+          const { rows } = await admin.query(`select count(*)::int as n from public.${t} where ${col} = any($1)`, [ids]);
+          if (rows[0].n !== 0) throw new Error(`cleanup left ${rows[0].n} rows in ${t}`);
+        }
+      }
+      if ((await testAuthUsers()).length) throw new Error('cleanup left test users in Auth');
+    } finally {
+      await service?.end().catch(() => {});
+      await admin?.end().catch(() => {});
+    }
+  });
+
+  it('the back end, as service_role through lib/credits, lib/projects and lib/jobs: a grant, a charge, the balance, projects read back, a job', async () => {
+    const covers = Number(PROJECT_ENV.CREDIT_COVERS_USD_MICROS);
+    expect(made.grantA).toBe(GRANT_MICRO);
+    expect(made.chargeA).toBe(-expectedMicroCredits(CHARGE_USD_MICROS, covers));
+    // The screening charge of the input sent comes after the charge; the balance read matched grant + charge + screening.
+    const { rows } = await admin.query(`select coalesce(sum(micro_credits), 0)::bigint::text as s from public.credit_entries where creator_id = $1 and created_at <= now()`, [A.creatorId]);
+    expect(made.balanceA).toBeLessThanOrEqual(GRANT_MICRO + (made.chargeA as number));
+    expect(made.balanceA).toBeGreaterThan(0);
+    expect(await balance(service, A.creatorId, { env: PROJECT_ENV })).toBe(Number(rows[0].s));
+    expect(made.listedA).toEqual([A.projectIds[0]]);
+    expect((await listProjects(service, { creatorId: A.creatorId })).map((p) => p.id).sort()).toEqual([...A.projectIds].sort());
+    expect(made.jobs).toHaveLength(2);
+  });
+
+  it('the catalog: the relations a creator may read are exactly those this test checks', async () => {
+    const { rows } = await admin.query(
+      `select c.relname from pg_class c join pg_namespace n on n.oid = c.relnamespace
+        where n.nspname = 'public' and c.relkind in ('r','v','m','p') and has_table_privilege('authenticated', c.oid, 'SELECT')
+       union
+       select c.relname from pg_class c join pg_namespace n on n.oid = c.relnamespace join pg_attribute a on a.attrelid = c.oid
+        where n.nspname = 'public' and a.attnum > 0 and not a.attisdropped and has_column_privilege('authenticated', c.oid, a.attnum, 'SELECT')`,
+    );
+    expect(rows.map((r) => r.relname).sort()).toEqual(Object.keys(READABLE).sort());
+    const all = await admin.query(`select c.relname from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public' and c.relkind in ('r','v','m','p')`);
+    const names = all.rows.map((r) => r.relname as string);
+    for (const t of NEVER_READABLE) expect(names, t).toContain(t);
+    const rls = await admin.query(
+      `select c.relname from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public' and c.relkind = 'r' and not c.relrowsecurity`,
+    );
+    expect(rls.rows).toEqual([]);
+  });
+
+  for (const via of ['Data API', 'SQL'] as const) {
+    it(`${via}: A and B each read exactly their own rows of every relation a creator may read, never the other's`, async () => {
+      for (const [me, other] of [
+        [A, B],
+        [B, A],
+      ] as const) {
+        for (const [table, t] of Object.entries(READABLE)) {
+          const expected = await ownKeys(table, me.creatorId);
+          if (FILLED_FOR_BOTH.includes(table) || (me === A && FILLED_FOR_A.includes(table))) expect(expected.length, `${table} has rows`).toBeGreaterThan(0);
+          let got: string[];
+          if (via === 'Data API') {
+            const r = await api(`/rest/v1/${table}?select=${t.cols}`, { token: me.token });
+            expect({ table, status: r.status }).toEqual({ table, status: 200 });
+            got = (r.body as Record<string, unknown>[]).map((row) => String(row[t.key])).sort();
+          } else {
+            const r = await as('authenticated', me.authId, (c) => c.query(`select ${t.key}::text as k from public.${table}`));
+            got = r.rows.map((row) => row.k as string).sort();
+          }
+          expect({ table, got }).toEqual({ table, got: expected });
+          const others = await ownKeys(table, other.creatorId);
+          for (const k of others) expect(got, `${table}: the other creator's row`).not.toContain(k);
+        }
+        // Asking for the other's project, balance and entries by id gives nothing.
+        if (via === 'Data API') {
+          for (const path of [
+            `/rest/v1/projects?select=id&id=eq.${other.projectIds[0]}`,
+            `/rest/v1/credit_balances?select=micro_credits&creator_id=eq.${other.creatorId}`,
+            `/rest/v1/credit_entries?select=id&creator_id=eq.${other.creatorId}`,
+            `/rest/v1/creators?select=id&user_id=eq.${other.authId}`,
+          ]) {
+            const r = await api(path, { token: me.token });
+            expect({ path: path.split('?')[0], status: r.status, body: r.body }).toEqual({ path: path.split('?')[0], status: 200, body: [] });
+          }
+        } else {
+          // The view's helper is SECURITY INVOKER: called for the other creator it sees none of their entries.
+          const r = await as('authenticated', me.authId, (c) =>
+            c.query(`select credits_read.due_unexpired($1, now())::text as due, (select count(*)::int from public.credit_entries where creator_id = $1) as n`, [other.creatorId]),
+          );
+          expect(r.rows[0]).toEqual({ due: '0', n: 0 });
+        }
+      }
+      // The balance A reads through the view is the balance the library computes.
+      const view = await api(`/rest/v1/credit_balances?select=micro_credits`, { token: A.token });
+      expect(view.body).toEqual([{ micro_credits: await balance(service, A.creatorId, { env: PROJECT_ENV }) }]);
+    });
+  }
+
+  it('a creator reads no money table, no cost or rate column, and writes nothing (Data API and SQL)', async () => {
+    const me = { token: A.token };
+    for (const table of NEVER_READABLE) {
+      expectDenied(await api(`/rest/v1/${table}?select=*&limit=1`, me), `api ${table}`);
+      expect({ table, code: await sqlDenied('authenticated', A.authId, `select 1 from public.${table} limit 1`) }).toEqual({ table, code: '42501' });
+    }
+    // Every column a creator may not read, found from the catalog, includes the named secret ones, and each is refused.
+    for (const table of Object.keys(SECRET_COLUMNS)) {
+      const { rows } = await admin.query(
+        `select a.attname from pg_attribute a where a.attrelid = $1::regclass and a.attnum > 0 and not a.attisdropped
+           and not has_column_privilege('authenticated', a.attrelid, a.attnum, 'SELECT') order by 1`,
+        [`public.${table}`],
+      );
+      const hidden = rows.map((r) => r.attname as string);
+      for (const col of SECRET_COLUMNS[table]) expect(hidden, `${table}.${col} hidden`).toContain(col);
+      for (const col of hidden) {
+        expectDenied(await api(`/rest/v1/${table}?select=${col}&limit=1`, me), `api ${table}.${col}`);
+        expect({ col, code: await sqlDenied('authenticated', A.authId, `select ${col} from public.${table} limit 1`) }).toEqual({ col, code: '42501' });
+      }
+      // So `select=*` is refused too: a page must name the columns it reads.
+      expectDenied(await api(`/rest/v1/${table}?select=*&limit=1`, me), `api ${table} *`);
+    }
+    // Writes, through the Data API and in SQL.
+    const writes: [string, { method: string; body?: unknown }][] = [
+      [`/rest/v1/credit_entries`, { method: 'POST', body: { creator_id: A.creatorId, kind: 'purchase', micro_credits: 1_000_000_000 } }],
+      [`/rest/v1/projects`, { method: 'POST', body: { creator_id: A.creatorId } }],
+      [`/rest/v1/creators`, { method: 'POST', body: { user_id: A.authId } }],
+      [`/rest/v1/creators?id=eq.${A.creatorId}`, { method: 'PATCH', body: { has_active_plan: false } }],
+      [`/rest/v1/projects?id=eq.${A.projectIds[0]}`, { method: 'PATCH', body: { title: 'changed' } }],
+      [`/rest/v1/projects?id=eq.${A.projectIds[0]}`, { method: 'DELETE' }],
+      [`/rest/v1/credit_entries?creator_id=eq.${A.creatorId}`, { method: 'DELETE' }],
+      [`/rest/v1/channels?creator_id=eq.${A.creatorId}`, { method: 'DELETE' }],
+    ];
+    for (const [path, init] of writes) expectDenied(await api(path, me, init), `${init.method} ${path.split('?')[0]}`);
+    for (const sql of [
+      `insert into public.credit_entries (creator_id, kind, micro_credits) values ('${A.creatorId}', 'purchase', 1)`,
+      `insert into public.projects (creator_id) values ('${A.creatorId}')`,
+      `update public.creators set has_active_plan = false`,
+      `update public.projects set title = 'changed'`,
+      `delete from public.projects`,
+      `delete from public.credit_entries`,
+      `truncate public.credit_entries`,
+    ]) {
+      expect({ sql, code: await sqlDenied('authenticated', A.authId, sql) }).toEqual({ sql, code: '42501' });
+    }
+    // Nothing changed.
+    const { rows } = await admin.query(`select has_active_plan from public.creators where id = $1`, [A.creatorId]);
+    expect(rows).toEqual([{ has_active_plan: true }]);
+  });
+
+  it('the private schemas and the service-only functions are out of reach of anon and a creator', async () => {
+    for (const schema of PRIVATE_SCHEMAS) {
+      for (const who of ['anon', { token: A.token }, 'service'] as const) {
+        const r = await api(`/rest/v1/anything?select=*`, who, { profile: schema });
+        expect({ schema, status: r.status, code: r.code }).toEqual({ schema, status: 406, code: 'PGRST106' });
+      }
+      const usable = await admin.query(`select has_schema_privilege('anon', $1, 'USAGE') as anon, has_schema_privilege('authenticated', $1, 'USAGE') as authn`, [schema]);
+      // credits_read holds only the balance view's two SECURITY INVOKER helpers, usable by authenticated by design.
+      expect({ schema, ...usable.rows[0] }).toEqual({ schema, anon: false, authn: schema === 'credits_read' });
+    }
+    // Every function in a private schema: none SECURITY DEFINER, all owned by the migrating role; none executable by
+    // anon; by authenticated only the two credits_read helpers.
+    const { rows: fns } = await admin.query(
+      `select n.nspname, p.proname, p.oid::regprocedure::text as sig, p.prosecdef, pg_get_userbyid(p.proowner) as owner,
+              has_function_privilege('anon', p.oid, 'EXECUTE') as anon, has_function_privilege('authenticated', p.oid, 'EXECUTE') as authn
+         from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = any($1)`,
+      [PRIVATE_SCHEMAS],
+    );
+    expect(fns.length).toBeGreaterThan(10);
+    for (const f of fns) {
+      expect({ f: f.sig, secdef: f.prosecdef, owner: f.owner, anon: f.anon }).toEqual({ f: f.sig, secdef: false, owner: 'postgres', anon: false });
+      expect({ f: f.sig, authn: f.authn }).toEqual({ f: f.sig, authn: f.nspname === 'credits_read' });
+    }
+    const { rows: pubFns } = await admin.query(`select count(*)::int as n from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'public'`);
+    expect(pubFns[0].n).toBe(0);
+    // Calling one: the job history (ops_private) as a creator and as anon; through the Data API it does not exist.
+    for (const role of ['anon', 'authenticated'] as const) {
+      expect(await sqlDenied(role, A.authId, `select ops_private.job_history('${made.jobs[0]}')`)).toBe('42501');
+      expect(await sqlDenied(role, A.authId, `select * from credits_private.refuse_change()`)).toBe('42501');
+    }
+    const rpc = await api(`/rest/v1/rpc/job_history`, { token: A.token }, { method: 'POST', body: { p_job: made.jobs[0] } });
+    expect(rpc.status).toBe(404);
+  });
+
+  it('anon reads nothing and writes nothing (Data API and SQL)', async () => {
+    const { rows } = await admin.query(`select c.relname from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public' and c.relkind in ('r','v','m','p') order by 1`);
+    expect(rows.length).toBeGreaterThanOrEqual(31);
+    for (const { relname } of rows) {
+      expectDenied(await api(`/rest/v1/${relname}?select=*&limit=1`, 'anon'), `anon api ${relname}`);
+      expect({ relname, code: await sqlDenied('anon', null, `select 1 from public.${relname} limit 1`) }).toEqual({ relname, code: '42501' });
+    }
+    expectDenied(await api(`/rest/v1/creators`, 'anon', { method: 'POST', body: { user_id: randomUUID() } }), 'anon insert');
+    // A forged-looking request: the publishable key with no user, asking for A's rows by id.
+    expectDenied(await api(`/rest/v1/projects?select=id&id=eq.${A.projectIds[0]}`, 'anon'), 'anon by id');
+  });
+
+  it('the secret key, as service_role through the Data API: reads what the back end needs, still cannot delete', async () => {
+    const r = await api(`/rest/v1/credit_entries?select=id,provider_cost_usd_micros&creator_id=eq.${A.creatorId}`, 'service');
+    expect(r.status).toBe(200);
+    expect((r.body as unknown[]).length).toBe((await ownKeys('credit_entries', A.creatorId)).length);
+    const both = await api(`/rest/v1/projects?select=id&creator_id=in.(${A.creatorId},${B.creatorId})`, 'service');
+    expect((both.body as unknown[]).length).toBe(A.projectIds.length + B.projectIds.length);
+    for (const path of [`/rest/v1/projects?id=eq.${A.projectIds[0]}`, `/rest/v1/credit_entries?creator_id=eq.${A.creatorId}`]) {
+      expectDenied(await api(path, 'service', { method: 'DELETE' }), `service DELETE ${path.split('?')[0]}`);
+    }
+    // And in SQL, as service_role: no delete or truncate either; the triggers refuse an update of an entry.
+    expect(await sqlDenied('service_role', null, `delete from public.credit_entries where creator_id = '${A.creatorId}'`)).toBe('42501');
+    expect(await sqlDenied('service_role', null, `truncate public.projects`)).toBe('42501');
+    const upd = await sqlDenied('service_role', null, `update public.credit_entries set micro_credits = 0 where creator_id = '${A.creatorId}'`);
+    expect(upd).not.toBe('allowed');
+  });
+});
