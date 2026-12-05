@@ -1,0 +1,47 @@
+# The worker on Fly.io (tools/worker/README.md says what a supervisor must do; each line below says which rule it meets).
+# Deploy from the repository root: deploy/fly/deploy.sh worker
+# Secrets (names only) and the steps: deploy/fly/README.md.
+
+app = "viralfarm-worker"          # Fly app names are global: change it here if taken
+primary_region = "lhr"            # PLACEHOLDER: put it next to the Supabase database's region (decision for Yesh)
+
+# "stop it with SIGTERM and wait at least WORKER_STOP_GRACE_MS + WORKER_PROXY_CLOSE_GRACE_MS plus a margin: give it 60 s"
+kill_signal = "SIGTERM"
+kill_timeout = 60
+
+[build]
+  dockerfile = "Dockerfile"
+  ignorefile = "Dockerfile.dockerignore"
+
+# One worker per machine, so each has its own WORKER_DATA_DIR ("run one worker per WORKER_DATA_DIR").
+# Two machines: `fly scale count worker=2` (deploy.sh does it).
+[processes]
+  worker = "node --import tsx tools/worker/run-worker.ts"
+
+# "restart the worker whenever it ends (any exit code) ... without limit"
+[[restart]]
+  policy = "always"
+  processes = ["worker"]
+
+# About 230 MB per turn in progress, WORKER_MAX_TURNS of them, plus about 300 MB for the worker itself:
+# (2048 - 300) / 250 = 6, so 4 turns leave room.
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "2gb"
+  processes = ["worker"]
+
+# The database's certificate, from a secret (base64 of the file), written where DATABASE_CA_FILE points.
+[[files]]
+  guest_path = "/app/certs/supabase-ca.crt"
+  secret_name = "DATABASE_CA_PEM_B64"
+  processes = ["worker"]
+
+# Settings that are not secret. Everything secret is a Fly secret (README).
+[env]
+  JOB_HOST = "modal"              # job containers run on Modal, so the worker needs no Docker
+  PROJECT_STORE = "supabase"      # each machine's disk is its own: the project files must be in Supabase's storage
+  WORKER_MAX_TURNS = "4"
+
+# No [http_service] and no [[services]]: Fly gives the machines no public address. Nothing of the worker is reachable
+# from the internet: not its billing proxy (127.0.0.1, a random port), not its screening service (127.0.0.1:4790).
+# The web app on Vercel therefore cannot reach /screen yet: see "Requests" in docs/COORDINATION.md.
