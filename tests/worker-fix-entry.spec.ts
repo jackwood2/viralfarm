@@ -166,11 +166,12 @@ describe('a normal stop (SIGTERM)', () => {
       w1.child.kill('SIGTERM');
       const took = await exited(w1);
       const turns = (await t.pool.query(`select outcome, internal_reason, lost_micro_credits, lost_cost_usd_micros from public.project_turns where project_id = $1 order by started_at`, [id])).rows;
-      if (turns.length !== 1 || turns[0].outcome !== 'crashed') continue; // the dry turn finished before the signal: again
+      // Its own outcome since docs/handover/delete-and-team-page.md (item 2): `handed_over`, nothing recorded as lost.
+      if (turns.length !== 1 || turns[0].outcome !== 'handed_over') continue; // the dry turn finished before the signal: again
       expect(took).toBeLessThan(15_000);
       expect(turns[0].internal_reason).toMatch(/^handed over at a save point/);
-      expect(Number(turns[0].lost_micro_credits)).toBe(0);
-      expect(Number(turns[0].lost_cost_usd_micros)).toBe(0);
+      expect(turns[0].lost_micro_credits).toBeNull();
+      expect(turns[0].lost_cost_usd_micros).toBeNull();
       expect(await status(id)).toBe('queued');
       expect((await t.pool.query(`select lease_holder from public.projects where id = $1`, [id])).rows[0].lease_holder).toBeNull();
       expect((await t.pool.query(`select count(*)::int as n from public.alerts where kind = 'project_turn_crashed' and detail->>'projectId' = $1`, [id])).rows[0].n).toBe(0);
@@ -180,7 +181,7 @@ describe('a normal stop (SIGTERM)', () => {
       const w2 = await startWorker(`term-next-${attempt}`);
       await waitFor(async () => (await status(id)) === 'awaiting_input', 60_000, 50);
       const after = (await t.pool.query(`select outcome, runner_input_kind, session_id_in from public.project_turns where project_id = $1 order by started_at`, [id])).rows;
-      expect(after.map((r) => r.outcome)).toEqual(['crashed', 'video']);
+      expect(after.map((r) => r.outcome)).toEqual(['handed_over', 'video']);
       expect(after[1].runner_input_kind).toBe('resume');
       expect(after[1].session_id_in).toBeTruthy();
       expect(Date.now() - t0).toBeLessThan(30_000);

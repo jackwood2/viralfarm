@@ -19,14 +19,15 @@
 //     (runInBlocks), each block before it begins: the container is started first (the clock's `open`) and block 1 is
 //     charged once it runs, so a container that cannot start (ViralFarm's machine) costs nothing; block 1 refused: it
 //     is removed (`release`). A block whose charge goes unanswered is bounded: the balance is read after a grace
-//     (`canCover`, when given), and the container is stopped at the latest half a block (at most 15 s) after it.
+//     (`canCover`, when given), and the container is stopped at the latest after the one rule of lib/render/blocks.ts
+//     maxUnconfirmedMs: the smaller of CONTAINER_MAX_UNCONFIRMED_SECONDS (15) and half a block.
 //   - A copy-in that fails (a command made a layout folder read-only, say) or an undo that could not be done: the
 //     container is replaced by a new one with the whole project folder, once per command.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { HostError, openSafeFile, type ContainerLedger, type ContainerStart, type CopyOutToResult, type FileSet, type JobContainer, type RunResult, type WorkerHost } from '../host';
-import { runInBlocks, type BlockCharge, type BlockOutcome, type Clock } from '../render/blocks';
+import { maxUnconfirmedMs, runInBlocks, type BlockCharge, type BlockOutcome, type Clock } from '../render/blocks';
 import { WORKSPACE, type CommandEnding, type CommandRun, type CommandTurn, type TurnCommandSession } from '../projects/types';
 import { COMMAND_MAX_BYTES, COMMAND_RECORD_MAX_BYTES, type CommandConfig } from './config';
 
@@ -56,7 +57,6 @@ class CreditsRefused extends Error {}
 /** How long a block's charge may go unanswered before the balance is read (lib/render/blocks.ts `graceMs`). */
 const CHARGE_GRACE_MS = 100;
 /** The longest a block's charge may go unanswered while the container runs, whatever the block's length. */
-const MAX_UNPAID_MS = 15_000;
 
 interface Live {
   /** Our id for this container (its jobId at lib/host; the idempotency keys of its blocks). */
@@ -97,7 +97,7 @@ export interface CommandSessionOptions {
    * only `maxUnpaidMs` bounds the wait. The production factory (./index.ts) reads lib/credits' balance.
    */
   canCover?(containerId: string, pending: number[], blockMicroCredits: number): Promise<boolean>;
-  /** The longest a block's charge may go unanswered while the container runs. Default: half a block, at most 15 s. */
+  /** The longest a block's charge may go unanswered while the container runs. Default: the one rule of lib/render/blocks.ts (R-2). */
   maxUnpaidMs?: number;
   /** Prefix of the containers' names (tests use their own). Default `vf-cmd-`. */
   namePrefix?: string;
@@ -364,7 +364,7 @@ export class CommandSession implements TurnCommandSession {
         },
       } : {}),
       graceMs: CHARGE_GRACE_MS,
-      maxUnpaidMs: this.o.maxUnpaidMs ?? Math.min(MAX_UNPAID_MS, cfg.blockSeconds * 500),
+      maxUnpaidMs: this.o.maxUnpaidMs ?? maxUnconfirmedMs(cfg.blockSeconds, cfg.maxUnconfirmedSeconds),
     });
     live.settled = live.outcome.then(async (o) => {
       live.ended = true;

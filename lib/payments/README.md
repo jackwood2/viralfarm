@@ -15,11 +15,33 @@ form-encoded; webhook signatures checked here with HMAC-SHA256.
 |---|---|
 | `STRIPE_SECRET_KEY` | A TEST secret key (`sk_test_...`). Never logged, printed or written |
 | `STRIPE_WEBHOOK_SECRET` | The webhook endpoint's signing secret (`whsec_...`), from Stripe's dashboard once the endpoint is registered |
-| `STRIPE_PLAN_PRICE_ID` | The plan's recurring monthly price (`tools/payments/setup-stripe.ts` prints it) |
-| `PLAN_PRICE_CENTS`, `PLAN_CURRENCY` | What that price charges; a paid invoice must match both or nothing is granted |
+| `PLANS` | The plans on sale, a JSON list (decision 103): `[{"key","priceId","priceCents","currency","monthlyCredits","rolloverCapCredits","planEndKeepCredits"}]`, every field required. The first is the default. Keys and price ids unique; at most 20 |
+| `PLAN_END_KEEP_CREDITS` | With the single-plan settings only: plan credits a creator keeps, with no time limit, when the plan ends (decisions 102, 112). **0 when unset** (ElevenLabs' rule, decision 106: unused plan credits are lost on cancelling); the owner sets it |
+| `STRIPE_PLAN_PRICE_ID`, `PLAN_PRICE_CENTS`, `PLAN_CURRENCY` (with lib/credits' `PLAN_MONTHLY_CREDITS`, `ROLLOVER_CAP_CREDITS`) | The old single-plan settings, still accepted: without `PLANS` they are read as a list of one plan, key `plan`. Setting `PLANS` and any of the first three is refused (`config`) |
 | `CREDIT_PACKS` | JSON list: `[{"key","credits","priceCents","currency","priceId"}]`; the set-up script prints it with ids |
 | `CHECKOUT_SUCCESS_URL`, `CHECKOUT_CANCEL_URL`, `PORTAL_RETURN_URL` | Where Stripe's pages send the creator back |
 | `PLAN_MONTHLY_CREDITS`, `ROLLOVER_CAP_CREDITS`, `BOUGHT_CREDITS_MONTHS`, ... | lib/credits' own (its README) |
+
+**Adding a second plan.** Make its recurring monthly price in Stripe's dashboard (test mode), then replace the
+single-plan settings by the list, the existing plan first so it stays the default, for example:
+
+    PLANS='[{"key":"basic","priceId":"price_...","priceCents":1900,"currency":"usd","monthlyCredits":20000,"rolloverCapCredits":5000,"planEndKeepCredits":0},
+            {"key":"pro","priceId":"price_...","priceCents":4900,"currency":"usd","monthlyCredits":60000,"rolloverCapCredits":15000,"planEndKeepCredits":5000}]'
+
+and unset `STRIPE_PLAN_PRICE_ID`, `PLAN_PRICE_CENTS`, `PLAN_CURRENCY` (lib/credits' `PLAN_MONTHLY_CREDITS`,
+`ROLLOVER_CAP_CREDITS` and `PLAN_END_KEEP_CREDITS` may stay: a call that passes a plan's own amounts does not read them). A creator already on the
+old plan keeps it only if its price id is in the list (give it the key you like). Every value is a test value until the
+owner sets prices (R-13 of `docs/DECISIONS-REVIEW.md`). The web app must pass the plan's key to `startPlanCheckout`
+(see "Not built here").
+
+**Changing plans is not built** (upgrade, downgrade, proration): a creator with an active or trialing plan who asks
+for any plan is refused (`already_subscribed`) with "You already have the <key> plan. Changing plans is not available
+yet, so nothing was opened and nothing was charged." A requirement for it must decide: when the change takes effect
+(at once, or at the next renewal); whether Stripe prorates (its default) and so what a proration invoice
+(`billing_reason` `subscription_update`, today raised and not granted) grants; what happens to the month's plan
+credits on an upgrade (top up the difference at once, or wait for the next month) and on a downgrade (keep them, or
+trim to the lower cap at once; decision 84 already says the lower cap applies at the next turn); whether a downgrade
+waits for the period's end; and whether the Stripe portal may offer the change itself.
 
 Set-up, once per Stripe account (idempotent; prints ids, never the key):
 
@@ -28,12 +50,14 @@ Set-up, once per Stripe account (idempotent; prints ids, never the key):
 
 ## Functions
 
-- `startPlanCheckout(deps, {creatorId})` → `{url, sessionId}`: the plan's hosted page, subscription mode, the one plan
-  price, quantity one. **A creator never holds two subscriptions that charge.** Under the creator's claim (below; the
+- `startPlanCheckout(deps, {creatorId, planKey?})` → `{url, sessionId}`: the hosted page of the plan named by
+  `planKey` (may be left out while one plan is on sale; otherwise `invalid`, naming the keys), subscription mode, that
+  plan's price, quantity one. **A creator never holds two subscriptions that charge.** Under the creator's claim (below; the
   receiver takes the same one when it settles a second subscription, so two calls at once run one after the other),
   Stripe's own list of the creator's subscriptions
   (`status=all`, read now, so a notice that has not arrived yet changes nothing) decides:
-  - an `active` or `trialing` one: refused, `PaymentsError` code `already_subscribed`;
+  - an `active` or `trialing` one: refused, `PaymentsError` code `already_subscribed`, in plain words naming their plan
+    (changing plans is not built);
   - a `past_due`, `unpaid`, `incomplete` or `paused` one: refused with `PlanNeedsPaymentError` (code
     `plan_needs_payment`, `portalUrl`: Stripe's hosted portal, where the creator changes the card and pays the open
     invoice; `subscriptionStatus`). Send the creator's browser to `portalUrl`;
@@ -45,7 +69,8 @@ Set-up, once per Stripe account (idempotent; prints ids, never the key):
 - `startPortal(deps, {creatorId})` → `{url}`: Stripe's customer portal (cancel, change card, pay an open invoice).
 - `ensureCustomer`, `customerOf`: the creator's Stripe customer, made once (Stripe idempotency key per creator), no
   name or email sent.
-- `planFor(db, creatorId, {dbRole?})` → `{active, status, renewsAt, cancelAtPeriodEnd}`; `hasActivePlan(db, creatorId,
+- `planFor(db, creatorId, {dbRole?, env?})` → `{active, status, renewsAt, cancelAtPeriodEnd, planKey}` (`planKey`: our
+  key of the shown subscription's price in the plans setting; null when none, or not in the setting); `hasActivePlan(db, creatorId,
   {dbRole?})`; `customerOf(db, creatorId, {dbRole?})`. A creator's own
   database session reads the same from the `creator_plans` view (own row only, no Stripe id).
 - `createStripeWebhookHandler(deps)` → `(req, res) => Promise<void>`: mount it at one path of any Node http server
@@ -97,10 +122,21 @@ recorded as `ignored`.
   the grant's record, the subscription's state, `creators.has_active_plan`, alerts and the event's record commit
   together. A crash before the commit leaves nothing; Stripe's next delivery does it all. 500 on any failure, so Stripe
   delivers again.
+- **A transient answer from Stripe is not a handled notice** (R-20 of `docs/DECISIONS-REVIEW.md`). Any failure while
+  fetching (no answer, a time limit, 429, 5xx) is thrown: 500, nothing recorded. A 404 for the object a notice names,
+  after the notice's own account and mode were checked, is taken as Stripe's lag while the event is younger than
+  `STRIPE_NOT_FOUND_RETRY_MINUTES` (default 60, a placeholder: Stripe's lag is seconds and its retries last hours):
+  500, nothing recorded. Once older, the object does not exist for our account: recorded and raised
+  (`payment_unknown_object`). An event without `created` is judged as old. Stripe (docs.stripe.com/webhooks, read
+  2026-12-05; not yet in `docs/evidence/`): "Fix HTTP status codes" lists a 3xx ("We consider redirect responses to
+  webhook requests as failures"), a 4xx, a 5xx, a time-out and no connection as failed deliveries; "Automatic retries":
+  "Stripe attempts to deliver events to your destination for up to three days with an exponential back off in live
+  mode ... We retry event deliveries created in a sandbox three times over the course of a few hours." Tested:
+  `tests/payments-transient.spec.ts`.
 - **What a plan invoice grants**: only a `paid` invoice, `billing_reason` `subscription_create` or `subscription_cycle`,
-  exactly one line, of `STRIPE_PLAN_PRICE_ID`, quantity one, `amount_paid` = `PLAN_PRICE_CENTS` in `PLAN_CURRENCY`.
-  Then `startBillingMonth` for the UTC month of the line's period start (`PLAN_MONTHLY_CREDITS`, the month before turned
-  to the cap first). Not granted, and raised: a month already started (a second subscription; a new subscription in a
+  exactly one line, whose price is a plan's in the plans setting, quantity one, `amount_paid` = that plan's price in its
+  currency. Then `startBillingMonth` for the UTC month of the line's period start, with that plan's `monthlyCredits`
+  and `rolloverCapCredits` (the month before turned to that cap first). Not granted, and raised: a month already started (a second subscription; a new subscription in a
   month already paid), and a month earlier than one already started (granting it would turn the month before and trim
   the current month's credits).
 - **What a pack grants**: only for a session WE opened (`payments_checkouts`), for the same customer and creator, mode
@@ -114,9 +150,22 @@ recorded as `ignored`.
   incomplete; then the oldest by Stripe's `created`) and every other is cancelled at Stripe at once (`DELETE
   /v1/subscriptions/:id`, no proration, no final invoice, `cancellation_details.comment` set to `DUPLICATE_MARKER`),
   stored as cancelled and raised (`payment_second_subscription`, with `keeper` and `cancelled`). The paid invoice of a
-  cancelled duplicate grants nothing, now or on any later notice (the marker is read back), and is raised
-  (`payment_duplicate_subscription_paid`, with the invoice, amount and currency) for a refund **by hand**: no refund is
-  made automatically (decision 92).
+  cancelled duplicate grants nothing, now or on any later notice (the marker is read back); its payment is returned
+  automatically only when certain (next point, decision 117), else raised for a person.
+- **A second payment for the same plan is returned** (decision 117). When the paid invoice belongs to a subscription
+  we cancelled as a creator's second one, its payment is refunded through Stripe **only when it is certain which is the
+  duplicate**: exactly one other subscription of the customer is `active`, for the same plan (by price id), created
+  before the cancelled one, with a paid invoice (`GET /v1/invoices?subscription=...&status=paid`); the invoice is a paid
+  invoice of the cancelled subscription with exactly one payment (`GET /v1/invoice_payments?invoice=...`, whose
+  `payment.payment_intent` names it). Then `POST /v1/refunds` with that `payment_intent`, `reason=duplicate`, an
+  idempotency key per invoice, and alert `payment_duplicate_refunded` (the refund id, amount, the kept subscription).
+  In any other case (another plan: a change of plan, not built; the order uncertain; the kept one not paid; not exactly
+  one payment; the refund request failing) nothing is refunded and `payment_duplicate_subscription_paid` says why
+  (`notRefunded`) for a person. Nothing is granted for it either way. A later notice for the same invoice finds our
+  `payment_duplicate_refunded` alert and asks Stripe nothing (`already: true`); Stripe itself refuses to refund a charge
+  twice: "Once entirely refunded, a charge can't be refunded again. This method will raise an error when called on an
+  already-refunded charge" (docs.stripe.com/api/refunds/create, read 2026-12-05; the invoice-payment and invoice-list
+  pages read the same day; not yet in `docs/evidence/`). Tested: `tests/payments-duplicate-refund.spec.ts`.
 - **Raised, nothing taken back**: failed first payment and failed renewal, cancellation, refund, dispute, unknown
   customer, unknown object, amount or price mismatch, second subscription, delayed payment failed. Alerts are `alerts`
   rows of kind `payment_*`, `operation_key` `stripe_event:<id>`.
@@ -128,19 +177,43 @@ recorded as `ignored`.
   (`tests/payments-fix-day2.spec.ts`), so removing the switch fails the test. A caller that passes no `dbRole` runs as
   the connection's own role (the web app must pass it to `paymentsDeps()` and to `planFor`/`customerOf`).
 
-## When a plan ends (today; the owner decides what should happen, REQ-MON-14)
+## When a plan ends (decisions 102, 112, REQ-MON-14)
 
-Stripe ends the subscription (at once, or at the period's end after a cancellation in the portal) and sends
-`customer.subscription.deleted` (or `.updated` with `canceled`). The receiver stores it as cancelled, sets
-`creators.has_active_plan` false, and raises `payment_subscription_cancelled`. Nothing else: no credit is taken back,
-nothing turns the creator's month (lib/credits' `rollover` exists but nothing calls it; a month is turned only inside
-`startBillingMonth`, at the creator's next paid plan invoice), so the plan credits stay on the balance, and can still be spent
-(lib/credits' charges do not ask for a plan), for as long as the creator has no plan. Bought credits still expire
-after `BOUGHT_CREDITS_MONTHS` (lib/credits expires them at the next charge). The creator can no longer buy a pack
-(`no_paid_plan`). If they subscribe again, that first paid invoice turns
-the month before it with the plan's cap, trimming plan credits above the cap.
+A plan has ended when Stripe says its subscription is `canceled` (cancelled at once, or at the period's end after a
+cancellation in the portal), `incomplete_expired` (never paid), or `unpaid` (lapsed after Stripe's retries, if the
+account's setting marks it unpaid rather than cancelling it); `past_due` is still being retried and is not an end. A
+subscription we cancelled as a duplicate is not an end. When a notice (`customer.subscription.deleted` or `.updated`)
+says a plan has ended, and Stripe (asked now) and our stored copies hold no other subscription of the creator that is
+`active`, `trialing` or `past_due`, the receiver calls lib/credits' `endPlan` in the event's transaction, with the
+ended plan's `planEndKeepCredits` (found by its price id; `PLAN_END_KEEP_CREDITS` with the single-plan settings, 0
+when unset; NOT the rollover cap, decision 112): the plan credits above it expire once, nothing is granted, and what
+remains stays with no time limit. Bought credits are untouched (they keep their own 12 months). The
+result is in the alert (`payment_subscription_cancelled`, or `payment_plan_lapsed_unpaid` for `unpaid`) as
+`planEnd`. An ended plan whose price is no longer in the setting is raised (`payment_plan_end_unknown_price`) and not
+trimmed.
+
+What happens to the credits, by the order the notices arrive (`tests/req-mon-14-plan-end.spec.ts`):
+
+- **In order** (last invoice granted, then the end): the end trims the plan credits to what the plan keeps.
+- **Twice, or once as `.updated` and once as `.deleted`**: the second finds the month already turned; nothing more.
+- **Before the last invoice's notice** (cancelled just after a renewal was paid, the notices crossing): the end trims
+  the month before; the late invoice is then granted, and because its subscription has ended it is trimmed at once:
+  the same balance as in order.
+- **Late, after the creator subscribed again**: another plan runs, so nothing is trimmed (the new plan's months turn as
+  usual).
+- **Lapsed unpaid, then paid in the portal**: trimmed at the lapse; the paid invoice then grants its month as usual.
+
+The creator can no longer buy a pack (`no_paid_plan`). The plan credits kept can still be spent (lib/credits' charges
+do not ask for a plan). Spending still draws plan credits before bought ones (R-11 of `docs/DECISIONS-REVIEW.md`, not
+changed here): after a plan ends, that spends the credits that never expire first.
 
 ## Not built here
+
+For plans as a list, the web app (not changed here, another agent's area) should: pass the plan's key from the
+plan button to `startPlanCheckout` (`web/app/api/payments/checkout/route.ts`: `{creatorId, planKey: b.plan}`); show each
+plan from `readPlans` (name, price, monthly credits) and the creator's `planFor(...).planKey`
+(`web/server/views.ts` uses `readPlan`, the default plan, and `ROLLOVER_CAP_CREDITS` directly); and forward `PLANS` in
+`web/scripts/run.mjs`' list of settings. `tools/payments/setup-stripe.ts` still makes one plan price.
 
 A web route that mounts the handler; the pages; gating posting/generation on the plan (`REQ-MON-02`, `04`, `10`);
 registering the endpoint with Stripe; going live.

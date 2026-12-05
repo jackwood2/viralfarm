@@ -65,7 +65,10 @@ the check limits) and lib/host's (`JOB_RENDER_CPUS`, `JOB_RENDER_MEMORY_MB`, ...
    lib/runner turns into the out-of-credits pause); nothing is put in `renders/`. A charge still unanswered 100 ms
    after it was made (a lock held, a slow database) is checked against a plain read of the balance that no lock
    holds up (counting the render's own charges already written): if the balance cannot pay, the render is stopped
-   then. A charge unanswered for 15 s (or a block, if longer) stops the render whatever the balance (`error`).
+   then. A charge unanswered for the smaller of `CONTAINER_MAX_UNCONFIRMED_SECONDS` (default 15, a placeholder) and half
+   a block stops the render whatever the balance (`error`): **one rule, shared with lib/commands** (`./blocks.ts`
+   `maxUnconfirmedMs`, R-2 of `docs/DECISIONS-REVIEW.md`; `tests/containers-unconfirmed.spec.ts`). With the owner's
+   blocks of a minute or more (decision 111) that is 15 s.
 4. **The clock** is monotonic (`performance.now()`), in the process that drives the render, outside any container.
    Running time is the box's lifetime: from the start of the container (or local folder) to its removal, copy-in,
    render, probe and copy-out included. The checks run after, on the control plane, are not charged. The container
@@ -168,7 +171,7 @@ no resource limits. It exists to render fast on a developer's machine with a gra
 - An exact bound on unpaid running time: the next block's charge is made at the boundary, while the render runs; if it
   is refused, the render ran for the charge's round trip (at most 100 ms before the balance is read) and the stop
   into a block nobody paid for. While a charge waits on a lock and the balance covers it, the render runs on (up to
-  15 s): a concurrent spend in that window can leave that much unpaid.
+  the shared bound above, 15 s by default): a concurrent spend in that window can leave that much unpaid.
 - Measured token cost of one 360 × 640 frame (no evidence file yet; measure before tuning the size).
 - Network egress and stored files are not in a render's price (REQ-TECH-80: how they enter it is the owner's open
   decision): render containers have no network; what our side copies out of a Sandbox is not stated by Modal to be

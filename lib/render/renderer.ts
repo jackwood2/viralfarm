@@ -31,7 +31,7 @@ import { WORKSPACE } from '../projects/types';
 import type { CheckReport, RenderRequest, RenderResult, Renderer, TechnicalFault } from '../runner/tools';
 import { resolveInside, WorkspaceError } from '../runner/workspace';
 import { gpuRendererProblem, isRenderOutput } from '../../worker/page.mjs';
-import { runInBlocks, type BlockEvent, type BlockOutcome, type Clock, type RunningRender } from './blocks';
+import { maxUnconfirmedMs, runInBlocks, type BlockEvent, type BlockOutcome, type Clock, type RunningRender } from './blocks';
 import { IMAGE_ROOT, LocalBox, SandboxBox, type RenderBox } from './box';
 import { expected, technicalFaults, videoReports, type Word } from './checks';
 import { modalRenderPrice, readRenderConfig, RenderConfigError, workerEnv, type Env, type RenderConfig, type RenderMode, type RenderPrice } from './config';
@@ -114,8 +114,6 @@ const UNSANDBOXED_REPORT: CheckReport = {
 
 /** How long a block's charge may go unanswered before the balance is read (./blocks.ts `graceMs`). */
 const CHARGE_GRACE_MS = 100;
-/** The longest a block runs with its charge unconfirmed, at least one block (./blocks.ts `maxUnpaidMs`). */
-const MAX_UNPAID_MS = 15_000;
 
 const MAX_FILM_FILES = 2000;
 const MAX_FILM_BYTES = 50 * 1024 * 1024;
@@ -241,7 +239,7 @@ export class RenderTool implements Renderer {
         }),
         start: () => (this.o.startProcess ? this.o.startProcess(job, cfg) : this.startProcess(job, cfg, box!)),
         // a block whose charge waits (a lock, a slow database) is checked against a plain read of the balance, and
-        // never runs unconfirmed for more than RENDER_MAX_UNPAID_MS (./blocks.ts)
+        // never runs unconfirmed longer than the one rule of ./blocks.ts maxUnconfirmedMs (R-2)
         canCover: async (pending) => {
           // the balance first, then which of the waiting charges are already written (read in that order, a charge
           // written between the two reads is counted as paid and the balance read before it covers the rest: never a
@@ -252,7 +250,7 @@ export class RenderTool implements Renderer {
           return bal >= (pending.length - written) * (blockPrice ?? Infinity);
         },
         graceMs: CHARGE_GRACE_MS,
-        maxUnpaidMs: Math.max(MAX_UNPAID_MS, cfg.blockSeconds * 1000),
+        maxUnpaidMs: maxUnconfirmedMs(cfg.blockSeconds, cfg.maxUnconfirmedSeconds),
       }).finally(() => release());   // the box is gone by now (the render's own end, its stop, or `release`)
       Object.assign(info, { blocks: outcome.blocks, costMicroCredits: outcome.costMicroCredits, runningMs: outcome.runningMs });
       const b = box as RenderBox | null;

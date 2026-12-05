@@ -7,7 +7,9 @@
 // others; a task not run for twice its interval is flagged.
 //
 // Time is a virtual clock (tests/helpers/ops-db.ts): the scheduler's sleeps move it on at once, so ten
-// minutes of schedule take a moment. The real tasks (lib/jobs' expireLeases and sweepStaleJobs, and
+// minutes of schedule take a moment. On a virtual clock run() is given `stepped: true` (one loop for all tasks: loops of
+// their own would each move the one shared clock); the independent loops production uses are proven on the real
+// clock in tests/ops-scheduler-independent.spec.ts. The real tasks (lib/jobs' expireLeases and sweepStaleJobs, and
 // deliverAlerts) are run on seeded jobs, with the database's own clock as in production.
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import pg from 'pg';
@@ -48,7 +50,7 @@ describe('REQ-TECH-64: the scheduler', () => {
     const clock = new VirtualClock(t0, { until: new Date(t0.getTime() + 600_000), controller });
     const counts: Record<string, number> = {};
     await runScheduler(t.pool, [counting('every_15s', 15, counts), counting('every_60s', 60, counts), counting('every_120s', 120, counts)], {
-      clock, signal: controller.signal, schedulerId: 'sched-a',
+      clock, signal: controller.signal, schedulerId: 'sched-a', stepped: true,
     });
     // Ten minutes: runs at 0, 15, ..., 585; at 0, 60, ..., 540; at 0, 120, ..., 480.
     expect(counts).toEqual({ every_15s: 40, every_60s: 10, every_120s: 5 });
@@ -81,7 +83,7 @@ describe('REQ-TECH-64: the scheduler', () => {
       },
     };
     const throwsSync: ScheduledTask = { name: 'throws_at_once', intervalSeconds: 60, run: () => { throw new TypeError('bad'); } };
-    await runScheduler(t.pool, [failing, throwsSync, counting('keeps_going', 30, counts)], { clock, signal: controller.signal });
+    await runScheduler(t.pool, [failing, throwsSync, counting('keeps_going', 30, counts)], { clock, signal: controller.signal, stepped: true });
     expect(counts.keeps_going).toBe(10);
     expect(boom).toBe(5);
     const rows = await runsOf('throws_always');
@@ -116,7 +118,7 @@ describe('REQ-TECH-64: the scheduler', () => {
       },
     };
     const counts: Record<string, number> = {};
-    await runScheduler(t.pool, [hang, counting('beside_the_hang', 20, counts)], { clock, signal: controller.signal });
+    await runScheduler(t.pool, [hang, counting('beside_the_hang', 20, counts)], { clock, signal: controller.signal, stepped: true });
     expect(started).toBe(1);
     expect(counts.beside_the_hang).toBe(6);
     expect((await runsOf('hangs')).map((r) => [r.ok, r.error])).toEqual([[false, 'TimeoutError: still running after 0.2 s']]);

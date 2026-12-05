@@ -70,11 +70,12 @@ describe('REQ-TECH-63: alert delivery', () => {
     expect(hook.received).toHaveLength(1);
     const body = hook.received[0].body as Record<string, unknown>;
     expect(hook.received[0].method).toBe('POST');
-    expect(Object.keys(body).sort()).toEqual(['alertId', 'code', 'createdAt', 'jobId', 'kind', 'message', 'source', 'stage', 'text']);
+    // creatorId, projectId, cost and fields added for R-37 (ids, numbers and flags only; tests/ops-alert-text.spec.ts).
+    expect(Object.keys(body).sort()).toEqual(['alertId', 'code', 'cost', 'createdAt', 'creatorId', 'fields', 'jobId', 'kind', 'message', 'projectId', 'source', 'stage', 'text']);
     expect(body).toMatchObject({ source: 'viralfarm', alertId: id, kind: 'job_failed', jobId: JOB, stage: 'voice', code: 'attempts_exhausted' });
     expect(typeof body.text).toBe('string');
     expect(body.text).toContain(JOB);
-    // Nothing from the alert's detail but the two known values.
+    // Nothing from the alert's detail but the two known values and its numbers, flags and ids (text withheld).
     for (const leak of ['hunter2', 'postgres://', 'cat who sings', 'sk-ant', 'provider said', 'worker crashed']) {
       expect(hook.received[0].raw).not.toContain(leak);
     }

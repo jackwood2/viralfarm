@@ -14,8 +14,8 @@
 // PROJECT_STORE_BUCKET: lib/projects' projectStoreFromEnv) or, as before, PROJECT_STORE_DIR alone (the local-folder
 // store); when either is set, lib/projects' two sweeps run too:
 // projectsTasks, sweep_project_strays and purge_deleted_project_files, at SWEEP_PROJECT_STRAYS_INTERVAL_SECONDS and
-// PURGE_DELETED_PROJECT_FILES_INTERVAL_SECONDS); SCHEDULER_POLL_MS (default 1000: how often due tasks are looked
-// for); SCHEDULER_STOP_GRACE_MS (default 30000: how long runs in progress may take to finish after SIGTERM before the
+// PURGE_DELETED_PROJECT_FILES_INTERVAL_SECONDS); SCHEDULER_POLL_MS (still accepted and checked, no longer used:
+// each task now waits for its own turn on its own loop); SCHEDULER_STOP_GRACE_MS (default 30000: how long runs in progress may take to finish after SIGTERM before the
 // process exits 1 anyway).
 //
 // Output: one JSON line per event on standard output: started, each task's result (task, outcome ok/error/timeout/
@@ -29,7 +29,7 @@
 // both runs in one, and the other logs it `busy`. Each copy needs its own pool of poolNeeded(tasks) connections.
 import type pg from 'pg';
 import { servicePool } from '../../lib/db';
-import { createLogger, createScheduler, creditsTasks, errorText, opsTasks, poolNeeded, projectsTasks, realClock, type RunOutcome, type ScheduledTask } from '../../lib/ops';
+import { createLogger, createScheduler, creditsTasks, errorText, opsTasks, poolNeeded, projectsTasks, type RunOutcome, type ScheduledTask } from '../../lib/ops';
 import { LocalDirProjectStore, projectStoreFromEnv } from '../../lib/projects';
 
 function whole(name: string, d: number): number {
@@ -58,7 +58,7 @@ async function main(): Promise<number> {
     line({ level: 'error', message: 'DATABASE_URL is required' });
     return 2;
   }
-  const pollMs = whole('SCHEDULER_POLL_MS', 1000);
+  whole('SCHEDULER_POLL_MS', 1000); // accepted so existing settings do not break; each task now has its own loop
   const graceMs = whole('SCHEDULER_STOP_GRACE_MS', 30_000);
   const logger = createLogger({ component: 'scheduler' });
   // The pool's size from the tasks' own needs (the scheduler refuses a smaller one): the task lists are built once
@@ -90,14 +90,14 @@ async function main(): Promise<number> {
   process.on('SIGINT', () => stop('SIGINT'));
 
   const tasks = build(pool);
-  const scheduler = createScheduler(pool, tasks, { signal: ac.signal, log: logger.log });
+  // Every task on its own loop with its own time limit (R-36 of docs/DECISIONS-REVIEW.md): a slow sweep never holds back
+  // alert delivery or the charging of pending model calls. Each run's outcome is reported as it ends.
+  let schedulerId = '';
+  const scheduler = createScheduler(pool, tasks, { signal: ac.signal, log: logger.log, onOutcome: (o) => report(schedulerId, o) });
+  schedulerId = scheduler.id;
   line({ level: 'info', message: 'scheduler started', schedulerId: scheduler.id, tasks: tasks.map((t) => [t.name, t.intervalSeconds]), poolMax: poolNeeded(tasks) });
   try {
-    while (!ac.signal.aborted) {
-      for (const o of await scheduler.tick()) report(scheduler.id, o);
-      if (ac.signal.aborted) break;
-      await realClock.sleep(pollMs, ac.signal);
-    }
+    await scheduler.run();
   } finally {
     await pool.end().catch(() => {});
   }

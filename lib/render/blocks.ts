@@ -36,6 +36,28 @@
 // started (no card, no image, Docker down: ViralFarm's machine, never the customer's film), nothing is charged. If block
 // 1 is then refused, `release` removes it and nothing of the customer's ran.
 
+/**
+ * R-2 of docs/DECISIONS-REVIEW.md: ONE rule, for lib/render and lib/commands alike, for how long a container may run
+ * while its block's charge is unconfirmed (a slow database): the smaller of CONTAINER_MAX_UNCONFIRMED_SECONDS and half
+ * a block. Time that runs unconfirmed and is then refused is borne by ViralFarm, so the bound is short. With the owner's
+ * blocks of a minute or more (decision 111) it is the setting's 15 s.
+ */
+export const DEFAULT_MAX_UNCONFIRMED_SECONDS = 15;
+
+/** CONTAINER_MAX_UNCONFIRMED_SECONDS: whole seconds, at least 1; default 15 (a placeholder: R-2's figure, not measured). */
+export function readMaxUnconfirmedSeconds(env: Record<string, string | undefined> = process.env): number {
+  const raw = env.CONTAINER_MAX_UNCONFIRMED_SECONDS?.trim();
+  if (!raw) return DEFAULT_MAX_UNCONFIRMED_SECONDS;
+  const n = Number(raw);
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(n) || n < 1 || n > 3600) throw new Error(`CONTAINER_MAX_UNCONFIRMED_SECONDS must be a whole number of seconds from 1 to 3600, got "${raw}"`);
+  return n;
+}
+
+/** The bound in milliseconds (`maxUnpaidMs` of runInBlocks): min(maxSeconds, blockSeconds / 2); maxSeconds defaults to 15. */
+export function maxUnconfirmedMs(blockSeconds: number, maxSeconds: number = DEFAULT_MAX_UNCONFIRMED_SECONDS): number {
+  return Math.min(maxSeconds * 1000, blockSeconds * 500);
+}
+
 export interface Clock {
   /** Milliseconds on a monotonic clock. */
   now(): number;

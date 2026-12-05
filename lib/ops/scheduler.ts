@@ -17,6 +17,13 @@
 // an error naming both numbers. The pool must be the scheduler's own: other users of the same pool take
 // connections this check cannot count.
 //
+// Each task runs on its own loop (R-36 of docs/DECISIONS-REVIEW.md): `run()` gives every task its own timer and its own
+// time limit, so a slow, hung or failing task never delays another (alert delivery every 15 s is not held back by a
+// file sweep that takes minutes). A run that passes its time limit is recorded as failed at once and goes on in the
+// background holding its lock; its task is not started again until it ends. `tick()` (and `run()` with
+// `stepped: true`) is the older one-step loop that waits for every task it started: kept for tests on a virtual clock,
+// where loops of their own would each move the one shared clock.
+//
 // Time is injected (`clock`): tests pass a clock whose sleep moves time on at once, so nothing sleeps
 // for minutes. The heartbeat's times are the clock's.
 import { randomUUID } from 'node:crypto';
@@ -74,6 +81,13 @@ export interface SchedulerOptions {
   schedulerId?: string;
   /** Default for tasks without their own. */
   timeoutSeconds?: number;
+  /** Called with every run's outcome as it ends (run() only; tick() returns them). Must not throw. */
+  onOutcome?: (o: RunOutcome) => void;
+  /**
+   * true: run() is the one-step loop (tick, sleep until the next task is due, again), which waits for every task it
+   * started; for tests on a virtual clock. Default false: every task on its own loop.
+   */
+  stepped?: boolean;
 }
 
 export type RunOutcome =
@@ -86,7 +100,10 @@ export interface Scheduler {
   readonly id: string;
   /** Runs every task that is due now (at once, side by side) and waits for them. */
   tick(): Promise<RunOutcome[]>;
-  /** tick, sleep until the next task is due, again, until the signal aborts. */
+  /**
+   * Until the signal aborts: every task on its own loop, run at its interval with its own time limit, independently of
+   * the others (with `stepped`: tick, sleep until the next task is due, again). Resolves once every loop has ended.
+   */
   run(): Promise<void>;
 }
 
@@ -169,6 +186,9 @@ export function createScheduler(db: pg.Pool, tasks: ScheduledTask[], options: Sc
     let keepLock = false;
     try {
       await client.query('begin');
+      // This transaction only holds the task's lock while the work runs on other connections: it is idle by design for
+      // as long as the run takes, so lib/db's idle-in-transaction limit (R-28) is lifted for it alone.
+      await client.query(`set local idle_in_transaction_session_timeout = 0`);
       const got = await client.query(`select pg_try_advisory_xact_lock(hashtextextended($1, 0)) as ok`, [lockKey(t.name)]);
       if (!got.rows[0].ok) {
         log?.('debug', 'task skipped: another scheduler is running it', { task: t.name, schedulerId: id });
@@ -241,14 +261,44 @@ export function createScheduler(db: pg.Pool, tasks: ScheduledTask[], options: Sc
     return Promise.all(due.map((t) => runOne(t)));
   }
 
+  const report = (o: RunOutcome) => {
+    try { options.onOutcome?.(o); } catch { /* a reporter's fault never stops a loop */ }
+  };
+
+  /** One task's own loop: due, run (bounded by its own time limit), wait for its next turn; nothing else waits on it. */
+  async function loop(t: ScheduledTask): Promise<void> {
+    while (!options.signal.aborted) {
+      const now = clock.now().getTime();
+      const wait = (nextDue.get(t.name) ?? 0) - now;
+      if (wait > 0) {
+        await clock.sleep(wait, options.signal);
+        continue;
+      }
+      nextDue.set(t.name, now + t.intervalSeconds * 1000);
+      // A run past its time limit still holds its lock: this turn is skipped, the next one tried.
+      if (inFlight.has(t.name)) continue;
+      let o: RunOutcome;
+      try {
+        o = await runOne(t);
+      } catch (e) {
+        o = { task: t.name, outcome: 'heartbeat_failed', error: errorText(e) };
+      }
+      report(o);
+    }
+  }
+
   async function run(): Promise<void> {
     log?.('info', 'scheduler started', { schedulerId: id, count: tasks.length });
-    while (!options.signal.aborted) {
-      await tick();
-      if (options.signal.aborted) break;
-      const soonest = Math.min(...tasks.map((t) => nextDue.get(t.name) ?? 0));
-      // At least 50 ms, so a task still running past its time does not make the loop spin.
-      await clock.sleep(Math.max(50, soonest - clock.now().getTime()), options.signal);
+    if (options.stepped) {
+      while (!options.signal.aborted) {
+        for (const o of await tick()) report(o);
+        if (options.signal.aborted) break;
+        const soonest = Math.min(...tasks.map((t) => nextDue.get(t.name) ?? 0));
+        // At least 50 ms, so a task still running past its time does not make the loop spin.
+        await clock.sleep(Math.max(50, soonest - clock.now().getTime()), options.signal);
+      }
+    } else {
+      await Promise.all(tasks.map((t) => loop(t)));
     }
     log?.('info', 'scheduler stopped', { schedulerId: id });
   }

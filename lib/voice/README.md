@@ -19,7 +19,8 @@ const r = await voice.speak({ projectId, creatorId, turnId, workspaceDir, text, 
 3. **Asks ElevenLabs** `POST /v1/text-to-speech/{VOICE_ID}/with-timestamps?output_format=...`, body
    `{ text, model_id: VOICE_MODEL }`, key in `xi-api-key`.
 4. **Settles each try by what is known about its bill** (next section), retrying up to `VOICE_RETRIES`
-   more times with exponential backoff.
+   more times with exponential backoff, **only after a try known not to have been billed**. Each request has
+   our own time limit, `VOICE_REQUEST_TIMEOUT_MS`.
 5. **On success** writes `voice/<name>.wav` (or `.mp3`) and `voice/<name>.words.json` in the
    workspace and returns each file's path, sha256 and length; the runner reports them to the control
    plane, which keeps voice files only with a reported hash (REQ-TECH-74). Another take of the same
@@ -42,12 +43,16 @@ only when it is KNOWN the attempt was not billed.
 | The connection failed before the request was sent (`ECONNREFUSED`, `ENOTFOUND`, `EAI_AGAIN`, `ENETUNREACH`, `EHOSTUNREACH`), or the turn was stopped before it was sent | no | carried / returned | yes (not after a stop) |
 | HTTP 402, or `insufficient_credits` / `quota_exceeded` / `payment_required` (ViralFarm's own account) | no | returned; alert `voice_provider_out_of_credits`; `unavailable` | no |
 | Any other refusal (400, 401, 403, 422, ...) | no | returned; alert `voice_request_refused`; `unavailable` | no |
-| UNKNOWN: the connection cut after the request may have been sent, the body could not be read, a 200 with no audio, the turn stopped while the request was in flight | maybe | **stands**; alert `voice_unconfirmed` (entryId, projectId, creatorId, turnId, characters, why, requestId) for the team to check ElevenLabs' history and return it by hand (lib/credits `returnCharge(entryId)`) | yes, at a NEW charge (not after a stop) |
+| UNKNOWN: the connection cut or reset after the request may have been sent, our time limit passed (`VOICE_REQUEST_TIMEOUT_MS`), the body could not be read, a 200 with no audio, the turn stopped while the request was in flight | maybe | **stands**; ONE alert `voice_unconfirmed` (entryId, projectId, creatorId, turnId, characters, microCredits, providerCostUsdMicros, why, requestId) for the team to check ElevenLabs' history and return it by hand (lib/credits `returnCharge(entryId)`) | **no** (REQ-PROD-80, decisions 98, 99): the agent is told the voice was not made and that asking again is a new request at a new charge |
 | A 200 with audio | yes | kept, reconciled (below) | **never** |
 
-- A retry after an unknown outcome takes its own upfront charge. If the balance does not cover it, the
-  tool stops and tells the agent (`credits`); the earlier charges stand.
-- Every try failed: alert `voice_failed`; the agent told (`failed`), with what stays charged.
+- **No retry after an unknown outcome** (REQ-PROD-80): a retry is a second bill for one voice, since the
+  evidence offers no idempotency key. The tool answers `failed` with the charge standing; a new `make_voice`
+  from the agent is a new request with its own upfront charge. `tests/req-prod-80.spec.ts` proves a dropped
+  connection, a time limit and a reset each leave one charge, one alert and one request.
+- Every try failed, each known not billed: alert `voice_failed`; the agent told (`failed`); the charge returned.
+- **Not covered:** our process dying while a request is in flight leaves the charge standing with no
+  `voice_unconfirmed` alert (nothing is alive to raise it); REQ-PROD-80 names that case too.
 - **A 200 with audio is never retried and never returned.** Its words come from `alignment`; if that
   cannot be read, from `normalized_alignment`; if neither, they are ESTIMATED (below). With no audio
   length to estimate from: `failed`, the charge kept, alert `voice_timings_unusable`, and the agent told
@@ -97,7 +102,8 @@ and the renderer read only `w`, `s` and `e`, so the extra key changes nothing fo
 | `VOICE_MODEL` | ElevenLabs `model_id` | none |
 | `VOICE_ID` | ElevenLabs voice id | none |
 | `VOICE_USD_MICROS_PER_CHARACTER` | what a character costs ViralFarm, millionths of a dollar (0 allowed) | none |
-| `VOICE_RETRIES` | further tries after a retryable failure (0 allowed) | none |
+| `VOICE_RETRIES` | further tries after a failure known not to have been billed (0 allowed) | none |
+| `VOICE_REQUEST_TIMEOUT_MS` | how long one request may go unanswered (headers and body) before it is given up as an unknown outcome | 60,000 (a placeholder: the 60 s `docs/DECISIONS-REVIEW.md` R-5 suggests; not measured) |
 | `VOICE_MAX_CHARACTERS` | most characters per request | none |
 | `VOICE_OUTPUT_FORMAT` | `wav_<rate>` or `mp3_<rate>_<kbps>` | `wav_48000` (the 48 kHz wanted for the film; the free plan gave it) |
 | `ELEVENLABS_API_KEY` | the key | none |

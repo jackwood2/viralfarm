@@ -37,6 +37,10 @@ export class StripeStandIn {
   readonly subscriptions = new Map<string, Obj>();
   readonly charges = new Map<string, Obj>();
   readonly disputes = new Map<string, Obj>();
+  /** Refunds made through POST /v1/refunds (docs.stripe.com/api/refunds/create). */
+  readonly refunds = new Map<string, Obj>();
+  /** When set, POST /v1/refunds answers with this HTTP status (to play a refund that fails). */
+  failRefunds: number | null = null;
   private readonly idem = new Map<string, Obj>();
   private server?: http.Server;
   /** When set, every GET answers with this HTTP status (to play an outage). */
@@ -82,7 +86,9 @@ export class StripeStandIn {
     billingReason?: string; lines: { price: string; quantity?: number; periodStart: number; periodEnd: number }[];
   }): Obj {
     const inv: Obj = {
-      id: rid('in'), object: 'invoice', livemode: false, customer: o.customer, status: o.status ?? 'paid',
+      id: rid('in'), object: 'invoice', livemode: false, customer: o.customer, status: o.status ?? 'paid', created: ++this.clock,
+      // Not a field of the API's invoice: the payment behind it, answered through GET /v1/invoice_payments.
+      _paymentIntent: rid('pi'),
       amount_paid: o.amountPaid, currency: o.currency, billing_reason: o.billingReason ?? 'subscription_create', attempt_count: 1,
       parent: o.subscription ? { type: 'subscription_details', subscription_details: { subscription: o.subscription } } : null,
       lines: {
@@ -132,6 +138,7 @@ export class StripeStandIn {
 
   private out(o: Obj, expand: string[] = []): Obj {
     const copy = JSON.parse(JSON.stringify(o));
+    delete copy._paymentIntent;
     if (copy.object === 'checkout.session' && !expand.includes('line_items')) delete copy.line_items;
     if (this.liveObjects) copy.livemode = true;
     return copy;
@@ -229,6 +236,35 @@ export class StripeStandIn {
         .sort((a, b) => b.created - a.created)
         .map((s) => this.out(s));
       return this.send(res, 200, { object: 'list', url: '/v1/checkout/sessions', has_more: false, data });
+    }
+    // docs.stripe.com/api/invoices/list: `subscription`, `status`; newest first.
+    if (req.method === 'GET' && parts.length === 2 && parts[1] === 'invoices') {
+      const sub = u.searchParams.get('subscription');
+      const status = u.searchParams.get('status');
+      const data = [...this.invoices.values()]
+        .filter((i) => (!sub || i.parent?.subscription_details?.subscription === sub) && (!status || i.status === status))
+        .sort((a, b) => b.created - a.created).map((i) => this.out(i));
+      return this.send(res, 200, { object: 'list', url: '/v1/invoices', has_more: false, data });
+    }
+    // docs.stripe.com/api/invoice-payment/list: one payment per paid invoice here.
+    if (req.method === 'GET' && parts.length === 2 && parts[1] === 'invoice_payments') {
+      const inv = this.invoices.get(u.searchParams.get('invoice') ?? '');
+      const status = u.searchParams.get('status');
+      const data = inv && inv.status === 'paid' && (!status || status === 'paid')
+        ? [{ id: rid('inpay'), object: 'invoice_payment', amount_paid: inv.amount_paid, currency: inv.currency, invoice: inv.id, is_default: true, livemode: false, payment: { type: 'payment_intent', payment_intent: inv._paymentIntent }, status: 'paid' }]
+        : [];
+      return this.send(res, 200, { object: 'list', url: '/v1/invoice_payments', has_more: false, data });
+    }
+    // docs.stripe.com/api/refunds/create: "Raises an error if the Charge/PaymentIntent has already been refunded".
+    if (req.method === 'POST' && u.pathname === '/v1/refunds') {
+      if (this.failRefunds) return this.send(res, this.failRefunds, { error: { type: 'api_error', message: 'stand-in refund failure' } });
+      const pi = form.get('payment_intent');
+      const inv = [...this.invoices.values()].find((i) => i._paymentIntent === pi);
+      if (!inv) return this.send(res, 400, { error: { type: 'invalid_request_error', code: 'resource_missing', message: 'No such payment_intent' } });
+      if ([...this.refunds.values()].some((r) => r.payment_intent === pi)) return this.send(res, 400, { error: { type: 'invalid_request_error', code: 'charge_already_refunded', message: 'Charge has already been refunded.' } });
+      const r: Obj = { id: rid('re'), object: 'refund', livemode: false, amount: inv.amount_paid, currency: inv.currency, payment_intent: pi, reason: form.get('reason'), status: 'succeeded', metadata: { invoice: form.get('metadata[invoice]'), subscription: form.get('metadata[subscription]') } };
+      this.refunds.set(r.id, r);
+      return reply(r);
     }
     if (req.method === 'GET' && parts.length === 3) {
       const maps: Record<string, Map<string, Obj>> = { invoices: this.invoices, subscriptions: this.subscriptions, charges: this.charges, disputes: this.disputes, customers: this.customers };

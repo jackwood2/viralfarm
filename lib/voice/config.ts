@@ -28,6 +28,12 @@ export interface VoiceConfig {
   baseUrl: string;
   /** ELEVENLABS_API_KEY. */
   apiKey: string;
+  /**
+   * VOICE_REQUEST_TIMEOUT_MS: how long one request may go unanswered (headers and body) before it is given up. Default
+   * 60,000 (the 60 s docs/DECISIONS-REVIEW.md R-5 suggests; a placeholder, not measured). A request given up this way
+   * may have been billed: its outcome is unknown, so its charge stands and it is not retried (REQ-PROD-80).
+   */
+  requestTimeoutMs: number;
 }
 
 function text(env: Env, name: string): string {
@@ -57,5 +63,6 @@ export function readVoiceConfig(env: Env = process.env): VoiceConfig {
     outputFormat,
     baseUrl,
     apiKey: text(env, 'ELEVENLABS_API_KEY'),
+    requestTimeoutMs: env.VOICE_REQUEST_TIMEOUT_MS === undefined || env.VOICE_REQUEST_TIMEOUT_MS.trim() === '' ? 60_000 : whole(env, 'VOICE_REQUEST_TIMEOUT_MS', 1),
   };
 }

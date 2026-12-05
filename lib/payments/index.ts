@@ -2,7 +2,7 @@
 // supabase/migrations/20261205020000_payments.sql.
 export { PaymentsError, PlanNeedsPaymentError, SignatureError, type PaymentsErrorCode } from './errors';
 export {
-  readSecretKey, readWebhookSecret, readPlan, readPacks, readAddresses, assertTestKey,
+  readSecretKey, readWebhookSecret, readPlan, readPlans, planOfPrice, readPacks, readAddresses, assertTestKey,
   type Env, type PlanSetting, type PackSetting, type PageAddresses,
 } from './config';
 export { StripeClient, StripeApiError, STRIPE_API_VERSION, formEncode, type StripeClientOptions, type StripeObject, type Params } from './stripe';

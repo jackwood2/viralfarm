@@ -7,9 +7,11 @@
 //    VOICE_USD_MICROS_PER_CHARACTER. A balance that does not cover it: refused ('credits'), nothing sent.
 // 3. A charge is RETURNED only when it is known ElevenLabs did not bill the attempt: an HTTP error status (no audio), or
 //    a connection that failed before the request was sent. Such an attempt's charge is carried to the next try.
-// 4. An attempt whose outcome is unknown (the reply lost, the body unreadable, a 200 without audio, the turn aborted
-//    while the request was in flight) may have been billed: its charge STANDS, it is raised to the team
-//    (voice_unconfirmed: the team may return it by hand), and a retry, if any, is a new request at a new charge.
+// 4. An attempt whose outcome is unknown (the connection dropped or reset, our time limit passed, the body unreadable,
+//    a 200 without audio, the turn aborted while the request was in flight) may have been billed: its charge STANDS,
+//    one voice_unconfirmed alert names the creator, the project and the amount (the team may return it by hand), and
+//    the tool does NOT try again (REQ-PROD-80, decisions 98, 99): the agent is told the voice was not made and that
+//    asking again is a new charge. Retries happen only after an attempt known not to have been billed (3).
 // 5. A 200 with audio is billed and kept: never retried, never returned. Its words come from `alignment`, else
 //    `normalized_alignment`, else are ESTIMATED (spread evenly over the audio's length, each word marked est: true), so
 //    no second paid request is made.
@@ -176,7 +178,7 @@ export class ElevenLabsVoice implements VoiceTool {
       }
       let a: Attempt;
       try {
-        a = await speakOnce({ baseUrl: c.baseUrl, apiKey: c.apiKey, voiceId: c.voiceId, model: c.model, outputFormat: c.outputFormat, text, signal: r.signal }, this.fetchImpl);
+        a = await speakOnce({ baseUrl: c.baseUrl, apiKey: c.apiKey, voiceId: c.voiceId, model: c.model, outputFormat: c.outputFormat, text, signal: r.signal, timeoutMs: c.requestTimeoutMs }, this.fetchImpl);
       } catch (e) {
         if (!r.signal.aborted) throw e;
         // The turn was stopped while the request was in flight: it may have been answered and billed.
@@ -188,14 +190,17 @@ export class ElevenLabsVoice implements VoiceTool {
       tries.push({ why: a.why, status: a.status, code: a.code, requestId: a.requestId, billed });
       this.log({ level: 'warn', event: `voice.try_${a.kind}`, detail: { ...ids, try: n + 1, why: a.why, requestId: a.requestId } });
       if (a.kind === 'unknown') {
-        // The charge stands; the team may return it by hand (lib/credits returnCharge) once ElevenLabs' history shows it
-        // was not billed.
+        // REQ-PROD-80: the charge stands; the team may return it by hand (lib/credits returnCharge) once ElevenLabs'
+        // history shows it was not billed. No retry by the tool: a retry would be a second bill for one voice.
         const ch = current!;
         current = null;
         stands += ch.microCredits;
-        await this.raise('voice_unconfirmed', { ...ids, entryId: ch.entryId, microCredits: ch.microCredits, why: a.why, status: a.status, requestId: a.requestId, try: n + 1 });
+        await this.raise('voice_unconfirmed', { ...ids, entryId: ch.entryId, microCredits: ch.microCredits, providerCostUsdMicros: ch.usdMicros, why: a.why, status: a.status, requestId: a.requestId, try: n + 1 });
         if (stopped) break;
-        continue;
+        return {
+          ok: false, refused: 'failed', costMicroCredits: stands,
+          message: `the voice was not made: the voice service's answer was lost (${a.why}), so it may have billed the request. ${formatCredits(stands, 2)} credits stay charged; the team checks and returns them if nothing was billed. Asking make_voice again is a new request and a new charge.`,
+        };
       }
       if (a.kind === 'account_out_of_credit' || a.kind === 'refused') {
         const back = await settleCurrent();

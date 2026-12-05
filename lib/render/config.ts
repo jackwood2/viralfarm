@@ -50,6 +50,7 @@
 // the worker's (worker/config.mjs: DRAFT_SCALE, DRAFT_FPS, FINAL_FPS and the check limits), read from the same `env`.
 import { costUsdMicros, hostConfig, hostKind, modalPricePerSecond, modalRates, modalSettings, picosPerSecond, type PricePerSecond } from '../host';
 import { loadPipelineConfig, type PipelineConfig } from '../pipeline/config';
+import { readMaxUnconfirmedSeconds } from './blocks';
 import { config as workerConfigFromProcess, CONFIG_NAMES, type Config as WorkerConfig } from '../../worker/index.mjs';
 
 export type Env = Record<string, string | undefined>;
@@ -74,6 +75,8 @@ export type RenderPrice =
 
 export interface RenderConfig {
   mode: RenderMode;
+  /** CONTAINER_MAX_UNCONFIRMED_SECONDS, the one rule shared with lib/commands (./blocks.ts maxUnconfirmedMs, R-2); default 15 when absent. */
+  maxUnconfirmedSeconds?: number;
   /** Set in sandbox-gpu mode only. */
   gpu: GpuRenderConfig | null;
   blockSeconds: number;
@@ -183,5 +186,7 @@ export function readRenderConfig(env: Env = process.env): RenderConfig {
     if (!Number.isSafeInteger(blockUsdMicros)) throw new RenderConfigError('RENDER_USD_MICROS_PER_SECOND x RENDER_BLOCK_SECONDS is too large');
     price = { kind: 'flat', usdMicrosPerSecond: usdMicrosPerSecond!, blockUsdMicros };
   }
-  return { mode, gpu, blockSeconds, usdMicrosPerSecond, blockUsdMicros: price.blockUsdMicros, price, lookMaxFrames, maxConcurrent, slots, pipeline, worker };
+  let maxUnconfirmedSeconds: number;
+  try { maxUnconfirmedSeconds = readMaxUnconfirmedSeconds(env); } catch (e) { throw new RenderConfigError((e as Error).message); }
+  return { mode, maxUnconfirmedSeconds, gpu, blockSeconds, usdMicrosPerSecond, blockUsdMicros: price.blockUsdMicros, price, lookMaxFrames, maxConcurrent, slots, pipeline, worker };
 }

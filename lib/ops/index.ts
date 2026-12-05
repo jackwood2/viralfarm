@@ -32,7 +32,7 @@ export { health, type HealthReport, type HealthOptions, type FailureShare, type 
 export { jobHistory, type JobHistory, type HistoryEvent, type HistoryEventKind } from './history';
 export { costReport, type CostReport, type CostFigures, type StageCost, type FinishedJobsSummary, type ProviderCallsLine } from './costs';
 export { reconcileProviderTotals, type ReconcileInput, type ReconcileResult } from './reconcile';
-export { deliverAlerts, alertPayload, backoffSeconds, type AlertPayload, type DeliverOptions, type DeliverResult } from './alerts';
+export { deliverAlerts, alertPayload, backoffSeconds, ALERT_SENTENCES, type AlertPayload, type SafeValue, type DeliverOptions, type DeliverResult } from './alerts';
 export {
   createScheduler,
   runScheduler,

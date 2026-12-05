@@ -128,7 +128,7 @@ async function paymentsHarnessCopyWithoutRecord(sessionId: string): Promise<numb
 }
 
 describe('fault 1: a second subscription Stripe reports anyway is cancelled at once and grants nothing', () => {
-  it('the newer of two active subscriptions is cancelled at Stripe on its first notice; its paid invoice grants nothing; raised for a refund by hand', async () => {
+  it('the newer of two active subscriptions is cancelled at Stripe on its first notice; its paid invoice grants nothing; returned automatically (decision 117)', async () => {
     const creatorId = await h.creator();
     const s = await subscribe(h, creatorId, '2027-01');
     const dup = secondSubscription(h, s.customer, '2027-01-06');
@@ -146,8 +146,9 @@ describe('fault 1: a second subscription Stripe reports anyway is cancelled at o
     const mine = (await alertsOf(h)).filter((a) => a.detail.creator === creatorId);
     const second = mine.find((a) => a.kind === 'payment_second_subscription')!;
     expect(second.detail).toMatchObject({ cancelled: [dup.sub.id], keeper: s.sub.id });
-    const paid = mine.find((a) => a.kind === 'payment_duplicate_subscription_paid')!;
-    expect(paid.detail).toMatchObject({ invoice: dup.inv.id, subscription: dup.sub.id, paid: 1900, currency: 'usd' });
+    // Decision 117: the same plan, the kept one older, active and paid at Stripe: the duplicate's payment is returned.
+    const paid = mine.find((a) => a.kind === 'payment_duplicate_refunded')!;
+    expect(paid.detail).toMatchObject({ invoice: dup.inv.id, subscription: dup.sub.id, paid: 1900, currency: 'usd', keeper: s.sub.id });
     const { rows } = await h.t.pool.query(`select status from payments_subscriptions where stripe_subscription_id = $1`, [dup.sub.id]);
     expect(rows.map((r) => r.status)).toEqual(['canceled']);
   });
@@ -162,7 +163,7 @@ describe('fault 1: a second subscription Stripe reports anyway is cancelled at o
     const d = await h.deliver('invoice.paid', dup.inv.id);
     expect(d.body.outcome).toBe('alerted');
     expect(await grantsOf(h, creatorId)).toEqual([]);
-    expect((await alertsOf(h, 'payment_duplicate_subscription_paid')).some((a) => a.detail.invoice === dup.inv.id)).toBe(true);
+    expect((await alertsOf(h, 'payment_duplicate_refunded')).some((a) => a.detail.invoice === dup.inv.id)).toBe(true); // decision 117
     expect((await h.deliver('invoice.paid', s.inv.id)).body.outcome).toBe('granted');
   });
 

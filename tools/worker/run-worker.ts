@@ -23,7 +23,12 @@
 //     project queued again, so another worker carries the same conversation on at once: nothing is done or charged
 //     twice); then the process ends. A turn that reaches no save point within WORKER_STOP_GRACE_MS (default 20000) is
 //     left as it is when the process ends, as before: the next worker takes it up once its lease runs out, closes it as
-//     crashed (raised to the team), and the work after its last save is done, and charged, again.
+//     crashed (raised to the team), and the work after its last save is done, and charged, again. Then the billing
+//     proxy (lib/gateway) is closed: every request to the model still in flight is let finish and is charged, for up to
+//     WORKER_PROXY_CLOSE_GRACE_MS (default 30000, the 30 s lib/gateway/README.md asks for; R-29 of
+//     docs/DECISIONS-REVIEW.md: it was given 2 s). The same setting is the gateway's own closeGraceMs. So the host's
+//     stop timeout must be at least WORKER_STOP_GRACE_MS + WORKER_PROXY_CLOSE_GRACE_MS (50 s with the defaults), plus a
+//     margin; the host is not chosen yet (R-8).
 // Not run here: lib/ops' scheduler (tools/ops/run-scheduler.ts, its own process); the command container (lib/commands).
 //
 // Settings (environment): DATABASE_URL (or SUPABASE_DB_URL; the pool is lib/db's servicePool: every statement as
@@ -197,6 +202,8 @@ async function main(): Promise<void> {
 
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) if (v !== undefined) env[k] = v;
+  let proxyGraceMs: number;
+  try { proxyGraceMs = readProxyCloseGraceMs(process.env); } catch (e) { process.stderr.write(`refusing to start: ${(e as Error).message}\n`); process.exit(2); }
   const graceRaw = process.env.WORKER_STOP_GRACE_MS?.trim();
   const stopGraceMs = graceRaw ? Number(graceRaw) : 20_000;
   if (!Number.isSafeInteger(stopGraceMs) || stopGraceMs < 0 || stopGraceMs > 3_600_000) { process.stderr.write('refusing to start: WORKER_STOP_GRACE_MS must be a whole number of milliseconds from 0 to 3600000\n'); process.exit(2); }
@@ -226,6 +233,8 @@ async function main(): Promise<void> {
     upstreamBaseUrl: upstreamUrl, providerApiKey: providerKey, charger: new CreditsCharger(pool, { env }),
     log: (e) => log({ src: 'gateway', ...e }),
     spillFile: path.join(dataDir, 'gateway-spill.jsonl'),
+    // One setting for the proxy's grace at a stop, here and at shutdown (closeBillingProxy).
+    closeGraceMs: proxyGraceMs,
   });
   providerKey = '';
   await gw.replaySpill();
@@ -278,13 +287,33 @@ async function main(): Promise<void> {
     server.close();
     const ended = await Promise.race([Promise.all([loop, sweep]).then(() => true), new Promise<boolean>((r) => setTimeout(() => r(false), stopGraceMs))]);
     if (!ended) log({ event: 'stopping_with_turns_open', note: 'turns not at a save point within WORKER_STOP_GRACE_MS: the next worker takes them up after their lease' });
-    await gw.close({ graceMs: 2000 }).catch(() => {});
+    await closeBillingProxy(gw, proxyGraceMs, log);
     await closeUpstream().catch(() => {});
     await pool.end().catch(() => {});
     process.exit(0);
   };
   process.on('SIGINT', () => void shutdown('SIGINT'));
   process.on('SIGTERM', () => void shutdown('SIGTERM'));
+}
+
+/**
+ * WORKER_PROXY_CLOSE_GRACE_MS: how long the billing proxy may take, at a normal stop, to let requests to the model in
+ * flight finish and be charged. Default 30000 (lib/gateway/README.md: "Give a deploy at least that long before killing
+ * the process"); a whole number of milliseconds from 0 to 600000.
+ */
+export function readProxyCloseGraceMs(env: Record<string, string | undefined>): number {
+  const raw = env.WORKER_PROXY_CLOSE_GRACE_MS?.trim();
+  if (!raw) return 30_000;
+  const n = Number(raw);
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(n) || n > 600_000) throw new Error('WORKER_PROXY_CLOSE_GRACE_MS must be a whole number of milliseconds from 0 to 600000');
+  return n;
+}
+
+/** The shutdown's last step for the billing proxy: calls in flight finish and are charged within `graceMs`. */
+export async function closeBillingProxy(gw: { close(o?: { graceMs?: number }): Promise<void> }, graceMs: number, log: (e: Record<string, unknown>) => void = () => {}): Promise<void> {
+  const t0 = Date.now();
+  await gw.close({ graceMs }).catch((e) => log({ event: 'gateway_close_failed', error: String((e as Error)?.message ?? e).slice(0, 200) }));
+  log({ event: 'gateway_closed', ms: Date.now() - t0, graceMs });
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {

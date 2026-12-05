@@ -5,7 +5,7 @@
 // Nothing here grants anything: the creator returning to CHECKOUT_SUCCESS_URL proves nothing (REQ-MON-08). Credits and
 // the plan's activation come only from Stripe's signed notice (webhook.ts).
 import type { Db, Tx } from '../credits/db';
-import { readAddresses, readPacks, readPlan, type Env } from './config';
+import { planOfPrice, readAddresses, readPacks, readPlans, type Env, type PlanSetting } from './config';
 import { PaymentsError, PlanNeedsPaymentError } from './errors';
 import { ACTIVE_STATUSES, NEEDS_PAYMENT_STATUSES, type ReadOptions } from './plan';
 import { checkRoleName, withRole } from './role';
@@ -177,10 +177,23 @@ async function portalFor(deps: PaymentsDeps, customer: string): Promise<{ url: s
   return { url: s.url };
 }
 
+/** The plan asked for: by key; with one plan on sale the key may be left out. */
+function choosePlan(plans: PlanSetting[], key: string | undefined): PlanSetting {
+  if (key === undefined || key === null || key === '') {
+    if (plans.length === 1) return plans[0];
+    throw new PaymentsError(`name the plan: one of ${plans.map((p) => p.key).join(', ')}`, 'invalid');
+  }
+  const plan = plans.find((p) => p.key === key);
+  if (!plan) throw new PaymentsError(`no plan ${String(key)}: one of ${plans.map((p) => p.key).join(', ')}`, 'invalid');
+  return plan;
+}
+
 /**
- * REQ-MON-07: the plan's hosted payment page, in subscription mode, for the one configured recurring price, quantity
- * one. A creator never holds two subscriptions that charge:
- *   - refused (`already_subscribed`) when Stripe holds an active or trialing subscription of theirs (read from Stripe
+ * REQ-MON-07: the plan's hosted payment page, in subscription mode, for the recurring price of the plan asked for
+ * (`planKey`, decision 103; may be left out while one plan is on sale), quantity one. A creator never holds two
+ * subscriptions that charge:
+ *   - refused (`already_subscribed`, a plain message naming their plan: changing plans is not built) when Stripe holds
+ *     an active or trialing subscription of theirs (read from Stripe
  *     now, so a notice not yet arrived changes nothing), or a plan page of theirs was paid while this call ran;
  *   - refused with `PlanNeedsPaymentError` (code `plan_needs_payment`, carrying `portalUrl`) when Stripe holds a
  *     subscription of theirs that is past_due, unpaid, incomplete or paused: they pay it in the portal;
@@ -191,17 +204,25 @@ async function portalFor(deps: PaymentsDeps, customer: string): Promise<{ url: s
  * asked. Counted against the per-creator limit on payment pages (CHECKOUT_LIMIT): CheckoutLimitError beyond it;
  * ClaimBusyError when another payment request of the creator did not finish within CHECKOUT_WAIT_MS.
  */
-export async function startPlanCheckout(deps: PaymentsDeps, input: { creatorId: string }): Promise<HostedPage> {
+export async function startPlanCheckout(deps: PaymentsDeps, input: { creatorId: string; planKey?: string }): Promise<HostedPage> {
   const env = deps.env ?? process.env;
-  const plan = readPlan(env);
+  const plans = readPlans(env);
+  const plan = choosePlan(plans, input.planKey);
   const pages = readAddresses(env);
   const creatorId = creatorIdOf(input.creatorId);
   const customer = await ensureCustomer(deps, creatorId);
   return underClaim(deps, creatorId, async (stripe) => {
     // Stripe's current list decides, not our copy (a notice may not have arrived yet, in either direction).
     const live = (await listSubscriptions(stripe, customer)).filter((s) => isLive(s.status));
-    if (live.some((s) => s.status === 'active' || s.status === 'trialing')) {
-      throw new PaymentsError('this creator already has an active plan at Stripe; open the portal to change it', 'already_subscribed');
+    const active = live.find((s) => s.status === 'active' || s.status === 'trialing');
+    if (active) {
+      // Decision 103: changing plans (upgrade, downgrade, proration) is not built. Refused in plain words, nothing opened.
+      const current = planOfPrice(plans, active.priceId);
+      const name = current ? `the ${current.key} plan` : 'a plan';
+      throw new PaymentsError(
+        `You already have ${name}. Changing plans is not available yet, so nothing was opened and nothing was charged.`,
+        'already_subscribed',
+      );
     }
     const overdue = live.find((s) => (NEEDS_PAYMENT_STATUSES as readonly string[]).includes(s.status));
     if (overdue) throw new PlanNeedsPaymentError((await portalFor({ ...deps, stripe }, customer)).url, overdue.status);
@@ -237,8 +258,7 @@ export async function startPlanCheckout(deps: PaymentsDeps, input: { creatorId: 
  */
 export async function startPackCheckout(deps: PaymentsDeps, input: { creatorId: string; packKey: string }): Promise<HostedPage> {
   const env = deps.env ?? process.env;
-  const plan = readPlan(env);
-  const pack = readPacks(env, plan).find((p) => p.key === input.packKey);
+  const pack = readPacks(env, readPlans(env)).find((p) => p.key === input.packKey);
   if (!pack) throw new PaymentsError(`no credit pack ${String(input.packKey)} in CREDIT_PACKS`, 'invalid');
   const pages = readAddresses(env);
   const creatorId = creatorIdOf(input.creatorId);

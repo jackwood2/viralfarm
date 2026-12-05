@@ -14,8 +14,9 @@
 //   account out of credit; anything else is refused and would be refused again;
 // - a connection that failed before the request was sent (refused, no such host, no route): known NOT billed, retried;
 // - a 200 carrying audio: billed (whatever its timings);
-// - anything else (the connection cut after the request may have been sent, a body that could not be read, a 200 with
-//   no audio): UNKNOWN: it may have been billed. Worth another try, at a new charge.
+// - anything else (the connection cut or reset after the request may have been sent, our own time limit passed, a body
+//   that could not be read, a 200 with no audio): UNKNOWN: it may have been billed. Never retried by the tool
+//   (REQ-PROD-80): the charge stands, the team is alerted, the agent may ask again at a new charge.
 export type Attempt =
   /** A 200 with audio: billed. The alignments are as sent (unchecked); the tool groups them into words. */
   | { kind: 'ok'; audio: Buffer; alignment: unknown; normalizedAlignment: unknown; requestId: string | null; characterCost: string | null }
@@ -33,6 +34,8 @@ export type Attempt =
 export interface SpeakRequest {
   baseUrl: string; apiKey: string; voiceId: string; model: string; outputFormat: string;
   text: string; signal: AbortSignal;
+  /** Our own time limit on the whole request (headers and body), in ms; none if not given. */
+  timeoutMs?: number;
 }
 
 const OUT_OF_CREDIT_CODES = new Set(['insufficient_credits', 'quota_exceeded', 'payment_required']);
@@ -67,24 +70,43 @@ export function notSentCode(e: unknown): string | null {
   return null;
 }
 
+/** The first error code found in a failed fetch's causes (e.g. ECONNRESET), for the team's alert; null if none. */
+function anyCode(e: unknown): string | null {
+  let x: unknown = e;
+  for (let i = 0; i < 8 && x && typeof x === 'object'; i++) {
+    const code = (x as { code?: unknown }).code;
+    if (typeof code === 'string' && code) return code;
+    x = (x as { cause?: unknown }).cause;
+  }
+  return null;
+}
+
 /**
  * One request. Never throws for an HTTP or network failure: it says what happened. Throws only when the signal was
  * aborted while the request was in flight (the caller treats that as an unknown outcome: it may have been billed).
  */
 export async function speakOnce(r: SpeakRequest, fetchImpl: typeof fetch = fetch): Promise<Attempt> {
   const url = `${r.baseUrl}/v1/text-to-speech/${encodeURIComponent(r.voiceId)}/with-timestamps?output_format=${encodeURIComponent(r.outputFormat)}`;
+  // Our own time limit (REQ-PROD-80, "a time limit passed"): it aborts the request and the reading of its body alike.
+  const limit = r.timeoutMs !== undefined ? AbortSignal.timeout(r.timeoutMs) : null;
+  const signal = limit ? AbortSignal.any([r.signal, limit]) : r.signal;
+  const timedOut = () => limit !== null && limit.aborted && !r.signal.aborted;
+  const tooLong = (status: number | null, requestId: string | null): Attempt =>
+    ({ kind: 'unknown', why: `no answer within the time limit (${r.timeoutMs} ms)`, status, code: 'TIMEOUT', requestId });
   let res: Response;
   try {
     res = await fetchImpl(url, {
       method: 'POST',
       headers: { 'xi-api-key': r.apiKey, 'content-type': 'application/json', accept: 'application/json' },
       body: JSON.stringify({ text: r.text, model_id: r.model }),
-      signal: r.signal,
+      signal,
     });
   } catch (e) {
     if (r.signal.aborted) throw e;
+    if (timedOut()) return tooLong(null, null);
     const code = notSentCode(e);
-    const why = `no answer: ${(e as Error)?.message ?? String(e)}${code ? ` (${code})` : ''}`.slice(0, 300);
+    const shown = code ?? anyCode(e);
+    const why = `no answer: ${(e as Error)?.message ?? String(e)}${shown ? ` (${shown})` : ''}`.slice(0, 300);
     if (code) return { kind: 'unsent', why, status: null, code, requestId: null };
     return { kind: 'unknown', why, status: null, code: null, requestId: null };
   }
@@ -92,6 +114,7 @@ export async function speakOnce(r: SpeakRequest, fetchImpl: typeof fetch = fetch
   let raw: string | null;
   try { raw = await res.text(); } catch (e) {
     if (r.signal.aborted && res.ok) throw e;
+    if (timedOut() && res.ok) return tooLong(res.status, requestId);
     raw = null;
   }
   let body: unknown = null;

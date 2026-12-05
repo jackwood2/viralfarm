@@ -431,9 +431,15 @@ export async function grantPlanCredits(
   });
 }
 
-function grantEntry(creatorId: string, m: string, hasPaidPlan: boolean, env: Env): NewEntry {
+/**
+ * The month's grant: `monthlyCredits` when the payment side passes its plan's own amount (decision 103: a list of plans),
+ * else PLAN_MONTHLY_CREDITS with a paid plan; FREE_TIER_CREDITS without one.
+ */
+function grantEntry(creatorId: string, m: string, hasPaidPlan: boolean, env: Env, monthlyCredits?: number): NewEntry {
   const setting = hasPaidPlan ? 'PLAN_MONTHLY_CREDITS' : 'FREE_TIER_CREDITS';
-  const amount = microCreditsOf(readSetting(setting, env), setting);
+  const amount = hasPaidPlan && monthlyCredits !== undefined
+    ? microCreditsOf(wholeAtLeast(monthlyCredits, 0, 'monthlyCredits'), 'monthlyCredits')
+    : microCreditsOf(readSetting(setting, env), setting);
   return { creatorId, projectId: null, kind: 'plan_grant', microCredits: amount, billingMonth: m, idempotencyKey: `plan_grant:${creatorId}:${m}` };
 }
 
@@ -563,18 +569,19 @@ export interface BillingMonthResult {
  * that month was turned already) and then the month's grant. Idempotent per creator and billing month: called again,
  * it writes nothing and returns the grant. The cap is the plan's (`capCredits`), else ROLLOVER_CAP_CREDITS; after a
  * downgrade the lower plan's cap applies and the excess expires. Without a paid plan every plan credit expires and the
- * grant is FREE_TIER_CREDITS (0 for now, DECISIONS-PENDING 83).
+ * grant is FREE_TIER_CREDITS (0 for now, DECISIONS-PENDING 83). `monthlyCredits` is the plan's own monthly amount
+ * (decision 103: the payment side passes the amount of the plan the invoice paid for); else PLAN_MONTHLY_CREDITS.
  */
 export async function startBillingMonth(
   db: Db,
-  input: { creatorId: string; billingMonth: string; hasPaidPlan: boolean; capCredits?: number },
+  input: { creatorId: string; billingMonth: string; hasPaidPlan: boolean; capCredits?: number; monthlyCredits?: number },
   opts: Options = {},
 ): Promise<BillingMonthResult> {
   const creatorId = uuid(input.creatorId, 'creatorId');
   const m = month(input.billingMonth);
   const env = opts.env ?? process.env;
   const cap = capOf(input.hasPaidPlan, input.capCredits, env);
-  const g = grantEntry(creatorId, m, input.hasPaidPlan, env); // settings read before anything is written
+  const g = grantEntry(creatorId, m, input.hasPaidPlan, env, input.monthlyCredits); // settings read before anything is written
   return atomically(db, async (tx) => {
     await lockCreator(tx, creatorId);
     const existing = await byKey(tx, g.idempotencyKey);
@@ -584,6 +591,48 @@ export async function startBillingMonth(
     const turn = turned ? null : await turnTx(tx, creatorId, prev, cap, env);
     const grant = await insertOnce(tx, g, () => true);
     return { grant, turn, duplicate: false };
+  });
+}
+
+export interface PlanEndResult {
+  /** The billing month whose turn the end applied: the creator's latest granted month; null when none was ever granted. */
+  month: string | null;
+  /** The turn written now, or the one written by an earlier end (when `duplicate`); null when nothing was granted. */
+  turn: RolloverResult | null;
+  /** True when the latest month had been turned already (the end told twice, or late): nothing was written. */
+  duplicate: boolean;
+}
+
+/**
+ * Decisions 102 and 112 (REQ-MON-14): the creator's plan has ended (cancelled and its last paid period over, or lapsed
+ * unpaid). The plan credits the creator holds above `keepCredits` (the ended plan's PLAN_END_KEEP_CREDITS: 0, or a
+ * number kept with no time limit; NOT the rollover cap) expire ONCE, as the balance stands now, and NOTHING is granted;
+ * what remains stays with no time limit (nothing turns a month again until the creator pays for a plan again). Bought
+ * credits are never counted or expired here.
+ *
+ * It is the turn of the creator's latest granted month, without the next month's grant: one `rollover_expiry` entry
+ * keyed `rollover:<creator>:<month>`, recording `keepCredits` as the cap it applied. So it is idempotent (told twice,
+ * or at once from two notices: one entry), and a later startBillingMonth for the next month finds that month turned
+ * and does not turn it again. A grant that arrives after the end (a late invoice notice) is a later month: calling
+ * endPlan again turns it, so the result does not depend on the order notices arrive in. The caller decides that the
+ * plan has ended and that no other plan of the creator continues; this function does not look at payments.
+ */
+export async function endPlan(db: Db, input: { creatorId: string; keepCredits: number }, opts: Options = {}): Promise<PlanEndResult> {
+  const creatorId = uuid(input.creatorId, 'creatorId');
+  const env = opts.env ?? process.env;
+  const cap = microCreditsOf(wholeAtLeast(input.keepCredits, 0, 'keepCredits'), 'keepCredits'); // checked before anything is written
+  readSetting('BOUGHT_CREDITS_MONTHS', env);
+  return atomically(db, async (tx) => {
+    await lockCreator(tx, creatorId);
+    const { rows } = await tx.query(
+      `select billing_month from credit_entries where creator_id = $1 and kind = 'plan_grant' order by billing_month desc limit 1`,
+      [creatorId],
+    );
+    if (!rows.length) return { month: null, turn: null, duplicate: false };
+    const m = rows[0].billing_month as string;
+    const existing = await byKey(tx, `rollover:${creatorId}:${m}`);
+    if (existing) return { month: m, turn: { entry: existing, duplicate: true, expiredMicroCredits: negate(existing.microCredits) }, duplicate: true };
+    return { month: m, turn: await turnTx(tx, creatorId, m, cap, env), duplicate: false };
   });
 }
 

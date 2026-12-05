@@ -14,25 +14,30 @@
 //     Stripe's next delivery does it all; after the commit, a delivery again does nothing.
 //
 // What a payment grants is decided from our own settings and records, never from the notice: a plan invoice grants
-// the month's PLAN_MONTHLY_CREDITS through lib/credits' startBillingMonth, for the billing month its plan line's period
-// starts in (UTC), and only if the invoice is paid, for the configured plan price, quantity one, at PLAN_PRICE_CENTS in
-// PLAN_CURRENCY. A pack grants the credits recorded when WE opened its page, if the paid session matches that record's
+// its plan's monthly credits (the plan found by the line's price id in the list of plans, decision 103) through
+// lib/credits' startBillingMonth, with that plan's cap, for the billing month its plan line's period starts in (UTC),
+// and only if the invoice is paid, quantity one, at that plan's price and currency.
+//
+// When a plan ends (decision 102: the subscription canceled, incomplete_expired or unpaid; not a duplicate we cancelled;
+// no other plan of the creator active, trialing or past_due, at Stripe now or as stored), lib/credits' endPlan trims the
+// plan credits once to the ended plan's planEndKeepCredits (decision 112) and grants nothing. A paid invoice whose subscription has already ended (a
+// notice arriving after the end's) is granted and then trimmed the same way, so the order of notices does not matter. A pack grants the credits recorded when WE opened its page, if the paid session matches that record's
 // price, amount and currency. Anything else is recorded and raised to the team (an `alerts` row), never guessed.
 //
 // Refunds, disputes, failed renewals and cancellations are recorded and raised; credits already granted are NOT
 // taken back (the owner decides; DECISIONS-PENDING 92: "refunds and disputes are handled by hand for the pilot").
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type pg from 'pg';
-import { purchaseCredits, startBillingMonth } from '../credits';
+import { endPlan, purchaseCredits, startBillingMonth } from '../credits';
 import { MICRO_CREDITS_PER_CREDIT } from '../credits/money';
 import type { Tx } from '../credits/db';
-import { readPlan, readWebhookSecret, type Env } from './config';
-import { SignatureError } from './errors';
+import { planOfPrice, readPlans, readWebhookSecret, type Env, type PlanSetting } from './config';
+import { PaymentsError, SignatureError } from './errors';
 import { ACTIVE_STATUSES } from './plan';
 import { checkRoleName, lockCreator, withRole } from './role';
 import { verifyStripeSignature } from './signature';
 import type { StripeClient, StripeObject } from './stripe';
-import { fetchSubscription, isLive, settleDuplicates, type Settled, type SubscriptionCopy } from './subscriptions';
+import { fetchSubscription, isLive, listSubscriptions, settleDuplicates, type Settled, type SubscriptionCopy } from './subscriptions';
 import { claimCreator, NOTICE_WAIT_MS, releaseClaim, STRIPE_WORK_MS } from './claim';
 
 export interface WebhookDeps {
@@ -79,6 +84,8 @@ export interface StripeEvent {
   type: string;
   livemode: boolean;
   account?: string;
+  /** When Stripe made the event (seconds since the epoch); signed with the rest of the body. */
+  created?: number;
   data: { object: { id: string; object?: string } & Record<string, unknown> };
 }
 
@@ -350,26 +357,65 @@ async function grantOf(tx: Tx, sourceId: string): Promise<{ kind: string; creato
 // What each event type does. Each `prepare` fetches (outside the transaction) and returns what to write.
 // ---------------------------------------------------------------------------------------------
 
+/** What to do when Stripe answers 404 for the object a notice names (see notFoundAnswer). */
+type Gone = (detail: Record<string, unknown>) => Apply;
+
+/** Thrown for a 404 from Stripe while the notice is younger than STRIPE_NOT_FOUND_RETRY_MINUTES: answered 500. */
+export class StripeNotFoundYet extends Error {
+  constructor(message: string) { super(message); this.name = 'StripeNotFoundYet'; }
+}
+
+/** STRIPE_NOT_FOUND_RETRY_MINUTES: default 60 (a placeholder: Stripe's own lag is seconds; its retries last hours). */
+export function readNotFoundRetryMinutes(env: Env): number {
+  const v = env.STRIPE_NOT_FOUND_RETRY_MINUTES;
+  if (v === undefined || v.trim() === '') return 60;
+  if (!/^\d+$/.test(v.trim()) || !Number.isSafeInteger(Number(v.trim()))) throw new PaymentsError('STRIPE_NOT_FOUND_RETRY_MINUTES must be a whole number of minutes', 'config');
+  return Number(v.trim());
+}
+
+/**
+ * R-20 of docs/DECISIONS-REVIEW.md: Stripe answered 404 for the object this notice names. The notice's own account and
+ * mode were checked already (no Connect `account`, not live mode), and its signature is Stripe's, so the object was
+ * made in our account: a 404 soon after is taken as a moment of lag at Stripe, not an answer. Until the event is
+ * STRIPE_NOT_FOUND_RETRY_MINUTES old it is answered 500 and nothing is recorded, so Stripe delivers it again ("for up to
+ * three days with an exponential back off in live mode"; "three times over the course of a few hours" in a sandbox:
+ * docs.stripe.com/webhooks, "Automatic retries", read 2026-12-05; any non-2xx, a timeout or no connection is a failed
+ * delivery: "Fix HTTP status codes"). After that the object does not exist for our account: recorded and raised
+ * (payment_unknown_object). An event without `created` is judged as old. Any other failure from Stripe (5xx, 429, no
+ * answer) was already thrown, so it too is a 500 with nothing recorded.
+ */
+function notFoundAnswer(event: StripeEvent, env: Env, nowSeconds: number): Gone {
+  const minutes = readNotFoundRetryMinutes(env);
+  return (detail) => {
+    const created: unknown = event.created;
+    if (typeof created === 'number' && nowSeconds - created < minutes * 60) {
+      throw new StripeNotFoundYet(`Stripe has no ${Object.keys(detail).join('/')} ${Object.values(detail).join('/')} yet; event ${event.id} is ${nowSeconds - created} s old: deliver again`);
+    }
+    return alertOnly('payment_unknown_object', null, detail);
+  };
+}
+
 async function prepare(deps: WebhookDeps, event: StripeEvent, env: Env): Promise<Apply> {
   const id = event.data.object.id;
+  const gone = notFoundAnswer(event, env, Math.floor(Date.now() / 1000));
   switch (event.type) {
     case 'invoice.paid':
-      return prepareInvoicePaid(deps, id, env);
+      return prepareInvoicePaid(deps, id, env, gone);
     case 'invoice.payment_failed':
-      return prepareInvoiceFailed(deps, id);
+      return prepareInvoiceFailed(deps, id, gone);
     case 'checkout.session.completed':
     case 'checkout.session.async_payment_succeeded':
-      return prepareCheckoutCompleted(deps, id);
+      return prepareCheckoutCompleted(deps, id, gone);
     case 'checkout.session.async_payment_failed':
       return prepareCheckoutFailed(deps, id);
     case 'customer.subscription.created':
     case 'customer.subscription.updated':
     case 'customer.subscription.deleted':
-      return prepareSubscription(deps, id, event.type);
+      return prepareSubscription(deps, id, event.type, gone);
     case 'charge.refunded':
-      return prepareRefund(deps, id);
+      return prepareRefund(deps, id, gone);
     case 'charge.dispute.created':
-      return prepareDispute(deps, id);
+      return prepareDispute(deps, id, gone);
     default:
       return async () => ({ outcome: 'ignored', creatorId: null, detail: {} });
   }
@@ -382,10 +428,44 @@ const alertOnly = (kind: string, creatorId: string | null, detail: Record<string
 
 const GRANTING_REASONS = new Set(['subscription_create', 'subscription_cycle']);
 
-async function prepareInvoicePaid(deps: WebhookDeps, invoiceId: string, env: Env): Promise<Apply> {
-  const plan = readPlan(env);
+/** Stripe statuses of a subscription whose plan has ended (decision 102). `unpaid`: lapsed after Stripe's retries. */
+export const ENDED_STATUSES = ['canceled', 'incomplete_expired', 'unpaid'] as const;
+/** A plan of the creator that still runs: an ended subscription beside one of these is not the end of their plan. */
+const CONTINUING_STATUSES = ['active', 'trialing', 'past_due'] as const;
+
+const hasEnded = (sub: SubscriptionCopy | null): sub is SubscriptionCopy =>
+  sub !== null && (ENDED_STATUSES as readonly string[]).includes(sub.status) && !sub.cancelledAsDuplicate;
+
+/** Before the event's transaction: does Stripe hold another subscription of the customer that still runs? */
+async function otherPlanRunsAtStripe(deps: WebhookDeps, sub: SubscriptionCopy): Promise<boolean> {
+  const all = await listSubscriptions(deps.stripe.within(STRIPE_WORK_MS), sub.customer);
+  return all.some((s) => s.id !== sub.id && (CONTINUING_STATUSES as readonly string[]).includes(s.status));
+}
+
+/**
+ * In the event's transaction (the creator's lock held): the plan of `sub` has ended; unless another plan of the creator
+ * runs (at Stripe, read before; or as stored), its plan credits are trimmed once to its plan's planEndKeepCredits
+ * (decision 112; lib/credits endPlan). Returns what was done, for the alert and the event's record.
+ */
+async function endPlanIn(tx: Tx, ctx: Ctx, creatorId: string, sub: SubscriptionCopy, runsAtStripe: boolean): Promise<Record<string, unknown>> {
+  const stored = await tx.query(
+    `select 1 from public.payments_subscriptions where creator_id = $1 and status = any($2::text[]) and stripe_subscription_id <> $3 limit 1`,
+    [creatorId, CONTINUING_STATUSES, sub.id],
+  );
+  if (runsAtStripe || stored.rows.length) return { trimmed: false, why: 'another plan of the creator continues' };
+  const plan = planOfPrice(readPlans(ctx.env), sub.priceId);
+  if (!plan) {
+    await ctx.alert('payment_plan_end_unknown_price', { creator: creatorId, subscription: sub.id, price: sub.priceId });
+    return { trimmed: false, why: 'the ended plan\'s price is not in the plans setting: nothing trimmed, raised' };
+  }
+  const r = await endPlan(tx, { creatorId, keepCredits: plan.planEndKeepCredits }, { env: ctx.env });
+  return { trimmed: !r.duplicate && r.month !== null, plan: plan.key, month: r.month, keepCredits: plan.planEndKeepCredits, expiredMicroCredits: r.duplicate ? 0 : (r.turn?.expiredMicroCredits ?? 0), already: r.duplicate };
+}
+
+async function prepareInvoicePaid(deps: WebhookDeps, invoiceId: string, env: Env, gone: Gone): Promise<Apply> {
+  const plans = readPlans(env);
   const inv = await deps.stripe.retrieve(`/v1/invoices/${encodeURIComponent(invoiceId)}`);
-  if (!inv) return alertOnly('payment_unknown_object', null, { invoice: invoiceId });
+  if (!inv) return gone({ invoice: invoiceId });
   const customer = idOf(inv.customer);
   const creatorId = await creatorOfCustomer(deps, customer);
   if (!creatorId) return alertOnly('payment_unknown_customer', null, { invoice: inv.id, customer });
@@ -396,11 +476,11 @@ async function prepareInvoicePaid(deps: WebhookDeps, invoiceId: string, env: Env
     return alertOnly('payment_unexpected_invoice', creatorId, { invoice: inv.id, why: `billing_reason ${String(inv.billing_reason)}` });
   }
   const lines: any[] = Array.isArray(inv.lines?.data) ? inv.lines.data : [];
-  const planLines = lines.filter((l) => linePrice(l) === plan.priceId);
-  if (inv.lines?.has_more === true || lines.length !== 1 || planLines.length !== 1) {
-    return alertOnly('payment_unknown_price', creatorId, { invoice: inv.id, prices: lines.map(linePrice), why: 'not exactly one line, of the plan price' });
+  const plan = lines.length === 1 ? planOfPrice(plans, linePrice(lines[0])) : null;
+  if (inv.lines?.has_more === true || lines.length !== 1 || !plan) {
+    return alertOnly('payment_unknown_price', creatorId, { invoice: inv.id, prices: lines.map(linePrice), why: 'not exactly one line, of a plan\'s price' });
   }
-  const line = planLines[0];
+  const line = lines[0];
   const quantity = Number(line.quantity ?? 1);
   if (inv.currency !== plan.currency || inv.amount_paid !== plan.amountCents || quantity !== 1) {
     return alertOnly('payment_amount_mismatch', creatorId, {
@@ -412,6 +492,14 @@ async function prepareInvoicePaid(deps: WebhookDeps, invoiceId: string, env: Env
   const billingMonth = utcMonth(start);
   const sub = await fetchSubscription(deps.stripe, subscriptionId);
   const settle = await settleOutside(deps, creatorId, customer as string);
+  // Decision 117: the paid invoice of a subscription we cancelled as a second one. Its payment is returned through
+  // Stripe only when it is certain which is the duplicate (duplicateRefund); decided and done here, before the event's
+  // transaction, which records what was done.
+  const cancelledDup = settle.settled.cancelled.find((c) => c.id === subscriptionId) ?? (sub?.id === subscriptionId && sub.cancelledAsDuplicate ? sub : null);
+  const dupOutcome = cancelledDup ? await duplicateRefund(deps, inv, cancelledDup, customer as string, plans) : null;
+  // The subscription has already ended (this notice arrives after the end's): granted, then trimmed (decision 102).
+  const endedSub = sub && sub.customer === customer && hasEnded(sub) ? sub : null;
+  const runsAtStripe = endedSub ? await otherPlanRunsAtStripe(deps, endedSub) : false;
 
   return async (tx, ctx) => {
     await lockCreator(tx, creatorId);
@@ -420,9 +508,14 @@ async function prepareInvoicePaid(deps: WebhookDeps, invoiceId: string, env: Env
     const cancelledNow = await settledIn(tx, ctx, settle);
     // The paid invoice of a second subscription (cancelled now, or earlier by us): nothing granted; the creator was
     // charged, so it is raised for a refund by hand (DECISIONS-PENDING 92: no automatic refund for the pilot).
-    if (cancelledNow.has(subscriptionId) || (sub?.id === subscriptionId && sub.cancelledAsDuplicate)) {
-      await ctx.alert('payment_duplicate_subscription_paid', { creator: creatorId, ...detail, paid: inv.amount_paid, currency: inv.currency });
-      return { outcome: 'alerted', creatorId, detail: { ...detail, reason: 'payment_duplicate_subscription_paid' } };
+    if (cancelledNow.has(subscriptionId) || (sub?.id === subscriptionId && sub.cancelledAsDuplicate) || dupOutcome) {
+      const d = dupOutcome ?? { refunded: false, refund: null, keeper: null, already: false, notRefunded: 'the cancelled subscription could not be read' };
+      const kind = d.refunded ? 'payment_duplicate_refunded' as const : 'payment_duplicate_subscription_paid' as const;
+      await ctx.alert(kind, { // alert kinds: 'payment_duplicate_refunded' | 'payment_duplicate_subscription_paid'
+        creator: creatorId, ...detail, paid: inv.amount_paid, currency: inv.currency, keeper: d.keeper, refund: d.refund,
+        ...(d.refunded ? { already: d.already } : { notRefunded: d.notRefunded }),
+      });
+      return { outcome: 'alerted', creatorId, detail: { ...detail, reason: kind, refund: d.refund } };
     }
     const done = await grantOf(tx, inv.id);
     if (done) return { outcome: 'duplicate_payment', creatorId, detail: { ...detail, creditEntryId: done.creditEntryId } };
@@ -448,7 +541,11 @@ async function prepareInvoicePaid(deps: WebhookDeps, invoiceId: string, env: Env
       await ctx.alert('payment_late_invoice', { creator: creatorId, ...detail, laterMonth: later.rows[0].billing_month });
       return { outcome: 'alerted', creatorId, detail: { ...detail, reason: 'payment_late_invoice' } };
     }
-    const r = await startBillingMonth(tx, { creatorId, billingMonth, hasPaidPlan: true }, { env: ctx.env });
+    const r = await startBillingMonth(
+      tx,
+      { creatorId, billingMonth, hasPaidPlan: true, monthlyCredits: plan.monthlyCredits, capCredits: plan.rolloverCapCredits },
+      { env: ctx.env },
+    );
     if (r.duplicate) {
       await ctx.alert('payment_month_already_started', { creator: creatorId, ...detail });
       return { outcome: 'alerted', creatorId, detail: { ...detail, reason: 'payment_month_already_started' } };
@@ -457,13 +554,77 @@ async function prepareInvoicePaid(deps: WebhookDeps, invoiceId: string, env: Env
       `insert into public.payments_grants (kind, creator_id, source_id, event_id, billing_month, credit_entry_id) values ('plan_month', $1, $2, $3, $4, $5)`,
       [creatorId, inv.id, ctx.event.id, billingMonth, r.grant.entry.id],
     );
-    return { outcome: 'granted', creatorId, detail: { ...detail, creditEntryId: r.grant.entry.id, turned: r.turn !== null } };
+    const planEnd = endedSub ? await endPlanIn(tx, ctx, creatorId, endedSub, runsAtStripe) : null;
+    return { outcome: 'granted', creatorId, detail: { ...detail, plan: plan.key, creditEntryId: r.grant.entry.id, turned: r.turn !== null, ...(planEnd ? { planEnd } : {}) } };
   };
 }
 
-async function prepareInvoiceFailed(deps: WebhookDeps, invoiceId: string): Promise<Apply> {
+interface DupOutcome {
+  refunded: boolean;
+  /** Stripe's refund id, when refunded. */
+  refund: string | null;
+  /** The subscription kept, when known. */
+  keeper: string | null;
+  /** Refunded by an earlier notice for the same invoice: nothing asked of Stripe now. */
+  already: boolean;
+  /** Why nothing was refunded (for the person the alert goes to). */
+  notRefunded: string | null;
+}
+
+/**
+ * Decision 117: the paid invoice `inv` belongs to `dup`, a subscription we cancelled as a creator's second one. Its
+ * payment is refunded through Stripe ONLY when it is certain that it is the duplicate: one other subscription of the
+ * same customer is active, for the same plan, created BEFORE `dup`, with a paid invoice; `inv` is a paid invoice of
+ * `dup` with exactly one payment. Otherwise nothing is refunded and the reason is returned for a person.
+ * Idempotent: an invoice already refunded by an earlier notice (our alert says so) is not sent to Stripe again; the
+ * request carries an idempotency key per invoice, and Stripe refuses to refund a charge twice ("Once entirely refunded,
+ * a charge can't be refunded again. This method will raise an error when called on an already-refunded charge":
+ * docs.stripe.com/api/refunds/create, read 2026-12-05). Stripe calls used: GET /v1/subscriptions (listSubscriptions),
+ * GET /v1/invoices `subscription`, `status=paid` (docs.stripe.com/api/invoices/list), GET /v1/invoice_payments
+ * `invoice`, whose `payment.payment_intent` names the payment (docs.stripe.com/api/invoice-payment/list), POST
+ * /v1/refunds `payment_intent`, `reason=duplicate`.
+ */
+async function duplicateRefund(deps: WebhookDeps, inv: StripeObject, dup: SubscriptionCopy, customer: string, plans: PlanSetting[]): Promise<DupOutcome> {
+  const no = (notRefunded: string, keeper: string | null = null): DupOutcome => ({ refunded: false, refund: null, keeper, already: false, notRefunded });
+  const prior = await readAs(deps, (tx) => tx.query(
+    `select detail from public.alerts where kind = 'payment_duplicate_refunded' and detail->>'invoice' = $1 order by id limit 1`,
+    [inv.id],
+  ));
+  if (prior.rows.length) {
+    const p = prior.rows[0].detail as Record<string, unknown>;
+    return { refunded: true, refund: (p.refund as string) ?? null, keeper: (p.keeper as string) ?? null, already: true, notRefunded: null };
+  }
+  const stripe = deps.stripe.within(STRIPE_WORK_MS);
+  const actives = (await listSubscriptions(stripe, customer)).filter((x) => x.id !== dup.id && x.status === 'active');
+  if (actives.length !== 1) return no(`not exactly one other active subscription (${actives.length})`);
+  const keeper = actives[0];
+  const pk = planOfPrice(plans, keeper.priceId);
+  const pd = planOfPrice(plans, dup.priceId);
+  if (!pk || !pd || pk.key !== pd.key) return no('a different plan from the one kept (a change of plan, not built)', keeper.id);
+  if (!(keeper.created < dup.created)) return no('the cancelled subscription is not newer than the one kept: which is the duplicate is not certain', keeper.id);
+  const paid = await stripe.request('GET', '/v1/invoices', { subscription: keeper.id, status: 'paid', limit: 1 });
+  if (!Array.isArray(paid.data) || paid.data.length === 0) return no('the subscription kept has no paid invoice (not paid)', keeper.id);
+  if (inv.status !== 'paid' || invoiceSubscription(inv) !== dup.id || !(Number(inv.amount_paid) > 0)) return no('the invoice is not a paid invoice of the cancelled subscription', keeper.id);
+  const pays = await stripe.request('GET', '/v1/invoice_payments', { invoice: inv.id, status: 'paid', limit: 10 });
+  const intents = (Array.isArray(pays.data) ? pays.data : []).filter((x: any) => x?.payment?.type === 'payment_intent' && typeof x.payment.payment_intent === 'string');
+  if (intents.length !== 1 || pays.has_more === true) return no(`not exactly one payment on the invoice (${intents.length})`, keeper.id);
+  let refund: StripeObject;
+  try {
+    refund = await stripe.request(
+      'POST', '/v1/refunds',
+      { payment_intent: intents[0].payment.payment_intent, reason: 'duplicate', metadata: { invoice: inv.id, subscription: dup.id, kept: keeper.id } },
+      { idempotencyKey: `viralfarm-duplicate-refund-${inv.id}` },
+    );
+  } catch (e) {
+    return no(`the refund request failed: ${String((e as Error)?.message ?? e).slice(0, 300)}`, keeper.id);
+  }
+  if (refund.status !== 'succeeded' && refund.status !== 'pending') return no(`the refund request failed: Stripe answered status ${String(refund.status)}`, keeper.id);
+  return { refunded: true, refund: refund.id, keeper: keeper.id, already: false, notRefunded: null };
+}
+
+async function prepareInvoiceFailed(deps: WebhookDeps, invoiceId: string, gone: Gone): Promise<Apply> {
   const inv = await deps.stripe.retrieve(`/v1/invoices/${encodeURIComponent(invoiceId)}`);
-  if (!inv) return alertOnly('payment_unknown_object', null, { invoice: invoiceId });
+  if (!inv) return gone({ invoice: invoiceId });
   const customer = idOf(inv.customer);
   const creatorId = await creatorOfCustomer(deps, customer);
   if (!creatorId) return alertOnly('payment_unknown_customer', null, { invoice: inv.id, customer });
@@ -498,9 +659,9 @@ async function checkoutRecord(deps: WebhookDeps, sessionId: string): Promise<Che
   };
 }
 
-async function prepareCheckoutCompleted(deps: WebhookDeps, sessionId: string): Promise<Apply> {
+async function prepareCheckoutCompleted(deps: WebhookDeps, sessionId: string, gone: Gone): Promise<Apply> {
   const s = await deps.stripe.retrieve(`/v1/checkout/sessions/${encodeURIComponent(sessionId)}`, { expand: ['line_items'] });
-  if (!s) return alertOnly('payment_unknown_object', null, { session: sessionId });
+  if (!s) return gone({ session: sessionId });
   const rec = await checkoutRecord(deps, s.id);
   if (!rec) return alertOnly('payment_unknown_checkout', await creatorOfCustomer(deps, idOf(s.customer)), { session: s.id });
   if (idOf(s.customer) !== rec.customer || s.client_reference_id !== rec.creatorId) {
@@ -568,19 +729,25 @@ async function prepareCheckoutFailed(deps: WebhookDeps, sessionId: string): Prom
   return alertOnly('payment_async_failed', rec?.creatorId ?? null, { session: sessionId });
 }
 
-async function prepareSubscription(deps: WebhookDeps, subscriptionId: string, type: string): Promise<Apply> {
+async function prepareSubscription(deps: WebhookDeps, subscriptionId: string, type: string, gone: Gone): Promise<Apply> {
   const sub = await fetchSubscription(deps.stripe, subscriptionId);
-  if (!sub) return alertOnly('payment_unknown_object', null, { subscription: subscriptionId });
+  if (!sub) return gone({ subscription: subscriptionId });
   const creatorId = await creatorOfCustomer(deps, sub.customer);
   if (!creatorId) return alertOnly('payment_unknown_customer', null, { subscription: sub.id, customer: sub.customer });
   const settle = isLive(sub.status) ? await settleOutside(deps, creatorId, sub.customer) : null;
+  const ended = hasEnded(sub);
+  const runsAtStripe = ended ? await otherPlanRunsAtStripe(deps, sub) : false;
   return async (tx, ctx) => {
     await lockCreator(tx, creatorId);
     await storeSubscription(tx, creatorId, sub);
     if (settle) await settledIn(tx, ctx, settle);
-    const detail = { subscription: sub.id, status: sub.status };
+    const detail: Record<string, unknown> = { subscription: sub.id, status: sub.status };
+    // Decisions 102, 112: the plan's end trims its plan credits once to what the plan keeps (idempotent; nothing when another plan runs).
+    if (ended) detail.planEnd = await endPlanIn(tx, ctx, creatorId, sub, runsAtStripe);
     if (type === 'customer.subscription.deleted' || sub.status === 'canceled') {
       await ctx.alert('payment_subscription_cancelled', { creator: creatorId, ...detail });
+    } else if (sub.status === 'unpaid') {
+      await ctx.alert('payment_plan_lapsed_unpaid', { creator: creatorId, ...detail });
     } else if ((ACTIVE_STATUSES as readonly string[]).includes(sub.status)) {
       const others = await otherActiveSubscriptions(tx, creatorId, sub.id);
       if (others.length) await ctx.alert('payment_second_subscription', { creator: creatorId, ...detail, others });
@@ -595,9 +762,9 @@ async function grantForPayment(deps: WebhookDeps, paymentId: string | null): Pro
   return rows.length ? { kind: rows[0].kind, creatorId: rows[0].creator_id, creditEntryId: Number(rows[0].credit_entry_id) } : null;
 }
 
-async function prepareRefund(deps: WebhookDeps, chargeId: string): Promise<Apply> {
+async function prepareRefund(deps: WebhookDeps, chargeId: string, gone: Gone): Promise<Apply> {
   const ch = await deps.stripe.retrieve(`/v1/charges/${encodeURIComponent(chargeId)}`);
-  if (!ch) return alertOnly('payment_unknown_object', null, { charge: chargeId });
+  if (!ch) return gone({ charge: chargeId });
   const paymentId = idOf(ch.payment_intent);
   const creatorId = await creatorOfCustomer(deps, idOf(ch.customer));
   const grant = await grantForPayment(deps, paymentId);
@@ -608,9 +775,9 @@ async function prepareRefund(deps: WebhookDeps, chargeId: string): Promise<Apply
   });
 }
 
-async function prepareDispute(deps: WebhookDeps, disputeId: string): Promise<Apply> {
+async function prepareDispute(deps: WebhookDeps, disputeId: string, gone: Gone): Promise<Apply> {
   const d = await deps.stripe.retrieve(`/v1/disputes/${encodeURIComponent(disputeId)}`);
-  if (!d) return alertOnly('payment_unknown_object', null, { dispute: disputeId });
+  if (!d) return gone({ dispute: disputeId });
   const chargeId = idOf(d.charge);
   const ch = chargeId ? await deps.stripe.retrieve(`/v1/charges/${encodeURIComponent(chargeId)}`) : null;
   const paymentId = idOf(d.payment_intent) ?? idOf(ch?.payment_intent);

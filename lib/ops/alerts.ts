@@ -6,14 +6,23 @@
 //
 // What is sent, and why only this. The body may go to a chat service, which is outside ViralFarm's
 // control and readable by everyone in the channel, so it carries:
-//   alertId, kind, jobId, createdAt  ids and a time: what the team needs to open the job's history;
-//   message, text                    a fixed sentence chosen by the kind, written here, never text
-//                                    taken from the alert;
+//   alertId, kind, jobId, createdAt  ids and a time;
+//   creatorId, projectId             ids only (R-37 of docs/DECISIONS-REVIEW.md: so the team can open the creator's
+//                                    record, REQ-PROD-79), taken from the detail only when they are uuids;
+//   message                          a fixed sentence chosen by the kind (ALERT_SENTENCES), written here;
+//   cost                             numbers the detail holds under known names (credits charged, provider cost,
+//                                    money paid), formatted here;
+//   fields                           every field of the detail, with numbers, booleans, uuids and Stripe-style ids
+//                                    kept and every other text or object WITHHELD;
+//   text                             one line for a chat service built from the above;
 //   stage, code                      for job_failed only, and only when they are one of the known
 //                                    stage names and failure codes.
-// Never sent: the alert's `detail` and `operation_key`. detail can hold a worker's raw error text
-// (lib/jobs puts the failing attempt's error there), and a raw error can carry a credential, a
-// creator's idea or a provider's reply. Whoever needs them reads the job history (team-only).
+// Never sent: the detail's text values and `operation_key`. detail can hold a worker's raw error text (lib/jobs puts
+// the failing attempt's error there), and a raw error can carry a credential, a creator's idea or a provider's reply.
+// Whoever needs them reads the alert row (team-only).
+//
+// A kind with no sentence (a new one) still says its kind and carries its fields; tests/ops-alert-text.spec.ts scans
+// lib/ for every kind raised and fails if one has no sentence.
 //
 // Order: alerts are posted oldest first, and a run stops at the first failure (or at an alert still
 // waiting out its back-off), so a later alert is not delivered before an earlier one. But an alert
@@ -36,8 +45,13 @@ import { STAGES } from '../jobs/stages';
 import { loadOpsConfig, checkWebhookUrl, type OpsConfig } from './config';
 import type { Log } from './log';
 
-/** Fixed sentences, by alert kind (the kinds lib/ledger and lib/jobs write). */
-const MESSAGES: Record<string, string> = {
+/**
+ * A plain sentence for each alert kind raised anywhere in lib/: what happened and what the team does about it. The
+ * creator, the project and the cost are added to it from the detail (alertPayload). Keep one per kind:
+ * tests/ops-alert-text.spec.ts fails on a kind raised in lib/ with no sentence here.
+ */
+export const ALERT_SENTENCES: Record<string, string> = {
+  // The first design's jobs and ledger (lib/jobs, lib/ledger).
   job_failed: 'A job failed for good and everything it recorded against its cap was released.',
   reservation_max_age: 'A job held a reservation longer than RESERVATION_MAX_AGE and was failed by the backstop.',
   actual_cost_over_reservation: 'A stage cost more than it reserved; the excess is borne by ViralFarm.',
@@ -49,12 +63,66 @@ const MESSAGES: Record<string, string> = {
   provider_call_over_worst_case: 'A provider call cost more than the worst case recorded before it was sent.',
   reported_cost_below_calls: 'A stage reported less provider cost than its recorded calls; the calls\' figures were kept.',
   provider_total_mismatch: 'A provider\'s total for a period differs from the cost log by more than the tolerance.',
+  // Model calls through the billing proxy (lib/credits, lib/gateway).
+  model_call_floor: 'A model call was charged at a floor, not at the tokens the provider reported (its usage was not fully read); check its cost against the provider\'s console.',
+  model_call_abandoned: 'A model call\'s charge could not be written; it is kept as a charge pending and taken by the scheduler, or settled by hand if no cost was measured.',
+  model_call_open: 'A model call has been open too long: the billing proxy stopped between forwarding it and charging its reply. Settle it by hand at the provider\'s cost (settleModelCallByHand).',
+  gateway_spill_rejected: 'A line of the billing proxy\'s spill file failed its checksum and was not charged; check the file.',
+  // Projects (lib/projects).
+  project_turn_crashed: 'A worker died during a creator\'s turn; the turn carried on from its last save. What the lost work cost the creator was charged and may be given back by hand.',
+  project_turn_failed: 'A creator\'s turn failed and stopped; what it cost was charged.',
+  session_record_unresumable: 'The agent\'s saved conversation could not be resumed; the turn started from the project\'s files instead.',
+  session_record_write_failed: 'The agent\'s conversation record could not be saved; it is marked incomplete.',
+  kept_final_lost: 'A paid final video that was kept for a re-make was lost and dropped; a re-make will render (and charge) it again.',
+  screening_failed: 'The screening of what a creator sent failed; nothing was passed to the agent.',
+  // Containers (lib/host, for lib/render and lib/commands).
+  render_stopped_by_host: 'A render container was stopped by the host (the card\'s watchdog, memory, or the provider). Its running time was charged; credits may be given back by hand.',
+  command_container_stopped_by_host: 'A command container was stopped by the host. Its running time was charged; credits may be given back by hand.',
+  container_not_started: 'A container could not be started; nothing ran and nothing was charged.',
+  // The voice (lib/voice).
+  voice_unconfirmed: 'A voice request\'s outcome is unknown (the answer was lost or a time limit passed): its charge stays and it was not retried. Check ElevenLabs\' history and give the credits back if it was not billed.',
+  voice_failed: 'Every voice attempt failed without being billed; the charge was given back.',
+  voice_provider_out_of_credits: 'ElevenLabs refused ViralFarm\'s own account for lack of credit; voices cannot be made until it is topped up. The creator\'s charge was given back.',
+  voice_request_refused: 'ElevenLabs refused a voice request (a key, a permission or the request itself); the charge was given back.',
+  voice_charge_not_returned: 'A voice charge that should have been given back could not be (the database failed); give it back by hand.',
+  voice_overcharged: 'A voice was charged more than ElevenLabs billed and the difference could not be given back automatically; refund the difference by hand.',
+  voice_cost_not_covered: 'ElevenLabs billed more for a voice than the creator could be charged; ViralFarm carries the difference.',
+  voice_timings_unusable: 'A voice was made and billed but its word timings and length were unusable; the charge stays.',
+  // Payments (lib/payments).
+  payment_livemode_refused: 'A live-mode Stripe notice arrived while ViralFarm runs in test mode; it was refused.',
+  payment_unknown_object: 'A Stripe notice named an object our key cannot read; nothing was granted.',
+  payment_unknown_customer: 'A Stripe notice was for a customer we do not know; nothing was granted.',
+  payment_invoice_not_paid: 'A Stripe invoice notice arrived for an invoice that is not paid; nothing was granted.',
+  payment_unexpected_invoice: 'A paid invoice was not a plan\'s monthly invoice; nothing was granted.',
+  payment_unknown_price: 'A payment was for a price that is not one of our plans or packs; nothing was granted.',
+  payment_amount_mismatch: 'A payment\'s amount or currency did not match the plan or pack; nothing was granted.',
+  payment_duplicate_subscription_paid: 'A creator paid for a second subscription, which was cancelled; nothing was granted for it, and it was NOT refunded automatically (see why). Decide and refund by hand.',
+  payment_duplicate_refunded: 'A creator paid twice for the same plan; the second subscription was cancelled and its payment returned through Stripe (decision 117). Nothing was granted for it.',
+  payment_second_subscription: 'A creator held two subscriptions; every one but the oldest in good standing was cancelled at Stripe.',
+  payment_month_already_started: 'A plan payment arrived for a month already started; nothing was granted. Refund it or grant by hand.',
+  payment_late_invoice: 'A plan payment arrived for a month before one already started; nothing was granted. Decide by hand.',
+  payment_first_payment_failed: 'A creator\'s first plan payment failed; the plan is not active.',
+  payment_renewal_failed: 'A creator\'s plan renewal failed; Stripe will retry.',
+  payment_unknown_checkout: 'A completed payment page was not one we opened; nothing was granted.',
+  payment_checkout_mismatch: 'A completed payment page did not match what we opened; nothing was granted.',
+  payment_unexpected_checkout: 'A completed pack payment had no payment id; nothing was granted.',
+  payment_pack_without_plan: 'A creator paid for a credit pack without a paid plan; nothing was granted. Refund it or grant by hand.',
+  payment_async_failed: 'A delayed pack payment failed; nothing was granted.',
+  payment_subscription_cancelled: 'A creator\'s plan was cancelled and has ended; plan credits above what the plan keeps after it ends (PLAN_END_KEEP_CREDITS) were removed once (decisions 102, 112).',
+  payment_plan_lapsed_unpaid: 'A creator\'s plan lapsed unpaid after Stripe\'s retries; plan credits above what the plan keeps after it ends (PLAN_END_KEEP_CREDITS) were removed once (decisions 102, 112).',
+  payment_plan_end_unknown_price: 'A creator\'s plan ended, but its price is no longer in the plans setting; nothing was removed. Decide by hand.',
+  payment_refunded: 'A payment was refunded at Stripe; the credits it bought were NOT taken back.',
+  payment_disputed: 'A payment was disputed at Stripe; the credits it bought were NOT taken back. Answer the dispute in Stripe.',
 };
-const FALLBACK_MESSAGE = 'An alert was raised.';
+const FALLBACK_MESSAGE = (kind: string) => `An alert of kind ${kind} was raised; it has no sentence of its own yet: read its fields.`;
 const IDENT = /^[a-z][a-z0-9_]{0,63}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** A Stripe-style id (in_..., sub_..., cus_..., evt_...): safe to pass on. */
+const STRIPE_ID = /^[a-z]{2,8}_[A-Za-z0-9]{1,100}$/;
 const FAILURE_CODES = ['attempts_exhausted', 'stuck', 'internal'];
 const STAGE_NAMES: readonly string[] = STAGES;
+
+export type SafeValue = string | number | boolean | null;
 
 /** The JSON body posted for one alert. */
 export interface AlertPayload {
@@ -62,26 +130,93 @@ export interface AlertPayload {
   alertId: number;
   kind: string;
   jobId: string | null;
+  /** The creator the alert is about (a uuid), or null. */
+  creatorId: string | null;
+  /** The project the alert is about (a uuid), or null. */
+  projectId: string | null;
   createdAt: string;
   message: string;
-  /** One line for a chat service: kind, message, job and time. */
+  /** What the alert says it cost, in words ("charged to the creator: 38 credits; provider cost: $0.0019"), or null. */
+  cost: string | null;
+  /** The detail's fields: numbers, booleans, uuids and Stripe-style ids kept; any other value withheld. */
+  fields: Record<string, SafeValue>;
+  /** One line for a chat service: kind, sentence, creator, project, cost, references and time. */
   text: string;
   stage?: string;
   code?: string;
 }
 
-/** Builds the body from an alert row. Reads `detail` only for job_failed's stage and code, and only known values. */
+const isUuid = (v: unknown): v is string => typeof v === 'string' && UUID.test(v);
+const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+const group = (n: number, decimals: number) => n.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: decimals });
+const credits = (micro: number) => `${group(micro / 1_000_000, 2)} credits`;
+const usd = (micros: number) => `$${(micros / 1_000_000).toFixed(micros !== 0 && Math.abs(micros) < 10_000 ? 6 : 4).replace(/0{1,2}$/, '')}`;
+
+/** Known cost fields of an alert's detail, and how each is said. Amounts in cents go with the detail's currency. */
+const CREDIT_FIELDS: [string, string][] = [
+  ['microCredits', 'charged to the creator'],
+  ['microCreditsStanding', 'still charged'],
+  ['lostMicroCredits', 'of that, for work lost'],
+];
+const USD_FIELDS: [string, string][] = [
+  ['providerCostUsdMicros', 'provider cost'],
+  ['lostProviderCostUsdMicros', 'provider cost of the lost work'],
+  ['costUsdMicros', 'provider cost'],
+  ['measuredCostUsdMicros', 'measured provider cost'],
+  ['chargedUsdMicros', 'charged at'],
+  ['billedUsdMicros', 'billed by the provider'],
+  ['differenceUsdMicros', 'difference'],
+  ['remainderUsdMicros', 'not covered'],
+];
+const CENT_FIELDS: [string, string][] = [['paid', 'paid'], ['amount', 'amount'], ['amountRefunded', 'refunded']];
+
+function costOf(d: Record<string, unknown>): string | null {
+  const parts: string[] = [];
+  for (const [k, label] of CREDIT_FIELDS) { const v = num(d[k]); if (v !== null) parts.push(`${label}: ${credits(v)}`); }
+  for (const [k, label] of USD_FIELDS) { const v = num(d[k]); if (v !== null) parts.push(`${label}: ${usd(v)}`); }
+  const cur = typeof d.currency === 'string' && /^[a-z]{3}$/.test(d.currency) ? d.currency.toUpperCase() : null;
+  for (const [k, label] of CENT_FIELDS) { const v = num(d[k]); if (v !== null && cur) parts.push(`${label}: ${(v / 100).toFixed(2)} ${cur}`); }
+  const end = d.planEnd && typeof d.planEnd === 'object' ? (d.planEnd as Record<string, unknown>) : null;
+  const expired = end ? num(end.expiredMicroCredits) : null;
+  if (expired !== null) parts.push(`removed at the plan's end: ${group(expired / 1_000_000, 2)} plan credits`);
+  return parts.length ? parts.join('; ') : null;
+}
+
+function safeFields(d: Record<string, unknown>): Record<string, SafeValue> {
+  const out: Record<string, SafeValue> = {};
+  for (const [k, v] of Object.entries(d).slice(0, 40)) {
+    if (!/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(k)) continue;
+    if (v === null || typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v))) out[k] = v;
+    else if (typeof v === 'string') out[k] = isUuid(v) || STRIPE_ID.test(v) ? v : '(text withheld)';
+    else out[k] = '(withheld)';
+  }
+  return out;
+}
+
+/** Builds the body from an alert row. Nothing of `detail` is passed on but uuids, Stripe-style ids, numbers and flags. */
 export function alertPayload(row: { id: number | string; kind: string; job_id: string | null; created_at: Date; detail?: unknown }): AlertPayload {
   const kind = IDENT.test(row.kind) ? row.kind : 'unknown';
   const jobId = row.job_id && UUID.test(row.job_id) ? row.job_id : null;
-  const message = MESSAGES[kind] ?? FALLBACK_MESSAGE;
+  const d = row.detail && typeof row.detail === 'object' && !Array.isArray(row.detail) ? (row.detail as Record<string, unknown>) : {};
+  const creatorId = isUuid(d.creatorId) ? d.creatorId : isUuid(d.creator) ? d.creator : null;
+  const projectId = isUuid(d.projectId) ? d.projectId : isUuid(d.project) ? d.project : null;
+  const message = ALERT_SENTENCES[kind] ?? FALLBACK_MESSAGE(kind);
+  const cost = costOf(d);
+  const fields = safeFields(d);
+  const refs = Object.entries(fields)
+    .filter(([k, v]) => !['creatorId', 'creator', 'projectId', 'project'].includes(k) && typeof v === 'string' && v !== '(text withheld)' && v !== '(withheld)')
+    .map(([k, v]) => `${k} ${v}`);
   const createdAt = new Date(row.created_at).toISOString();
-  const p: AlertPayload = {
-    source: 'viralfarm', alertId: Number(row.id), kind, jobId, createdAt, message,
-    text: `[ViralFarm alert ${kind}] ${message}${jobId ? ` Job ${jobId}.` : ''} ${createdAt}`,
-  };
-  if (kind === 'job_failed' && row.detail && typeof row.detail === 'object') {
-    const d = row.detail as Record<string, unknown>;
+  const text = [
+    `[ViralFarm alert ${kind}] ${message}`,
+    creatorId ? `Creator ${creatorId}${projectId ? `, project ${projectId}` : ''}.` : projectId ? `Project ${projectId}.` : '',
+    jobId ? `Job ${jobId}.` : '',
+    cost ? `Cost: ${cost}.` : 'No cost is recorded with this alert.',
+    refs.length ? `Refs: ${refs.slice(0, 8).join(', ')}.` : '',
+    createdAt,
+  ].filter(Boolean).join(' ');
+  const p: AlertPayload = { source: 'viralfarm', alertId: Number(row.id), kind, jobId, creatorId, projectId, createdAt, message, cost, fields, text };
+  if (kind === 'job_failed') {
     if (typeof d.stage === 'string' && STAGE_NAMES.includes(d.stage)) p.stage = d.stage;
     if (typeof d.code === 'string' && FAILURE_CODES.includes(d.code)) p.code = d.code;
   }
@@ -191,6 +326,9 @@ export async function deliverAlerts(db: pg.Pool, options: DeliverOptions): Promi
   const lock = await db.connect();
   try {
     await lock.query('begin');
+    // Holds the delivery lock while posting (each post has its own time limit): idle by design, so lib/db's
+    // idle-in-transaction limit (R-28) is lifted for this transaction alone.
+    await lock.query(`set local idle_in_transaction_session_timeout = 0`);
     const got = await lock.query(`select pg_try_advisory_xact_lock(hashtextextended($1, 0)) as ok`, [LOCK_KEY]);
     if (!got.rows[0].ok) {
       result.busy = true;

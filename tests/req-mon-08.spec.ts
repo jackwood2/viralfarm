@@ -97,8 +97,14 @@ describe('REQ-MON-08 only a verified notice from Stripe activates a plan', () =>
     const creatorId = await h.creator();
     const s = await subscribe(h, creatorId, '2027-01');
     expect((await h.deliver('invoice.paid', s.inv.id, { account: 'acct_someoneElse' })).status).toBe(400);
-    // An invoice id our key cannot read (another account, another mode): 404 from Stripe, so nothing is granted.
-    const d = await h.deliver('invoice.paid', 'in_notOurs');
+    // An invoice id our key cannot read (another account, another mode): 404 from Stripe, so nothing is granted. A fresh
+    // notice is answered 500 (a 404 may be Stripe's lag: Stripe delivers it again; R-20, tests/payments-transient.spec.ts);
+    // once older than STRIPE_NOT_FOUND_RETRY_MINUTES it is recorded and raised.
+    const fresh = await h.deliver('invoice.paid', 'in_notOurs');
+    expect(fresh.status).toBe(500);
+    const id = 'evt_notOursOld';
+    const raw = JSON.stringify({ id, object: 'event', type: 'invoice.paid', livemode: false, created: Math.floor(Date.now() / 1000) - 7200, data: { object: { id: 'in_notOurs' } } });
+    const d = await h.deliver('invoice.paid', 'in_notOurs', { eventId: id, rawBody: raw });
     expect(d.body.outcome).toBe('alerted');
     expect(await balanceOf(h, creatorId)).toBe(0);
   });

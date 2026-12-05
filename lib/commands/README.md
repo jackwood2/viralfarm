@@ -82,8 +82,10 @@ tries; block 1 refused, the container is removed (`release`) before any command 
 A block whose charge goes unanswered (a lock held, a slow database) is bounded as the renderer's is: after 100 ms the
 balance is read (`creditsBalanceCheck`: the balance first, then which waiting charges are already written) and if it
 cannot pay the waiting blocks the container is stopped at once and the command ends `credits`; whatever the read says,
-a charge still unanswered half a block after it was made (at most 15 s) stops the container, and the command ends
-`error` ("not confirmed in time ... run it again"). So at most half a block (15 s at most) runs unconfirmed. A charge
+a charge still unanswered for the smaller of `CONTAINER_MAX_UNCONFIRMED_SECONDS` (default 15, a placeholder) and half
+a block stops the container, and the command ends `error` ("not confirmed in time ... run it again"). **One rule,
+shared with lib/render** (`lib/render/blocks.ts` `maxUnconfirmedMs`, R-2 of `docs/DECISIONS-REVIEW.md`;
+`tests/containers-unconfirmed.spec.ts`); with the owner's blocks of a minute or more (decision 111) it is 15 s. A charge
 that throws stops the container too (`error`, ViralFarm's fault). A refused block destroys the container (and refuses the command if none is running):
 the reply says `Not finished`, the turn's credit refusal is set, and when the agent stops the turn pauses
 (`out_of_credits`, REQ-PROD-63). Charged through lib/credits' `chargeUpfront` with kind `renderer` (the only kind of

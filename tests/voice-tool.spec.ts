@@ -6,7 +6,7 @@
 // that does not cover it is refused with no request sent; an attempt known NOT to have been billed (an HTTP error status,
 // a connection refused before sending) has its charge carried to the retry and returned at the end; an attempt whose
 // outcome is unknown (the connection cut after sending, a 200 with no audio, a stop mid-flight) keeps its charge, is
-// alerted as voice_unconfirmed, and a retry takes a new charge (refused for credits: the tool stops); a 200 with audio
+// alerted as voice_unconfirmed, and is not retried (REQ-PROD-80; tests/req-prod-80.spec.ts); a 200 with audio
 // is never retried: its words come from alignment, else normalized_alignment, else are estimated (marked est: true);
 // the charge is reconciled exactly to character-cost; an alert the database will not take is retried until written;
 // a 402 from ElevenLabs (our account) returns the charge, alerts the team and says voice is unavailable; characters are
@@ -136,28 +136,29 @@ describe('lib/voice the voice tool', () => {
     expect(await mine('voice_unconfirmed', s.creatorId)).toEqual([]);
   });
 
-  it('the connection cut after the request was sent (outcome unknown): the charge STANDS and is alerted; the retry takes its own charge', async () => {
+  it('the connection cut after the request was sent (outcome unknown): the charge STANDS and is alerted; no retry (REQ-PROD-80)', async () => {
     const s = await setup(10, { VOICE_RETRIES: '2' });
     el.plans.push({ kind: 'drop' }, { kind: 'speak' });
     const before = el.requests.length;
     const r = await s.tool.speak(s.req('Lost then found.'));
-    expect(r).toMatchObject({ ok: true, costMicroCredits: 2 * priceOf(16) });
-    expect(el.requests.length - before).toBe(2);
+    expect(r).toMatchObject({ ok: false, refused: 'failed', costMicroCredits: priceOf(16), message: expect.stringMatching(/not made.*new charge/) });
+    expect(el.requests.length - before).toBe(1);
     const e = await s.entries();
-    expect(e.map((x) => x.kind)).toEqual(['voice', 'voice']);
-    expect(await s.charged()).toBe(2 * priceOf(16));
+    expect(e.map((x) => x.kind)).toEqual(['voice']);
+    expect(await s.charged()).toBe(priceOf(16));
     const a = await mine('voice_unconfirmed', s.creatorId);
     expect(a).toHaveLength(1);
     const first = (await t.pool.query(`select id from credit_entries where creator_id = $1 and kind = 'voice' order by id limit 1`, [s.creatorId])).rows[0].id;
     expect(a[0]).toMatchObject({ entryId: Number(first), projectId: s.projectId, creatorId: s.creatorId, turnId: 'turn-1', characters: 16, why: expect.stringMatching(/no answer/) });
+    el.plans.length = 0;
   });
 
-  it('a 200 with no audio is an unknown outcome too; a retry the balance cannot cover stops the tool, the earlier charge standing', async () => {
+  it('a 200 with no audio is an unknown outcome too: the charge stands, no retry (REQ-PROD-80)', async () => {
     const s = await setup(0, {}, priceOf(16));   // exactly one try's worth
     el.plans.push({ kind: 'raw', status: 200, body: '{"audio_base64": "", "alignment": null}' }, { kind: 'speak' });
     const before = el.requests.length;
     const r = await s.tool.speak(s.req('Paid, never got.'));
-    expect(r).toMatchObject({ ok: false, refused: 'credits', costMicroCredits: priceOf(16), message: expect.stringMatching(/does not cover another try.*stay charged/) });
+    expect(r).toMatchObject({ ok: false, refused: 'failed', costMicroCredits: priceOf(16), message: expect.stringMatching(/not made.*stay charged/) });
     expect(el.requests.length - before).toBe(1);
     expect((await s.entries()).map((x) => x.kind)).toEqual(['voice']);
     expect(await mine('voice_unconfirmed', s.creatorId)).toEqual([expect.objectContaining({ why: expect.stringMatching(/no audio/) })]);

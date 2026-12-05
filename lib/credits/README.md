@@ -105,6 +105,17 @@ direct SQL writer alike; through a pool the loser is refused for lack of cover.
   billing month: called again, it writes nothing and returns the grant (`duplicate: true`). After a
   downgrade, pass the lower plan's cap: the excess expires. Without a paid plan every plan credit expires and
   `FREE_TIER_CREDITS` (0) is granted.
+- `startBillingMonth`'s input also takes `monthlyCredits` (decision 103): the paid plan's own monthly amount, passed
+  by the payment side from its list of plans; without it, `PLAN_MONTHLY_CREDITS`.
+- `endPlan(db, {creatorId, keepCredits})` → `{month, turn, duplicate}` — **decisions 102, 112: the creator's plan has
+  ended.** The plan credits above `keepCredits` (the ended plan's `PLAN_END_KEEP_CREDITS`: 0, or a number; not the
+  rollover cap) expire **once**, as the balance stands now, and **nothing is granted**; what remains stays with no time
+  limit. Bought credits are untouched. It is the turn of the creator's latest granted month without the next grant
+  (one `rollover_expiry`, key `rollover:<creator>:<month>`, recording `keepCredits` as the cap applied): idempotent
+  (told twice, or twice at once: one entry); a later `startBillingMonth` of the next month finds that month turned and
+  does not turn it again; a grant that arrives after the end is a later month, so calling `endPlan` again trims it too.
+  A creator never granted: `{month: null}`, nothing written. The caller (lib/payments) decides that the plan has ended
+  and that no other plan continues. `startBillingMonth` is unchanged by it. Tested: `tests/req-mon-14-plan-end.spec.ts`.
 - `expirePurchases(db, {creatorId, now?})` — what is left of each purchase expires at its **expiry instant**:
   `created_at` plus the months recorded on the purchase (`expires_after_months`; for a row without one,
   `BOUGHT_CREDITS_MONTHS`), **on the UTC calendar whatever the session's time zone** (Postgres adds months on

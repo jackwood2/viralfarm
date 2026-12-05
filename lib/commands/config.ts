@@ -29,6 +29,7 @@
 // from the process's own environment when it starts a container.
 
 import { costUsdMicros, hostConfig, hostKind, modalPricePerSecond, modalRates, picosPerSecond } from '../host';
+import { readMaxUnconfirmedSeconds } from '../render/blocks';
 
 export type Env = Record<string, string | undefined>;
 
@@ -38,6 +39,8 @@ export class CommandConfigError extends Error {
 
 export interface CommandConfig {
   image: string;
+  /** CONTAINER_MAX_UNCONFIRMED_SECONDS, the one rule shared with lib/render (lib/render/blocks.ts maxUnconfirmedMs, R-2); default 15 when absent. */
+  maxUnconfirmedSeconds?: number;
   timeoutSeconds: number;
   maxOutputBytes: number;
   idleSeconds: number;
@@ -84,8 +87,11 @@ export function readCommandConfig(env: Env = process.env): CommandConfig {
   const usdMicrosPerSecond = onModal && (env.COMMAND_USD_MICROS_PER_SECOND ?? '').trim() === '' ? null
     : whole(env, 'COMMAND_USD_MICROS_PER_SECOND', 0, 'what one second of the command container costs, in millionths of a dollar');
   const modal = onModal ? modalCommandPrice(env, blockSeconds) : null;
+  let maxUnconfirmedSeconds: number;
+  try { maxUnconfirmedSeconds = readMaxUnconfirmedSeconds(env); } catch (e) { throw new CommandConfigError((e as Error).message); }
   return {
     image,
+    maxUnconfirmedSeconds,
     timeoutSeconds: whole(env, 'COMMAND_TIMEOUT_SECONDS', 1, 'the most seconds one command may run'),
     maxOutputBytes: whole(env, 'COMMAND_MAX_OUTPUT_BYTES', 256, 'the most bytes of a command\'s output the agent is given'),
     idleSeconds: whole(env, 'COMMAND_CONTAINER_IDLE_SECONDS', 1, 'how long a command container is kept without a command'),

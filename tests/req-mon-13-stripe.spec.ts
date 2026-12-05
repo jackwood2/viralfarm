@@ -110,7 +110,9 @@ describe('REQ-MON-13 buying extra credits through Stripe', () => {
     h.stripe.subscriptions.get(s.sub.id)!.status = 'canceled';
     await h.deliver('customer.subscription.deleted', s.sub.id);
     expect((await h.deliver('checkout.session.completed', p.page.sessionId)).body.outcome).toBe('granted');
-    expect(await balanceOf(h, creatorId)).toBe(25_000 * CREDIT);
+    // The pack's 5,000 in full; the plan's 20,000 trimmed to PLAN_END_KEEP_CREDITS (unset here: 0) when the plan
+    // ended (decisions 102, 112).
+    expect(await balanceOf(h, creatorId)).toBe(5_000 * CREDIT);
   });
 
   it('a refund and a dispute are raised with what was granted; nothing is taken back', async () => {

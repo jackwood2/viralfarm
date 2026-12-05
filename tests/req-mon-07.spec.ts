@@ -92,11 +92,12 @@ describe('REQ-MON-07 the plan: one recurring price, per creator', () => {
 
   it('what a creator may read: status and renewal date, no Stripe id; through the view, only their own', async () => {
     const creatorId = await h.creator();
-    expect(await planFor(h.t.pool, creatorId)).toEqual({ active: false, status: null, renewsAt: null, cancelAtPeriodEnd: false });
+    expect(await planFor(h.t.pool, creatorId)).toEqual({ active: false, status: null, renewsAt: null, cancelAtPeriodEnd: false, planKey: null });
     const s = await subscribe(h, creatorId, '2027-02');
     await h.deliver('invoice.paid', s.inv.id);
-    const p = await planFor(h.t.pool, creatorId);
-    expect(p).toMatchObject({ active: true, status: 'active', cancelAtPeriodEnd: false });
+    const p = await planFor(h.t.pool, creatorId, { env: h.env });
+    // planKey (decision 103): our key for the plan; "plan" for the single-plan settings.
+    expect(p).toMatchObject({ active: true, status: 'active', cancelAtPeriodEnd: false, planKey: 'plan' });
     expect(p.renewsAt?.getTime()).toBe(s.sub.items.data[0].current_period_end * 1000);
     expect(JSON.stringify(p)).not.toMatch(/sub_|cus_|price_/);
 

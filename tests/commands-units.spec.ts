@@ -58,7 +58,7 @@ function world(o: { cfg?: Partial<CommandConfig>; refuseFrom?: number; balanceBl
 describe('lib/commands settings', () => {
   it('every product value is required and named; the image has a default; the tool is off unless AGENT_COMMANDS=1', () => {
     const full = { COMMAND_TIMEOUT_SECONDS: '30', COMMAND_MAX_OUTPUT_BYTES: '4096', COMMAND_CONTAINER_IDLE_SECONDS: '120', COMMAND_BLOCK_SECONDS: '10', COMMAND_USD_MICROS_PER_SECOND: '7' };
-    expect(readCommandConfig(full)).toEqual({ image: 'viralfarm-worker:test', timeoutSeconds: 30, maxOutputBytes: 4096, idleSeconds: 120, blockSeconds: 10, usdMicrosPerSecond: 7, blockUsdMicros: 70 });
+    expect(readCommandConfig(full)).toEqual({ image: 'viralfarm-worker:test', timeoutSeconds: 30, maxOutputBytes: 4096, idleSeconds: 120, blockSeconds: 10, usdMicrosPerSecond: 7, blockUsdMicros: 70, maxUnconfirmedSeconds: 15 }); // R-2: the shared rule's setting, default 15
     for (const k of Object.keys(full)) {
       const env: Record<string, string> = { ...full };
       delete env[k];

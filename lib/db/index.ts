@@ -1,2 +1,4 @@
 // lib/db: the one way a back-end process gets a database pool (README.md here).
-export { servicePool, ServiceRoleClient, SERVICE_ROLE, type ServicePoolOptions } from './service-pool';
+export {
+  servicePool, ServiceRoleClient, SERVICE_ROLE, readDbLimits, databaseTls, DB_LIMIT_DEFAULTS, type ServicePoolOptions, type DbLimits, type Env,
+} from './service-pool';

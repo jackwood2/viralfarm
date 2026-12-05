@@ -90,7 +90,8 @@ describe('REQ-MON-12 / 14 each paid invoice starts its billing month', () => {
     expect((await h.deliver('invoice.paid', inv2.id)).body.outcome).toBe('alerted');
     expect(await grantsOf(creatorId)).toEqual(['2027-01']);
     const kinds = (await alertsOf(h)).filter((a) => a.detail.creator === creatorId).map((a) => a.kind);
-    expect(kinds).toEqual(expect.arrayContaining(['payment_second_subscription', 'payment_duplicate_subscription_paid']));
+    // Decision 117: the same plan, the first active and paid, the second newer: its payment is returned automatically.
+    expect(kinds).toEqual(expect.arrayContaining(['payment_second_subscription', 'payment_duplicate_refunded']));
   });
 
   it('an invoice for a month before one already started is raised and trims nothing', async () => {
