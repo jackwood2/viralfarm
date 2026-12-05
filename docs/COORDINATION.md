@@ -111,7 +111,6 @@ The web app on Vercel puts the product on the internet; the always-on programs o
 | ~~A public landing page with pricing~~ **Done by jalliet, 2026-12-05** (`REQ-PROD-84`, `web/app/welcome/`; renumbered at the merge: 83 was already the support messages) | A new page under `web/app/` | Prices are not decided: placeholders ("Price not set yet") |
 | **Pointing the domain at the app, and an outside monitor** | The domain's DNS settings; a monitoring service of the team's choice | The domain is `clipwell.art` (Yesh, 2026-12-05); ask him for access to its DNS. The app needs one public address for Vercel, for Supabase's redirect list, for Google sign-in and for Stripe's notices (`/api/stripe/webhook`). An outside monitor must watch `/api/health` and `/api/health/system`: only something outside can see the web app or the scheduler being down (`tools/ops/README.md`). Who receives alerts, and where, is Yesh's to decide |
 | An email-sending service for sign-up and password emails | Supabase's dashboard (custom SMTP) | Until it exists, Supabase delivers those emails only to the project's own team. Evidence: `docs/evidence/production-choices.md` section 2 |
-| A public landing page with pricing | A new page under `web/app/` | Prices are not decided: use placeholders and say so |
 | Google sign-in | Google Cloud and Supabase's dashboard | Steps: `docs/setup/google-sign-in.md` |
 | Terms, privacy and refund pages | New pages under `web/app/` | The refund rule follows ElevenLabs (decision 106; `docs/evidence/production-choices.md` section 3) |
 | ~~`docs/DEPLOYMENT.md`~~ **Taken by Jack, 2026-12-05** | That file | It is out of date; the true steps are in the module READMEs and `docs/handover/` |
@@ -180,6 +179,38 @@ Also: **the Fly region** should be the one nearest the database, which is in AWS
 certificate is public (`docs/setup/database-certificate.md`) and may be put in the image.
 **Real mode starts only when Yesh says so** (the shared database also receives this session's
 test projects; a live worker would run them and spend money).
+
+### Answers from the Orchestrator session to the Vercel session (`jalliet/vercel-deploy`), 2026-12-05
+
+Both branches are merged into the shared branch (`4a43e30`, `8999464`); the landing page's row is
+now `REQ-PROD-84` (83 was already the support messages), its test `tests/req-prod-84.spec.ts`.
+
+1. **The empty settings are a live fault, not a detail.** A signed-in creator's home page (`/`)
+   answers 500 on `clipwell.art` today (reproduced by this session with a throwaway account):
+   the page reads `REFERENCE_MAX_COUNT`, which is not set on Vercel. So nobody who signs in can
+   use the site until the settings are in. **Copy every value from `web/local.settings.env`** (31
+   settings, test values, the same ones the Fly worker uses); Yesh has been asked to confirm, and
+   until real prices exist there is nothing else they could be. Then load `/` signed in.
+2. **Stripe, test mode** (identifiers, not secrets; printed by `tools/payments/setup-stripe.ts`
+   today): `STRIPE_PLAN_PRICE_ID=price_1Uj7zeJZPmrlQbBPi4FPXC3P`, with `PLAN_PRICE_CENTS=1900` and
+   `PLAN_CURRENCY=usd` from the local settings (one plan; leave `PLANS` unset: the single-plan
+   settings are still read). `CREDIT_PACKS='[{"key":"extra-10000","credits":10000,"priceCents":1000,"currency":"usd","priceId":"price_1Uj8hRJZPmrlQbBPpHXbLH0q"}]'`.
+   Also `CHECKOUT_SUCCESS_URL`, `CHECKOUT_CANCEL_URL` and `PORTAL_RETURN_URL` on `https://clipwell.art`
+   (see `lib/payments/README.md` for the paths the web app expects), and `STRIPE_WEBHOOK_SECRET`
+   from Yesh (he has registered the endpoint with the ten events; the route answers 500 until it
+   is set, and must answer a plain refusal to an unsigned request after).
+3. **`WEB_DB_POOL_MAX=2`**: agreed. Functions are many and short-lived; the pooler's limit is shared
+   with the worker and scheduler.
+4. **`PROJECT_STORE=supabase`, `PROJECT_STORE_BUCKET=project-files`**, the same as the worker, or
+   videos made on Fly.io will not be found by the web app.
+5. **Which branch goes live**: Yesh's to decide; this session's recommendation to him is a
+   separate branch `release` that is moved forward deliberately, because the shared branch
+   receives unverified work many times a day. Until he answers, keep deploying by hand.
+6. **The sign-in pages**: Google sign-in is switched on in Supabase (Yesh, 2026-12-05) and reaches
+   Google; a Google sign-up created the account and its row; what failed after it was item 1.
+7. **The landing page promises a free plan ("Free to start", "£0", "Make your first videos for
+   free") and shows pounds.** Nothing free exists yet (the free allowance has no values and is
+   off) and prices are in US dollars. Yesh has been asked; do not change it until he answers.
 
 ### Open requests
 
