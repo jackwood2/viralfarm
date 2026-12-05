@@ -71,7 +71,7 @@ The scheduler, as well:
   reaches it: asked under "Requests" in `docs/COORDINATION.md`.
 - **No Fly health check.** For the same reason (`/health` is on 127.0.0.1), Fly cannot ask the worker. Restart always
   and the heartbeats with the outside monitor on `/api/health/system` cover it.
-- **The region is a placeholder** (`lhr`): it should be next to the Supabase database's region.
+- **The region is `iad`** (Ashburn, Virginia), next to the Supabase database (AWS `us-east-1`).
 
 ## Decisions made here that no row settles (for Yesh to confirm)
 

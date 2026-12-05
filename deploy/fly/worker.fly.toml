@@ -3,7 +3,7 @@
 # Secrets (names only) and the steps: deploy/fly/README.md.
 
 app = "viralfarm-worker"          # Fly app names are global: change it here if taken
-primary_region = "lhr"            # PLACEHOLDER: put it next to the Supabase database's region (decision for Yesh)
+primary_region = "iad"            # Ashburn, Virginia: next to the Supabase database (AWS us-east-1)
 
 # "stop it with SIGTERM and wait at least WORKER_STOP_GRACE_MS + WORKER_PROXY_CLOSE_GRACE_MS plus a margin: give it 60 s"
 kill_signal = "SIGTERM"

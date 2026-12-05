@@ -3,7 +3,7 @@
 # Secrets (names only) and the steps: deploy/fly/README.md.
 
 app = "viralfarm-scheduler"       # Fly app names are global: change it here if taken
-primary_region = "lhr"            # PLACEHOLDER: put it next to the Supabase database's region (decision for Yesh)
+primary_region = "iad"            # Ashburn, Virginia: next to the Supabase database (AWS us-east-1)
 
 # "stop it with SIGTERM and wait at least SCHEDULER_STOP_GRACE_MS (default 30 s) plus a margin: give it 40 s"
 kill_signal = "SIGTERM"
