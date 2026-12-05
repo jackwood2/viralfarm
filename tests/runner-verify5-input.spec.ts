@@ -129,7 +129,11 @@ describe('runner-verify5: the <creator_input> block, the exact bytes the model r
 });
 
 describe('runner-verify5: long creator text and the event loop', () => {
-  it('FAULT (low): escaping the creator\'s text is quadratic in its length (lib/projects/creator-text.ts\'s tag pattern backtracks): one idea of 65,000 characters starting "<a" (what the studio\'s 64 KiB request cap lets through) holds the worker\'s event loop for seconds before the first model request, so lease renewals and, in one process, every other turn\'s gateway streams stop meanwhile; lib/projects bounds no input\'s length, and the recap after a lost conversation (worker.ts recap) escapes every earlier text again, on the event loop that renews the lease', async () => {
+  // Was: "FAULT (low): escaping the creator's text is quadratic in its length ..." (F-REDOS). Re-judged by the day-2
+  // Verifier (docs/verification/day2-2026-12-05.md): the old test asserted BOTH a quadratic ratio (> 8) and a gap under
+  // 1 s, so it could never pass; 3ec0430 made the pattern linear (measured: 1,040,000 characters of "<a", "</", "< ",
+  // "<<<", random brackets: 3 to 18 ms). Rewritten to assert linear time and no stall, up to sixteen times the cap.
+  it('escaping the creator\'s text is linear in its length: an idea of 65,000 characters starting "<a" (the studio\'s 64 KiB cap) and one of 1,040,000 hold the event loop for well under a second, and sixteen times the text takes far less than the 256 times a quadratic escape would', async () => {
     const mk = (n: number) => `<a${'a'.repeat(n)}`;
     const time = async (n: number) => {
       let gap = 0;
@@ -142,13 +146,15 @@ describe('runner-verify5: long creator text and the event loop', () => {
       clearInterval(tick);
       return { ms: Math.round(ms), maxTimerGapMs: Math.round(gap) };
     };
-    const small = await time(15_000);
-    const big = await time(65_000);
-    console.log('creator-text escape timings:', JSON.stringify({ chars15000: small, chars65000: big }));
-    // quadratic: four times the text, about sixteen times the time
-    expect(big.ms / Math.max(1, small.ms)).toBeGreaterThan(8);
-    // the bound a linear escape would keep easily, and that the lease timer needs: no stall of a second
-    expect(big.maxTimerGapMs, `a 65,000-character idea held the event loop ${big.maxTimerGapMs} ms`).toBeLessThan(1_000);
+    const cap = await time(65_000);
+    const huge = await time(1_040_000);
+    console.log('creator-text escape timings:', JSON.stringify({ chars65000: cap, chars1040000: huge }));
+    // the bound the lease timer needs: no stall of a second, at the cap or at sixteen times it
+    expect(cap.maxTimerGapMs, `a 65,000-character idea held the event loop ${cap.maxTimerGapMs} ms`).toBeLessThan(1_000);
+    expect(huge.maxTimerGapMs, `a 1,040,000-character idea held the event loop ${huge.maxTimerGapMs} ms`).toBeLessThan(1_000);
+    expect(huge.ms).toBeLessThan(1_000);
+    // linear: sixteen times the text, about sixteen times the time (quadratic would be 256); generous for noise
+    expect(huge.ms / Math.max(5, cap.ms)).toBeLessThan(64);
   }, 120_000);
 });
 

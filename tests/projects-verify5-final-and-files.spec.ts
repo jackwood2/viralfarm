@@ -100,7 +100,9 @@ describe('the undelivered final (P1)', () => {
     expect(await store.list(`projects/${projectId}/renders`)).toEqual([live[0].storage_key]);
   }, 60_000);
 
-  it('FAULT (low): a final whose own save point failed is kept at the NEXT save, under the code version of that save: a film changed after the render then offers the stale final as deliverable after the pause', async () => {
+  // Was: "FAULT (low): a final whose own save point failed is kept at the NEXT save ..." (P5-2). Closed by 3ec0430; retitled
+  // by the day-2 Verifier (docs/verification/day2-2026-12-05.md).
+  it('a final whose own save point failed, the film then changed: the stale final is not kept, and nothing is offered as deliverable after the pause', async () => {
     // In the real runner render_final's save point can fail (the database briefly away: "The host could not save
     // this point"); the next write_file's save then copies the final out and records it with the code it saves.
     const { creatorId, projectId } = await newProject();
@@ -126,7 +128,9 @@ describe('the undelivered final (P1)', () => {
     expect(restored).toBeNull();
   }, 60_000);
 
-  it('FAULT (medium): the kept final\'s object missing from storage (lost, or removed by a sweep) makes every later turn fail at "the workspace could not be prepared": the project cannot go on, and each input is still screened and charged', async () => {
+  // Was: "FAULT (medium): the kept final's object missing from storage ... makes every later turn fail" (P5-1). Closed by
+  // 3ec0430; retitled by the day-2 Verifier (docs/verification/day2-2026-12-05.md).
+  it('the kept final\'s object missing from storage: every later turn goes on (the final dropped and raised)', async () => {
     const { creatorId, projectId } = await newProject();
     expect(await send(projectId, creatorId, { kind: 'idea', text: 'A clock tower', wants: 'video' })).toMatchObject({ ok: true });
     const runner = new ScriptedRunner(t.pool, new PostgresSessionRecordStore(t.pool), env).then(
@@ -174,7 +178,9 @@ class GatedStore extends LocalDirProjectStore {
 const signal = () => { let fire!: () => void; const p = new Promise<void>((r) => (fire = r)); return { p, fire }; };
 
 describe('sweepStrays (P4) against a worker that claims the project while the sweep runs', () => {
-  it('FAULT (low): the sweep read the project as free, a worker then finishes a turn: the sweep removes the worker\'s incoming video before it is recorded; the recorded video has no object (a paid video lost). Nothing schedules sweepStrays yet', async () => {
+  // Was: "FAULT (low): the sweep read the project as free, a worker then finishes a turn ..." (P5-3). Closed by 3ec0430;
+  // retitled by the day-2 Verifier (docs/verification/day2-2026-12-05.md).
+  it('the sweep read the project as free, a worker then claims it and finishes a turn: the sweep skips it, the worker\'s video is recorded with its object', async () => {
     const { creatorId, projectId } = await newProject();
     expect(await send(projectId, creatorId, { kind: 'idea', text: 'A swing', wants: 'video' })).toMatchObject({ ok: true });
     const dir = path.join(root, 'store');

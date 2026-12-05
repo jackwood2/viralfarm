@@ -166,7 +166,10 @@ function dyingAfterBilled(target: pg.Pool): { db: pg.Pool; died: () => boolean }
 }
 
 describe('a process that dies between the reconcile\'s two writes', () => {
-  it('FAULT (low): the billed charge is written, the first charge is never returned: the creator pays twice for one generation (19 + 10 characters for 10 billed), nothing is raised and no scheduled task corrects it', async () => {
+  // Was: "FAULT (low): the billed charge is written, the first charge is never returned ..." (V5-1). Closed by 3ec0430
+  // (lib/credits swapVoiceCharge: one transaction); the session killed before each of the swap's queries is in
+  // tests/credits-verify6-swap.spec.ts. Retitled by the day-2 Verifier (docs/verification/day2-2026-12-05.md).
+  it('a process that dies right after the reconcile\'s commit leaves the billed charge AND the first charge\'s return (one transaction): the creator pays the 10 billed characters once', async () => {
     const { db, died } = dyingAfterBilled(t.pool);
     const s = await setup(100, { db });
     el.plans.push({ kind: 'speak', headers: { 'character-cost': '10' } });

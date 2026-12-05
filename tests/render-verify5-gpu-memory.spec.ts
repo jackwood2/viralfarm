@@ -56,6 +56,8 @@ const mb = Number(process.argv[2]), hold = Number(process.argv[3]);
 const o = launchOptions('gpu');
 const b = await chromium.launch({ ...o, env: { ...process.env, HOME: '/tmp' } });
 const p = await b.newPage();
+// the renderer first, in its own call (day-2 pass: the allocation's page is now expected to lose its GPU process)
+console.log('READY ' + await p.evaluate(() => { const gl = document.createElement('canvas').getContext('webgl2'); const e = gl.getExtension('WEBGL_debug_renderer_info'); return gl.getParameter(e.UNMASKED_RENDERER_WEBGL); }));
 const r = await p.evaluate(async (mb) => {
   const c = document.createElement('canvas'), gl = c.getContext('webgl2');
   const e = gl.getExtension('WEBGL_debug_renderer_info'), ren = gl.getParameter(e.UNMASKED_RENDERER_WEBGL);
@@ -72,17 +74,23 @@ const r = await p.evaluate(async (mb) => {
   }
   window.keep = keep;
   return { ren, got, err };
-}, mb);
+}, mb).catch((e) => ({ crashed: String(e && e.message || e).slice(0, 160) }));
 console.log(JSON.stringify(r));
 await new Promise((res) => setTimeout(res, hold * 1000));
-await b.close();`;
+await b.close().catch(() => {});`;
 
 const why = skipReason();
 
 describe.skipIf(!!why)(`sandbox-gpu: the card's memory against the container's memory limit${why ? ` - skipped: ${why}` : ''}`, () => {
   afterAll(() => removeMine());
 
-  it('FAULT (high): a film\'s textures past the card\'s memory take the HOST\'s memory, outside the container\'s 1 GB limit', async () => {
+  // Day-2 pass (docs/verification/day2-2026-12-05.md, fork B): was "FAULT (high): a film's textures past the card's
+  // memory take the HOST's memory, outside the container's 1 GB limit". e7d9d94's watchdog (lib/host/gpuwatch.ts) kills
+  // the page's GPU process before the card fills; the page then crashes or loses its context, which the test as first
+  // written did not allow (it read the renderer from the allocation's own result). Rewritten: the renderer is read first,
+  // a crash of the allocating page is caught, and the claim (host memory bounded) is kept. At this upload rate (about
+  // 0.5 GB/s) it holds; a burst allocation does not: tests/host-verify6-gpu-watch.spec.ts.
+  it('a film\'s textures uploaded past the card\'s memory: the host loses no more than the container\'s 1 GB limit plus 1 GB (the watchdog kills the page\'s GPU process)', async () => {
     const LIMIT_MB = 1024;
     const c = await new DockerHost().start({ jobId: 'mem', namePrefix: PREFIX, image: GPU_IMAGE, stage: 'render', gpu: {}, limits: { cpus: 2, memoryMb: LIMIT_MB } });
     try {
@@ -98,9 +106,11 @@ describe.skipIf(!!why)(`sandbox-gpu: the card's memory against the container's m
       try {
         r = await c.run(['node', '--input-type=module', '-', String(ask), '12'], { stdin: TEXTURES, cwd: '/app', timeoutMs: 240_000 });
       } finally { clearInterval(timer); }
-      const out = JSON.parse(r.stdout.trim().split('\n').pop() || '{}');
+      const lines = r.stdout.trim().split('\n');
+      const ready = lines.find((l) => l.startsWith('READY ')) ?? '';
+      const out = { ...JSON.parse(lines.filter((l) => l.startsWith('{')).pop() || '{}'), ren: ready.slice(6) };
       const tookFromHost = before - lowest;
-      console.log(`asked ${ask} MiB of textures (card free + 3 GB); the page got ${out.got} MiB on "${out.ren}" (GL error ${out.err}); container cgroup peak ${cgroupPeak} MiB of a ${LIMIT_MB} MiB limit; host MemAvailable fell by ${tookFromHost} MiB`);
+      console.log(`asked ${ask} MiB of textures (card free + 3 GB); the page: ${JSON.stringify(out)}; container cgroup peak ${cgroupPeak} MiB of a ${LIMIT_MB} MiB limit; host MemAvailable fell by ${tookFromHost} MiB; notes ${JSON.stringify(c.notes)}`);
       expect(out.ren).toMatch(/NVIDIA/);
       // the container's own accounting stayed under its limit (that is the point: the limit did not see it) ...
       expect(cgroupPeak).toBeLessThan(LIMIT_MB);

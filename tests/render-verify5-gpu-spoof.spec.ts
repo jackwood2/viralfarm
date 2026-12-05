@@ -68,7 +68,9 @@ describe.skipIf(!!why)(`sandbox-gpu: the software refusal against a film that na
     expect(r.stdout + r.stderr).toMatch(/drawing in software .*llvmpipe/i);
   }, 600_000);
 
-  it('FAULT (low): no card in the container, the film assigns window.engineRenderer: the software render is accepted as NVIDIA', async () => {
+  // Day-2 pass (fork B): was "FAULT (low): ... the software render is accepted as NVIDIA"; closed by e7d9d94 (the renderer
+  // is the browser process's own word, DevTools SystemInfo.getInfo, not the page's window.engineRenderer)
+  it('no card in the container, the film assigns window.engineRenderer: the software render is still refused', async () => {
     const r = await render('spoof');
     const rec = r.exitCode === 0 ? JSON.parse((await c.run(['cat', `${c.workDir}/spoof/seg.mp4.json`], { timeoutMs: 30_000 })).stdout) : null;
     if (rec) console.log(`accepted: exit 0, record renderer "${rec.renderer}", mode ${rec.mode}, with no card in the container`);

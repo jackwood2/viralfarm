@@ -220,6 +220,9 @@ const READABLE: Record<string, { cols: string; key: string; own: string }> = {
   project_turns: { cols: 'id,creator_id', key: 'id', own: `creator_id = $1` },
   project_code_versions: { cols: 'project_id,version', key: 'project_id', own: `project_id in (select id from public.projects where creator_id = $1)` },
   project_files: { cols: 'id,project_id', key: 'id', own: `project_id in (select id from public.projects where creator_id = $1)` },
+  // supabase/migrations/20261205020000_payments.sql (applied remotely 2026-12-05, docs/handover/web-app.md)
+  payments_subscriptions: { cols: 'creator_id,status', key: 'creator_id', own: `creator_id = $1` },
+  creator_plans: { cols: 'creator_id,status', key: 'creator_id', own: `creator_id = $1` },
 };
 /**
  * Relations this test fills for both users (A also has a turn, a code version and files). The rest may be empty here:
@@ -233,6 +236,7 @@ const NEVER_READABLE = [
   'credit_accounts', 'credit_model_calls', 'cost_log', 'cost_log_calls', 'provider_calls', 'provider_call_closes', 'alerts',
   'alert_delivery_attempts', 'ops_task_runs', 'job_attempts', 'job_events', 'job_budget_refusals', 'project_sessions',
   'project_session_entries', 'project_commands', 'cap_period_total_mismatches',
+  'payments_customers', 'payments_checkouts', 'payments_events', 'payments_grants',
 ];
 /** Columns that hold a cost, a rate, a lease or internal detail: never readable by a creator. */
 const SECRET_COLUMNS: Record<string, string[]> = {
@@ -242,8 +246,9 @@ const SECRET_COLUMNS: Record<string, string[]> = {
   project_inputs: ['delivered'],
   project_files: ['sha256', 'turn_id', 'purged_at'],
   project_code_versions: ['turn_id'],
+  payments_subscriptions: ['stripe_subscription_id', 'stripe_customer_id', 'price_id', 'fetched_at', 'canceled_at'],
 };
-const PRIVATE_SCHEMAS = ['ledger_private', 'jobs_private', 'ops_private', 'credits_private', 'credits_read', 'projects_private', 'supabase_migrations'];
+const PRIVATE_SCHEMAS = ['ledger_private', 'jobs_private', 'ops_private', 'credits_private', 'credits_read', 'projects_private', 'payments_private', 'supabase_migrations'];
 
 async function ownKeys(table: string, creatorId: string): Promise<string[]> {
   const t = READABLE[table];

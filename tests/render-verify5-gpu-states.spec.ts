@@ -86,13 +86,16 @@ describe.skipIf(!!why)(`sandbox-gpu: machine states and their cost${why ? ` - sk
     expect(left).toEqual([]);
   }, 300_000);
 
-  it('FAULT (medium): a sandbox-gpu render whose container never started (no such card) still costs the customer a block', async () => {
+  // Day-2 pass (fork B): was "FAULT (medium): a sandbox-gpu render whose container never started (no such card) still
+  // costs the customer a block"; closed by e7d9d94 (the box is started before block 1 is charged).
+  it('a sandbox-gpu render whose container never started (no such card) costs the customer nothing', async () => {
     const { r, info } = await attempt({ RENDER_MODE: 'sandbox-gpu', RENDER_GPU_IMAGE: GPU_IMAGE, RENDER_GPU_DEVICES: '7' });
     // and the same in sandbox mode, for consistency: a missing worker image
     const s = await attempt({ WORKER_IMAGE: 'viralfarm-worker:verify5-no-such-tag' });
     console.log(`charged for a render that never started: sandbox-gpu (no card) ${r.costMicroCredits} micro-credits in ${info.blocks} block(s); sandbox (no image) ${s.r.costMicroCredits} in ${s.info.blocks} block(s): "${(s.r as { message?: string }).message?.slice(0, 200)}"`);
     expect(s.r.ok).toBe(false);
     expect(r.costMicroCredits, 'a render that could not start must not cost the customer').toBe(0);
+    expect(s.r.costMicroCredits, 'nor in sandbox mode').toBe(0);
   }, 300_000);
 
   it('RISK: a wrong RENDER_GPU_IMAGE (a tag that does not exist) fails with a named reason, no container left', async () => {
@@ -112,18 +115,25 @@ describe.skipIf(!!why)(`sandbox-gpu: machine states and their cost${why ? ` - sk
     expect(left).toEqual([]);
   }, 600_000);
 
-  it('FAULT (medium): RENDER_GPU_IMAGE naming an image older than the commit (here the software image :test, built before it): the worker reports the error at once but the render hangs until RENDER_TIMEOUT_MS, charged block after block', async () => {
-    // viralfarm-worker:test was built before e5772fe: its engine/tools/page.mjs does not know ENGINE_BROWSER=gpu, so
-    // launchOptions throws inside openPage AFTER the page server is listening (engine/tools/page.mjs: serve() then
-    // launchOptions(mode), outside the try). The driver prints VF_RESULT {ok:false, page-error} at once, but the leaked
-    // server keeps node alive, so `box.run` waits for RENDER_TIMEOUT_MS while lib/render charges a block every
-    // RENDER_BLOCK_SECONDS. Here: blocks of 30 s, a 100 s timeout; a clean failure would cost at most 1 block.
+  // Day-2 pass (fork B, docs/verification/day2-2026-12-05.md): was "FAULT (medium): RENDER_GPU_IMAGE naming an image older
+  // than the commit (here the software image :test, built before it) ... hangs until RENDER_TIMEOUT_MS". Its fixture was
+  // the machine's old :test image; :test is now built from this tree, knows gpu mode and draws on the card (measured: ok,
+  // 4 blocks), so the test no longer had an old image. Rewritten with an image built on purpose from the tree before
+  // e5772fe (WORKER_OLD_IMAGE, default viralfarm-v6b-old:test; skipped if absent). e7d9d94's driver exits as soon as it
+  // has printed its result, whatever the image: the render must end at once and cost one block.
+  // To build it: `mkdir -p tmp/old && git archive e5772fe^ engine worker package.json package-lock.json | tar -x -C tmp/old
+  // && docker build -f tmp/old/worker/Dockerfile -t viralfarm-v6b-old:test tmp/old` (measured 2026-12-05: ended in 1 s, 1 block).
+  const OLD_IMAGE = process.env.WORKER_OLD_IMAGE || 'viralfarm-v6b-old:test';
+  const haveOld = spawnSync('docker', ['image', 'inspect', OLD_IMAGE], { timeout: 30_000 }).status === 0;
+  it.skipIf(!haveOld)('RENDER_GPU_IMAGE naming an image older than the GPU mode: the worker reports the error and the render ends at once, one block charged', async () => {
     const t0 = Date.now();
-    const { r, info, left } = await attempt({ RENDER_MODE: 'sandbox-gpu', RENDER_GPU_IMAGE: SW_IMAGE, RENDER_TIMEOUT_MS: '100000' });
+    const { r, info, left } = await attempt({ RENDER_MODE: 'sandbox-gpu', RENDER_GPU_IMAGE: OLD_IMAGE, RENDER_TIMEOUT_MS: '100000' });
     const took = Math.round((Date.now() - t0) / 1000);
-    console.log('pre-commit image in sandbox-gpu:', JSON.stringify({ ok: r.ok, took_s: took, blocks: info.blocks, cost: r.costMicroCredits, message: (r as { message?: string }).message?.slice(0, 300) }));
+    console.log('pre-GPU image in sandbox-gpu:', JSON.stringify({ ok: r.ok, took_s: took, blocks: info.blocks, cost: r.costMicroCredits, message: (r as { message?: string }).message?.slice(0, 300) }));
     expect(r.ok).toBe(false);
+    expect((r as { message?: string }).message).toMatch(/ENGINE_BROWSER/);
     expect(left).toEqual([]);
-    expect(info.blocks, 'a render the worker had already given up on kept running and was charged').toBeLessThanOrEqual(1);
+    expect(took).toBeLessThan(60);
+    expect(info.blocks).toBeLessThanOrEqual(1);
   }, 400_000);
 });
