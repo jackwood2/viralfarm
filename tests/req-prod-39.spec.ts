@@ -8,7 +8,8 @@ beforeAll(async () => { h = await startWebApp('prod39', { worker: 'none' }); }, 
 afterAll(async () => { await h?.close(); });
 
 const SOME_ID = '0b0e0f0a-1111-4222-8333-444455556666';
-const PAGES = ['/', '/credits', `/projects/${SOME_ID}`];
+// '/' is not here: signed out, it shows the public landing page (REQ-PROD-84, tests/req-prod-84.spec.ts).
+const PAGES = ['/credits', `/projects/${SOME_ID}`];
 const API: [string, string][] = [
   ['GET', '/api/me'], ['GET', '/api/credits'], ['GET', '/api/projects'], ['POST', '/api/projects'],
   ['GET', `/api/projects/${SOME_ID}`], ['POST', `/api/projects/${SOME_ID}/send`], ['POST', `/api/projects/${SOME_ID}/stop`],

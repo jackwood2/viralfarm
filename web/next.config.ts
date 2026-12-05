@@ -23,6 +23,9 @@ const nextConfig: NextConfig = {
   turbopack: { root: repoRoot },
   outputFileTracingRoot: repoRoot,
   serverExternalPackages: ['pg'],
+  // The database's public CA certificate rides along with every function, so DATABASE_CA_FILE can name it on Vercel,
+  // where there is no folder outside the deployment (deploy/vercel/README.md).
+  outputFileTracingIncludes: { '/**': ['../deploy/vercel/supabase-ca.crt'] },
   poweredByHeader: false,
   reactStrictMode: true,
   productionBrowserSourceMaps: false,
