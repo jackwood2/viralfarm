@@ -1,0 +1,15 @@
+# Build context for deploy/fly/Dockerfile (context = the repository root): only what the image needs.
+# Everything else, .env above all, never leaves this machine.
+*
+!package.json
+!package-lock.json
+!tsconfig.json
+!lib
+!tools
+!engine
+!worker
+!tests/helpers
+!deploy/fly/certs/supabase-ca.crt
+**/node_modules
+**/*.partial.mp4
+**/.env*

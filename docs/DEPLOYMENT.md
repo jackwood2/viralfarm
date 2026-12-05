@@ -1,141 +1,175 @@
-# DEPLOYMENT — the path from this repo to a live service
+# DEPLOYMENT: what runs where, and how to change it
 
-Authoritative over nothing; `REQUIREMENTS.md` wins. This file says where each part runs, how code
-gets there, and how far along that path the repo is. Update it whenever a part is built or a
-hosting choice is made.
+Authoritative over nothing: `docs/REQUIREMENTS.md` wins, decisions are in `docs/DECISIONS-PENDING.md`, and who holds
+which part is in `docs/COORDINATION.md`. This page is the map; the detailed steps live in each part's own README, linked
+below. Setting NAMES only: no value of a secret belongs in this file, a commit, a pull request or a chat.
 
-## The parts and where each runs
+Last checked: 2026-12-05, by Jack's session, from outside (curl, the Vercel and Fly command lines). Re-check before
+trusting a line marked with a date.
 
-| Part | What it is | Where it runs | Requirement | State on the side branch |
+## The parts
+
+| Part | What it is | Runs on | Where to read more | State (2026-12-05) |
 |---|---|---|---|---|
-| Web app | Next.js: the pages the creator sees, and the API routes (the control plane: accounts, channels, the ledger, jobs) | Vercel, at a public HTTPS URL | `REQ-TECH-07`, `09` | not built |
-| Database and sign-in | Postgres (all app data, the ledger, reservations, the job table, heartbeats) and magic-link Auth | Supabase | `REQ-TECH-10` | SQL in `supabase/migrations/`, tested on plain Postgres 17 and under both of Supabase's default-grant sets; **never applied to a real Supabase project** |
-| Video storage | Rendered videos and each job's saved stage files, readable only by their owner | Supabase Storage | `REQ-TECH-11` | a storage interface with a local-folder implementation (`lib/pipeline/`); no Supabase implementation |
-| Workers | A long-running process that claims job stages and drives one sandboxed container per job | **Modal** first, AWS EKS later (`docs/DECISIONS-PENDING.md` 63) | `REQ-TECH-12`, `13`, `58` | the worker image builds and runs locally; `lib/host/` has the interface and a hardened local Docker host; **Modal chosen as the first host (2026-12-04), its adapter not yet written** |
-| Scheduler | One long-running process running lease expiry, the stuck-job sweep and alert delivery, each with a heartbeat | Beside the workers (Vercel has no always-on process) | `REQ-TECH-64` | built in `lib/ops/`; not deployed |
-| Outside services | The model (agent, timeline, captions), text to speech, Stripe, the posting provider, the alert address | Theirs; we hold keys | `REQ-TECH-01`–`03`, `06`, `14`, `63` | stand-ins only; no real model runner, no voice provider, no Stripe, no posting |
+| Web app | Next.js in `web/`: the pages, the API routes, the Stripe receiver, the sign-in callback | Vercel, project `clipwell` on Jack's team, region `iad1` | `deploy/vercel/README.md` (on `jalliet/vercel-deploy`), `web/README.md` | Live at **https://clipwell.art** (`www` redirects to it, 308). Health 200. Several product settings not yet set (below) |
+| Worker | `tools/worker/run-worker.ts`: takes projects from the queue, runs the agent, holds the Anthropic billing proxy (127.0.0.1 only) and the screening service | Fly.io app `viralfarm-worker`, region `iad`, 1 machine, 2 GB | `deploy/fly/README.md`, `tools/worker/README.md` | Up in **`--dry`** (scripted model, stand-in voice and renderer). Real mode only when Yesh says so |
+| Scheduler | `tools/ops/run-scheduler.ts`: periodic tasks, the program watch, alert delivery | Fly.io app `viralfarm-scheduler`, region `iad`, 1 machine, 512 MB | `deploy/fly/README.md`, `tools/ops/README.md` | Up |
+| Job containers | The agent's commands and the render, one container per job | Modal (`JOB_HOST=modal`) | `lib/host/README.md`, `docs/handover/modal-adapter.md` | Images built from commit `d13b980`; used only in real mode |
+| Database and sign-in | Postgres, Auth (email and password; Google being set up by Yesh) | Supabase, AWS `us-east-1` | `docs/handover/supabase-first-apply.md`, `docs/setup/database-certificate.md` | Migrations applied; only the shared branch's owner applies new ones |
+| Project files | Uploads, renders, the agent's working files | Supabase Storage, private bucket `project-files` (`PROJECT_STORE=supabase`) | `tools/storage`, `docs/handover/supabase-storage.md` | In use by the web app and the worker |
+| Email sending | Sign-up confirmation and password reset | Resend, domain `clipwell.art`, sender `noreply@clipwell.art`, through Supabase's custom SMTP | `docs/evidence/email-sending.md` | Working: emails arrive, links work (Jack's test, 2026-12-05) |
+| Payments | Stripe's hosted pages, **test mode only** | Stripe | `docs/handover/payments.md`, `tools/payments/` | Key set on Vercel; the notice endpoint not yet registered (Yesh) |
+| Domain | `clipwell.art` | DNS on Netlify (NS1 name servers) | this page, "Domain and DNS" | Points at Vercel; Resend's records in place; no mail receiving (no MX, decision 131) |
 
-The web app never renders a video (`HANDOFF.md`, traps). It writes a job row; a worker picks the
-job up. A worker holds no database password and no provider key beyond what its job needs
-(`REQ-TECH-13`).
+Why this split: decision 118 (the three always-on programs not on Vercel, which has no always-on process; the web app
+on Vercel), decision 123 (the agent runs in our own containers, not Anthropic's Managed Agents).
 
-## How code gets there
+How they reach each other:
 
-1. **Local.** `npm install`, `npm run db:up`, build the worker image (the command is in
-   `worker/README.md`), `npm test`. Everything in this repo runs on one machine with Docker:
-   Postgres in a container, the worker image built and run locally in a hardened container,
-   stand-ins for the model and the voice. **This is the only stage that exists today.** The
-   whole test suite takes many minutes because it renders video; `docs/verification/` says which
-   tests are expected to fail and why.
-2. **Supabase project.** Create the project; apply `supabase/migrations/` to it; turn on
-   magic-link sign-in; create the storage bucket. Keys go into Vercel's and the worker host's
-   secret stores, never into the repo.
-3. **Vercel.** Connect the GitHub repo; each push to `main` builds and deploys the web app. Set
-   the environment variables listed below.
-4. **Worker host: Modal** (chosen 2026-12-04; why, and the later move to EKS, is
-   `docs/DECISIONS-PENDING.md` 63; the facts are `docs/evidence/modal-sandboxes.md`). See
-   "Getting the workers onto Modal" below. The worker process and the scheduler still need
-   somewhere always on (not Vercel; not yet chosen).
-5. **Outside services, one at a time**, each first in its test mode: the model, text to speech,
-   Stripe (test keys, then live for the real charge, `REQ-MON-03`), the posting provider (`A2`).
-6. **Smoke test against the deployed URL** (`REQ-TECH-09`'s test), then one real job end to end.
+- Web app → database: the session pooler (`SUPABASE_DB_URL`), TLS checked against Supabase's root certificate.
+- Web app → worker: only the screening service, `SCREENING_URL=https://viralfarm-worker.fly.dev` (port 443, TLS by Fly),
+  with a shared bearer secret `SCREENING_SECRET`. The billing proxy is never reachable from outside.
+- Worker and scheduler → database: the same pooler, certificate in the image.
+- Worker → Modal, Anthropic, ElevenLabs: their APIs, real mode only.
+- Every program writes a heartbeat to `program_heartbeats`; the web app's `/api/health/system` reads them.
 
-## Getting the workers onto Modal
+## Settings, by where they are set
 
-Nothing here is done yet. In order:
+Values come from Yesh, outside the repository. The full lists, with what each does: `web/.env.example` (web app),
+`deploy/fly/README.md` (worker and scheduler), `lib/host/README.md` (Modal), `web/local.settings.env` (test values for
+the product and limit settings, which have **no default in code on purpose**: a missing one stops the feature that
+needs it with an error).
 
-1. **Account (Yesh).** Sign up at modal.com; a payment method is required. Starter includes $30
-   a month of credits and allows 250 containers and 10 GPUs at once. Create a token and put
-   `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET` in `.env` (never in the repo or a chat). Say what
-   may be spent on measurements.
-2. **A registry for the image.** Modal cannot take a locally built image; it pulls from a
-   registry. Push `worker/`'s image to one (GitHub's or AWS's), private, pinned by digest, and
-   give Modal the registry login as a Modal Secret.
-3. **Measure before building further**, because these decide the design:
-   - does headless Chrome get real GPU rendering on a GPU Sandbox (the flags to try are in the
-     evidence file, section 4)? Modal documents nothing about this;
-   - software render speed per frame at 4, 8 and 16 cores;
-   - start time for the 2.5 GB image, first pull and after.
-4. **The adapter.** A Modal implementation of `lib/host`'s interface using the npm package
-   `modal` (needs Node 22 or later): `blockNetwork` on, hard CPU and memory limits, a lifetime
-   limit, files in and out as an archive read through our own checked reader. What Modal cannot
-   give and we must handle or accept: it always runs as root (drop privileges inside the
-   container, untested), no process limit, a fixed disk quota.
-5. **Run the host's requirement tests against it** (`REQ-TECH-41`–`43`), then one job end to end.
-6. **Decide the render's shape from the measurements:** one GPU container, or the render split
-   across many CPU containers and joined (already built). The render stage alone could run as a
-   Modal Function at a third of the Sandbox price; that needs a small Python piece.
-7. **Later, at volume: AWS EKS.** A Kubernetes adapter behind the same interface, with our own
-   isolation layer for agent-written code. Not started; not needed to launch.
+**Vercel, Production** (`vercel env ls production` lists the names):
 
-## What must be running for no job to get stuck
+| Set (2026-12-05) | Not set yet |
+|---|---|
+| `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_DB_URL`, `DATABASE_CA_FILE`, `APP_ORIGIN`, `PROJECT_STORE`, `PROJECT_STORE_BUCKET`, `SCREENING_URL`, `SCREENING_SECRET`, `STRIPE_SECRET_KEY`, `RESEND_API_KEY` | `STRIPE_WEBHOOK_SECRET`; the plan settings (`STRIPE_PLAN_PRICE_ID`, `PLAN_PRICE_CENTS`, `PLAN_CURRENCY`, `CREDIT_PACKS`, `PLANS`, `PLAN_END_KEEP_CREDITS`); the credit and limit settings (`CREDIT_COVERS_USD_MICROS` and the rest in `deploy/vercel/README.md`); `WEB_DB_POOL_MAX` |
 
-From the Verifiers' reports (`docs/verification/`). All of it is built as functions; none is
-deployed.
+Three that are easy to get wrong:
 
-1. **Workers** calling `claimNextStage` continually, renewing their leases, passing each
-   stage's worst-case cost, and never passing a clock.
-2. **The scheduler** (`lib/ops`' `runScheduler` with `opsTasks`), one process, with its own database
-   pool of at least 8 (it refuses to start on a smaller one) and outbound HTTPS to the alert address. It runs:
-   - `expireLeases` about every minute (half of `LEASE_SECONDS`): ends dead workers' attempts
-     and wakes jobs waiting for budget;
-   - `sweepStaleJobs` every 1 to 5 minutes: fails stuck jobs and releases what ended jobs
-     still hold. Never the ledger's own `sweepStaleReservations` in its place;
-   - `deliverAlerts` every few seconds.
-3. **Someone reading the alerts**, at the address in `ALERT_WEBHOOK_URL`. Without one, alerts
-   stay undelivered and the health report says so.
-4. `lib/ops`' `health()` looked at, or polled: it flags a scheduler task that has not run
-   within twice its interval, leases that ran out, old reservations, and any stored total that
-   disagrees with the ledger.
+- **`APP_ORIGIN` must be exactly `https://clipwell.art`.** The server refuses any change (a form, a checkout) whose
+  page is not at that address, and builds every emailed link and return address from it. On 2026-12-05 it was still
+  the `vercel.app` address and every action on `clipwell.art` got 403.
+- **`DATABASE_CA_FILE=/var/task/deploy/vercel/supabase-ca.crt`** on Vercel (the certificate travels with the
+  functions); `/app/certs/supabase-ca.crt` in the Fly image. Never `DATABASE_TLS_INSECURE`.
+- **The web app and the worker must hold the same** `SCREENING_SECRET`, `PROJECT_STORE`, `PROJECT_STORE_BUCKET` and
+  product and limit values.
 
-Supabase Cron cannot run these directly (it runs SQL; they are TypeScript). It could call an
-authenticated HTTP endpoint that runs one task, which is not built
-(`docs/evidence/supabase.md`, section 8).
+A changed setting takes effect only on a new build: redeploy after any change (below).
 
-## Environment variables
+**Fly.io**: secrets with `fly secrets set NAME=value --app <app> --stage`; the rest in the tomls' `[env]`
+(`deploy/fly/worker.fly.toml`, `deploy/fly/scheduler.fly.toml`).
 
-Filled in as parts are built. None may be committed; `.env` is ignored by git.
+**Supabase dashboard** (no setting in the repository; written here so it is not lost):
 
-| Variable | Used by | What |
+- Authentication → URL Configuration: Site URL `https://clipwell.art`; Redirect URLs include `https://clipwell.art/**`.
+- Authentication → Emails → SMTP: Resend, sender `noreply@clipwell.art`, name `Clipwell`.
+- Authentication → Emails → Templates: "Confirm signup" and "Reset password" link to
+  `{{ .SiteURL }}/auth/callback?token_hash={{ .TokenHash }}&type=email` (or `type=recovery`), not Supabase's default
+  link. Why: the link's address matches the sender's domain (the reset email had landed in spam), and it works when
+  opened in another browser than the one that asked.
+- Authentication → Rate Limits: emails, 50 an hour (keep it under Resend's plan limit).
+
+**Stripe dashboard** (test mode today). The receiver grants credits only when a payment is exactly `PLAN_PRICE_CENTS`
+in `PLAN_CURRENCY` (a pack likewise); anything else is recorded and grants nothing. So the dashboard must allow, in the
+customer portal and on the payment pages: **no quantity change, no plan switch, no promotion codes, no tax**, or a
+creator is charged and granted nothing (`docs/DECISIONS-REVIEW.md`; tax is an open question for an adviser,
+`docs/evidence/tax-on-sales.md`). The notice endpoint and its ten events are listed in `deploy/vercel/README.md`.
+
+## Deploying
+
+**Web app.** Today the production deployment is a one-off upload; which branch goes live, and whether pushes deploy
+automatically, waits on Yesh. Until then:
+
+    vercel whoami                         # signed in as the account that owns the team
+    vercel link --yes --team <team> --project clipwell   # once per checkout; .vercel/ is ignored by git
+    vercel deploy --prod                  # a new production build from this checkout
+    vercel redeploy <deployment url> --target production --scope <team>   # rebuild the same code, e.g. after a setting changes
+
+Pushes to any branch currently start preview builds that fail at the clone step; harmless, but noise until automatic
+deployments are set up.
+
+**Worker and scheduler.** From the repository root, flyctl signed in, the certificate copied to
+`deploy/fly/certs/supabase-ca.crt`:
+
+    deploy/fly/deploy.sh scheduler
+    deploy/fly/deploy.sh worker            # WORKERS=2 from real mode
+    deploy/fly/deploy.sh stop worker       # scale to 0: stops the spending
+
+Stopping: Fly sends SIGTERM and waits `kill_timeout` before killing: **60 s for the worker** (at least
+`WORKER_STOP_GRACE_MS + WORKER_PROXY_CLOSE_GRACE_MS` plus a margin, `tools/worker/README.md`) and 40 s for the scheduler
+(`deploy/fly/*.fly.toml`). Never lower them. Deploy the worker at quiet times until the failure suite (`REQ-TECH-93`)
+shows a deploy charges nothing twice (`docs/DECISIONS-REVIEW.md` R-8).
+
+Switching the worker to real mode is four steps in `deploy/fly/README.md`, and only when Yesh says so (the shared
+database also holds the Orchestrator session's test projects; a live worker would run them and spend money).
+
+**Modal images** are rebuilt whenever `worker/` or `engine/` changes (`tools/modal/build-image.sh`); the new ids go into
+the worker's settings and `docs/COORDINATION.md`.
+
+**Database changes** are new files in `supabase/migrations/`, applied to the real project only by the shared branch's
+owner (`docs/handover/supabase-first-apply.md`).
+
+## Checking it works
+
+From any machine:
+
+    curl -s https://clipwell.art/api/health            # 200 {"ok":true,"build":...}: web server up, database reachable
+    curl -s https://clipwell.art/api/health/system     # 200 only if the scheduler's and a worker's heartbeats are fresh
+    curl -s https://viralfarm-worker.fly.dev/health    # 200 {"ok":true}: the worker's screening service
+    DEPLOY_URL=https://clipwell.art DEPLOY_REQUIRE_HEALTHY=1 npx vitest run tests/req-tech-09.smoke.ts
+
+The smoke test (`REQ-TECH-09`) passed 3 of 3 against `https://clipwell.art` on 2026-12-05; it is on
+`jalliet/vercel-deploy`, and only a Verifier sets its row to passing. Also seen that day: a POST whose Origin is
+`https://clipwell.art` passes the same-origin check (401 "Please sign in"), other origins get 403; `/auth/callback` with a
+bad token lands on `https://clipwell.art/auth/error`.
+
+Fly: `fly logs --app viralfarm-worker --no-tail` (look for `"event":"ready"`, no `refusing to start`) and the same for
+`viralfarm-scheduler` (task outcomes `ok`). The restart check is in `deploy/fly/README.md`.
+
+## Watching it
+
+- **Inside**: the scheduler's watch raises alerts (a program died or is down, clock skew, the model provider failing;
+  `tools/ops/README.md`). They are delivered to `ALERT_WEBHOOK_URL`, which is **not set**: alerts are recorded, nobody
+  is sent them.
+- **Outside**: an uptime monitor on `/api/health` and `/api/health/system`, alerting on two failures in a row, is the
+  only way to learn that the scheduler or the database is down for everyone. **Not set up**: waiting on Yesh for who
+  receives alerts, and where.
+
+## Domain and DNS
+
+`clipwell.art` is at Netlify DNS. Records that matter:
+
+| Name | Points at | For |
 |---|---|---|
-| `DATABASE_URL` | tests, the control plane, workers' control side, the scheduler, migrations | Postgres connection string. Never given to a job's container |
-| `PLAN_MONTHLY_CREDITS`, `FREE_TIER_CREDITS` | the ledger (`REQ-MON-11`) | **no value decided**; cap changes throw until set |
-| `MAX_CONCURRENT_JOBS` | jobs (`REQ-PROD-56`) | **no value decided**; claiming throws until set |
-| `CREDIT_USD_MICROS`, `RESERVATION_MAX_AGE`, `OPERATION_TIMEOUT` | the ledger | 10000 (decided, `REQ-PROD-43`); the other two are placeholders |
-| `LEASE_SECONDS`, `BUDGET_RECHECK_SECONDS` | jobs | placeholders |
-| `AGENT_<STAGE>_MAX_ROUNDS`, `AGENT_<STAGE>_MAX_TOKENS`, `AGENT_MODEL`, `PRICE_*` | the agent's ceilings and prices (`REQ-PROD-48`) | placeholders; prices are from `docs/evidence/provider-prices.md`, not yet spot-checked |
-| `MIN_VIDEO_SECONDS`, `MAX_VIDEO_SECONDS` | timeline validation, the render | 15 and 90, proposed |
-| `ENCODE_QP`, `DRAFT_SCALE`, `DRAFT_FPS`, `SYNC_TOLERANCE_MS`, `PAGE_READY_TIMEOUT`, `FRAME_TIMEOUT` | the render (`worker/config.mjs`) | placeholders; `ENCODE_QP` decides the file size (`docs/DECISIONS-PENDING.md` 32) |
-| `JOB_CPUS`, `JOB_MEMORY_MB`, `JOB_PIDS`, `JOB_*_DISK_MB`, `JOB_SHM_MB`, `JOB_MAX_SECONDS`, `JOB_WORK_FILES`, `JOB_COPY_OUT_MAX_MB`, `JOB_COPY_OUT_MAX_FILE_MB`, `WORKER_IMAGE` | the job container's limits (`lib/host/config.ts`). Each limit can be set for one stage as `JOB_<STAGE>_<NAME>` (for example `JOB_RENDER_CPUS`), which wins over the plain name | placeholders. Measured: the 7-second sample's final render took 488 s and 3.1 GiB on 2 processors, so the render stage needs more than the defaults (`docs/DECISIONS-PENDING.md` 47) |
-| `AUDIO_START`, `DRAFT_MATCH_MAX`, `DRAFT_MATCH_LOCAL_MAX`, `DRAFT_MATCH_FRAMES`, `TIME_CHECK_STRIDE`, `MIN_FRAME_WIDTH` | the render (`worker/config.mjs`) | `AUDIO_START` is decision 42; the rest are placeholders |
-| `ALERT_WEBHOOK_URL` and the intervals in `lib/ops/config.ts` | the scheduler | no address chosen; a webhook address is itself a secret |
-| `ALERT_BLOCKING_ATTEMPTS` | alert delivery | 3, placeholder (`docs/DECISIONS-PENDING.md` 62) |
-| `AGENT_COUNT_MARGIN_PPM`, `AGENT_COUNT_MARGIN_TOKENS` | the agent's cost gate | 20000 (2%) and 0; a guess, not measured (`docs/DECISIONS-PENDING.md` 61) |
-| `ENGINE_BROWSER` | the engine's page opener | `chrome` on a developer machine, `swiftshader` inside the worker image |
-| `MODAL_TOKEN_ID`, `MODAL_TOKEN_SECRET` | the Modal host adapter (not yet written) | from Yesh's Modal account; the image registry's login is stored in Modal as a Secret |
-| An Anthropic API key, a voice provider key, Stripe keys, the posting provider's key, Supabase keys | not read by any code yet | to be named when each part is built |
+| `clipwell.art` | Vercel's addresses (A records) | the web app |
+| `www.clipwell.art` | Vercel (CNAME) | redirects to `clipwell.art` |
+| Resend's DKIM, two SPF CNAMEs on the sending sub-name, DMARC `p=none` | Resend | email sending |
 
-## Before the day: things that take lead time
+No MX record: nothing sent to an `@clipwell.art` address arrives (support messages live in the app, decision 131; how
+to add forwarding later is in `docs/BACKLOG.md`). Moving sending to `auth.clipwell.art`, as Supabase recommends, is a
+later step (decision 130).
 
-From `docs/evidence/supabase.md` (Supabase's own documentation, read 2026-12-04; nothing was tried on a live project):
+## Cost
 
-- **Sign-in email will not reach the customer with Supabase's built-in mail.** It sends only to members of the Supabase project's team (anyone else gets "Email address not authorized") and at most 2 emails an hour for the whole project. **A custom SMTP sender must be set up before the customer can sign in** (`REQ-PROD-38`); it is allowed on the free plan.
-- A magic link works once and expires after 1 hour; a user can ask for one every 60 seconds.
-- Free plan: a project pauses after a week without activity; a stored file can be at most 50 MB; no branches for trying a migration. The first paid plan is from $25 a month.
-- A connection string connects as `postgres`, which bypasses row-level security and owns the tables. So the server's own code is limited by the database's triggers, not by grants; and the choice between the direct connection and the pooler matters for a Vercel function (see the evidence file, section 6).
-- Whether the project has Supabase's old or new default grants must be read from the real project (the documentation and an announcement disagree); the migrations are being changed to be safe under either.
+- Fly.io: about USD 0.54 a day with one worker and the scheduler; about USD 0.96 with two workers. Spending limit
+  USD 10, shared; the running total is in `docs/COORDINATION.md`.
+- Vercel: Jack's Pro plan; nothing paid added.
+- Modal, Anthropic, ElevenLabs: billed by them, real mode only. The ElevenLabs key is a free plan, not for commercial
+  use: real customers need a paid plan first.
+- Supabase: free plan when the project was set up (`docs/handover/supabase-first-apply.md`); its backups cover the
+  database, not stored files, and no restore has been tried (`docs/BACKLOG.md`). Resend: the plan's sending limit
+  bounds Supabase's email rate limit (above).
 
-From `docs/evidence/platform-upload-limits.md` (the platforms' and Ayrshare's own pages, read 2026-12-04 through a summarising tool; open the page before hard-coding a number):
+## What is waiting, and on whom
 
-- **A TikTok post from an unaudited app is private.** TikTok's API lets an unaudited client post only as visible to the poster, for 5 users a day. A public TikTok post on the day needs an audited app of our own, or whatever approval Ayrshare holds (not confirmed either way).
-- **File size, not length, is the limit that binds.** At the encoder's present bitrate a 15-second video is about 34 MB and a 90-second one about 202 MB (our arithmetic). Supabase's free plan stores at most 50 MB a file, and Ayrshare's simple upload route takes 30 MB; its URL route takes far more. So videos must be handed to the posting provider by URL, and either the storage plan or the bitrate has to change (`docs/DECISIONS-PENDING.md` 32, 36).
-- The posting provider pulls the video from a URL, so the private storage must be able to issue a link that is https, ends in `.mp4`, does not redirect, and stays valid for the pull (`REQ-TECH-11`).
-- Instagram needs a professional account; all three platforms have a setting for labelling AI-made content.
-
-## What blocks the next step
-
-- `A4`: Modal chosen; it needs Yesh's account and tokens, then the measurements and the adapter above.
-- `A2`, `A3`: posting provider and Stripe mode, Saturday morning.
-- No Supabase project or Vercel project exists yet; both need an account holder.
-- `PLAN_MONTHLY_CREDITS`, `FREE_TIER_CREDITS`, `MAX_CONCURRENT_JOBS` have no values; they wait
-  on one real job's measured cost (`REQ-MON-11`).
+| What | On |
+|---|---|
+| Stripe notice endpoint `https://clipwell.art/api/stripe/webhook` and `STRIPE_WEBHOOK_SECRET` on Vercel, then a redeploy | Yesh |
+| The product and limit settings on Vercel (test values from `web/local.settings.env`?), the Stripe plan ids, `WEB_DB_POOL_MAX` | Yesh to confirm, Jack to enter |
+| Which branch goes live on Vercel, and automatic deployments (until then the landing page, `REQ-PROD-83`, is not on `clipwell.art`) | Yesh |
+| Who receives alerts; then `ALERT_WEBHOOK_URL` and the outside monitor | Yesh, then Jack |
+| The worker in real mode, two workers, `EXPECTED_PROGRAMS=worker:2,scheduler:1` | Yesh's word, after the verification pass |
+| Google sign-in | Yesh (in progress) |
+| Stripe live, real prices, tax, terms and privacy pages | `docs/BACKLOG.md`, "Before real customers pay real money" |

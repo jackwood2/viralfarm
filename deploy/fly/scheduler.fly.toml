@@ -1,0 +1,38 @@
+# The scheduler on Fly.io (tools/ops/README.md says what a supervisor must do; each line below says which rule it meets).
+# Deploy from the repository root: deploy/fly/deploy.sh scheduler
+# Secrets (names only) and the steps: deploy/fly/README.md.
+
+app = "viralfarm-scheduler"       # Fly app names are global: change it here if taken
+primary_region = "iad"            # Ashburn, Virginia: next to the Supabase database (AWS us-east-1)
+
+# "stop it with SIGTERM and wait at least SCHEDULER_STOP_GRACE_MS (default 30 s) plus a margin: give it 40 s"
+kill_signal = "SIGTERM"
+kill_timeout = 40
+
+[build]
+  dockerfile = "Dockerfile"
+  ignorefile = "Dockerfile.dockerignore"
+
+# One copy is enough ("two copies at once are safe ... one is enough").
+[processes]
+  scheduler = "node --import tsx tools/ops/run-scheduler.ts"
+
+# "restart the scheduler whenever it ends (after 1 to 5 s, without limit)"
+[[restart]]
+  policy = "always"
+  processes = ["scheduler"]
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"
+  processes = ["scheduler"]
+
+[env]
+  PROJECT_STORE = "supabase"      # the project files' sweeps run only where the store is named
+  PROJECT_STORE_BUCKET = "project-files"
+  # web left out: on Vercel it runs as short-lived functions; an outside monitor watches /api/health instead.
+  # worker:2 from the day real mode starts.
+  EXPECTED_PROGRAMS = "worker:1,scheduler:1"
+
+# No public address, as for the worker. The scheduler's own health is seen from outside only through the web app's
+# /api/health/system (tools/ops/README.md, "What only an outside monitor can see").

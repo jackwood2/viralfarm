@@ -1,0 +1,94 @@
+# The worker on Fly.io (tools/worker/README.md says what a supervisor must do; each line below says which rule it meets).
+# Deploy from the repository root: deploy/fly/deploy.sh worker
+# Secrets (names only) and the steps: deploy/fly/README.md.
+
+app = "viralfarm-worker"          # Fly app names are global: change it here if taken
+primary_region = "iad"            # Ashburn, Virginia: next to the Supabase database (AWS us-east-1)
+
+# "stop it with SIGTERM and wait at least WORKER_STOP_GRACE_MS + WORKER_PROXY_CLOSE_GRACE_MS plus a margin: give it 60 s"
+kill_signal = "SIGTERM"
+kill_timeout = 60
+
+[build]
+  dockerfile = "Dockerfile"
+  ignorefile = "Dockerfile.dockerignore"
+
+# One worker per machine, so each has its own WORKER_DATA_DIR ("run one worker per WORKER_DATA_DIR").
+# One machine until real mode, two from the day real mode starts (Orchestrator session's answer 9): deploy.sh.
+# --dry until Yesh confirms real mode against the shared database (Yesh, 2026-12-05): a scripted model, stand-in voice
+# and renderer, spends nothing. To go real, drop --dry here and redeploy.
+[processes]
+  worker = "node --import tsx tools/worker/run-worker.ts --dry"
+
+# "restart the worker whenever it ends (any exit code) ... without limit"
+[[restart]]
+  policy = "always"
+  processes = ["worker"]
+
+# About 230 MB per turn in progress, WORKER_MAX_TURNS of them, plus about 300 MB for the worker itself:
+# (2048 - 300) / 250 = 6, so 4 turns leave room.
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "2gb"
+  processes = ["worker"]
+
+# Settings that are not secret. Everything secret is a Fly secret (README).
+[env]
+  JOB_HOST = "modal"              # job containers run on Modal, so the worker needs no Docker
+  PROJECT_STORE = "supabase"      # each machine's disk is its own: the project files must be in Supabase's storage
+  PROJECT_STORE_BUCKET = "project-files"
+  WORKER_MAX_TURNS = "4"
+  AGENT_MODEL = "claude-sonnet-5-5"   # the model Yesh approved for real videos; in --dry any value passes
+  SCREEN_MODEL = "claude-haiku-5-5"
+  SCREENING_HOST = "0.0.0.0"      # the screening listener only; the billing proxy stays on 127.0.0.1 whatever is set
+  SCREENING_PORT = "4790"
+  # Product and limit settings with no default in code, the same values as web/local.settings.env (test values; the web
+  # app on Vercel must use the same ones). For Yesh to confirm before real mode.
+  PROJECT_LEASE_MS = "60000"
+  MEDIA_LINK_SECONDS = "300"
+  REFERENCE_MAX_PIXELS = "1000000"
+  REFERENCE_MAX_COUNT = "5"
+  CODE_MAX_FILES = "50"
+  CODE_MAX_FILE_BYTES = "262144"
+  CODE_MAX_TOTAL_BYTES = "1048576"
+  VOICE_MAX_FILES = "8"
+  VOICE_MAX_FILE_BYTES = "20000000"
+  VIDEO_MAX_BYTES = "200000000"
+  LOW_CREDITS_THRESHOLD = "20"
+  AGENT_MAX_TURNS = "40"
+  CREDIT_COVERS_USD_MICROS = "500"
+  CREDITS_PER_USD = "1000"
+  PLAN_MONTHLY_CREDITS = "20000"
+  FREE_TIER_CREDITS = "0"
+  ROLLOVER_CAP_CREDITS = "5000"
+  BOUGHT_CREDITS_MONTHS = "12"
+  VOICE_RETRIES = "2"
+  VOICE_MAX_CHARACTERS = "1000"
+
+# The screening service, for the web app on Vercel (SCREENING_URL=https://viralfarm-worker.fly.dev): port 443 only, TLS
+# by Fly, forwarded to SCREENING_PORT. No port 80, nothing else exposed. Every /screen request needs the bearer
+# SCREENING_SECRET. The billing proxy is never exposed (127.0.0.1, its own port).
+# SCREENING_HOST (tools/worker/README.md) binds the screening listener only; every other listener stays on 127.0.0.1.
+# Its own limits (body size, rate, timeouts) keep their defaults. Behind Fly's proxy every request comes from the
+# proxy's address, so SCREENING_RATE_PER_SOURCE_PER_MINUTE (120) acts as a limit on all traffic through it.
+[[services]]
+  internal_port = 4790
+  protocol = "tcp"
+  processes = ["worker"]
+  auto_stop_machines = "off"      # a worker takes work from the queue, not from requests: never stopped for idleness
+  auto_start_machines = false
+  min_machines_running = 1
+
+  [[services.ports]]
+    port = 443
+    handlers = ["tls", "http"]
+
+  # Fly asks the worker's /health (answered before the bearer; 200 only when ready) and stops routing to a machine that
+  # is not ready. Restarts stay with the restart policy above.
+  [[services.http_checks]]
+    interval = "15s"
+    timeout = "5s"
+    grace_period = "30s"
+    method = "get"
+    path = "/health"
+    protocol = "http"

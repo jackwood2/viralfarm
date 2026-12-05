@@ -17,7 +17,7 @@ session; anyone may add a line. Last updated 2026-12-05.
 - ~~Sign-up and password emails proven with a real inbox~~ DONE 2026-12-05 with an address
   outside the Supabase team: the sign-up email arrived in the main inbox, shown as "Clipwell",
   and its link confirmed the account; the password-reset email arrived but **in spam**.
-- **The password-reset email lands in spam (Gmail), and both links end on `localhost`.** The
+- ~~**The password-reset email lands in spam (Gmail), and both links end on `localhost`.**~~ DONE 2026-12-05 (Jack): Site URL and redirects on `https://clipwell.art`, both templates link to `clipwell.art/auth/callback` with the token hash, short wording; Jack's test after the change: emails arrive and links work. Was: The
   domain's records are in place (checked 2026-12-05: DKIM, SPF on the sending sub-name, DMARC
   `p=none`), so it is not a missing record. To do: (1) Supabase's Site URL and Redirect URLs set
   to the public address (the Vercel task); (2) the email templates changed so the link goes to
@@ -105,7 +105,7 @@ session; anyone may add a line. Last updated 2026-12-05.
 - Rename "gateway" to "Anthropic billing proxy" in the code.
 - Upgrade the test runner (vitest 5: six audit warnings, all from it).
 - Google sign-in (`docs/setup/google-sign-in.md`).
-- `docs/DEPLOYMENT.md` brought up to date.
+- ~~`docs/DEPLOYMENT.md` brought up to date.~~ DONE 2026-12-05 (Jack, pull request #1).
 
 ## Noticed, small
 
