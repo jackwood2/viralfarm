@@ -1,7 +1,8 @@
 // The scheduler process (REQ-TECH-64; the fourth credits/gateway report's RISK "no process starts the scheduler"):
-// runs lib/ops' scheduler with its three tasks (opsTasks: expire_leases, sweep_stale_jobs, deliver_alerts) and the
-// credit balance's three (creditsTasks: charge_pending_model_calls, expire_due_purchases, raise_open_model_calls)
-// against the database at DATABASE_URL, until SIGTERM or SIGINT.
+// runs lib/ops' scheduler with its three tasks (opsTasks: expire_leases, sweep_stale_jobs, deliver_alerts), the
+// credit balance's three (creditsTasks: charge_pending_model_calls, expire_due_purchases, raise_open_model_calls) and,
+// with PROJECT_STORE_DIR set, the project files' two (projectsTasks) against the database at DATABASE_URL, until
+// SIGTERM or SIGINT.
 //
 //   DATABASE_URL=postgres://... node --import tsx tools/ops/run-scheduler.ts
 //
@@ -9,8 +10,11 @@
 // intervals, ALERT_WEBHOOK_URL, ...), lib/jobs' and lib/ledger's, and lib/credits' (CREDIT_COVERS_USD_MICROS,
 // CREDITS_PER_USD, BOUGHT_CREDITS_MONTHS, OPEN_MODEL_CALL_ALERT_MINUTES: read by each run, so a credits task whose
 // settings are missing fails each run, with its heartbeat saying why, and the other tasks go on);
-// SCHEDULER_POLL_MS (default 1000: how often due tasks are looked for); SCHEDULER_STOP_GRACE_MS (default 30000: how
-// long runs in progress may take to finish after SIGTERM before the process exits 1 anyway).
+// PROJECT_STORE_DIR (optional: the projects' local-folder store; when set, lib/projects' two sweeps run too:
+// projectsTasks, sweep_project_strays and purge_deleted_project_files, at SWEEP_PROJECT_STRAYS_INTERVAL_SECONDS and
+// PURGE_DELETED_PROJECT_FILES_INTERVAL_SECONDS); SCHEDULER_POLL_MS (default 1000: how often due tasks are looked
+// for); SCHEDULER_STOP_GRACE_MS (default 30000: how long runs in progress may take to finish after SIGTERM before the
+// process exits 1 anyway).
 //
 // Output: one JSON line per event on standard output: started, each task's result (task, outcome ok/error/timeout/
 // busy/heartbeat_failed, its counts, its error's name and message with any credential dropped), stopped. Every run
@@ -19,7 +23,8 @@
 // Two copies at once are safe: each task runs under a per-task advisory lock (lib/ops/scheduler.ts), so a task due in
 // both runs in one, and the other logs it `busy`. Each copy needs its own pool of poolNeeded(tasks) connections.
 import pg from 'pg';
-import { createLogger, createScheduler, creditsTasks, errorText, opsTasks, poolNeeded, realClock, type RunOutcome, type ScheduledTask } from '../../lib/ops';
+import { createLogger, createScheduler, creditsTasks, errorText, opsTasks, poolNeeded, projectsTasks, realClock, type RunOutcome, type ScheduledTask } from '../../lib/ops';
+import { LocalDirProjectStore } from '../../lib/projects';
 
 function whole(name: string, d: number): number {
   const raw = process.env[name];
@@ -52,7 +57,11 @@ async function main(): Promise<number> {
   const logger = createLogger({ component: 'scheduler' });
   // The pool's size from the tasks' own needs (the scheduler refuses a smaller one): the task lists are built once
   // without a pool only to count, then for real.
-  const build = (db: pg.Pool): ScheduledTask[] => [...opsTasks(db, { log: logger.log }), ...creditsTasks(db)];
+  // The project files' sweeps need the projects' store: run only where PROJECT_STORE_DIR names it (the local-folder
+  // store; Supabase Storage is not built). Without it the six tasks above run alone.
+  const storeDir = process.env.PROJECT_STORE_DIR?.trim();
+  const store = storeDir ? new LocalDirProjectStore(storeDir) : null;
+  const build = (db: pg.Pool): ScheduledTask[] => [...opsTasks(db, { log: logger.log }), ...creditsTasks(db), ...(store ? projectsTasks(db, store) : [])];
   const pool = new pg.Pool({ connectionString: url, max: poolNeeded(build({} as pg.Pool)) });
   pool.on('error', (e) => line({ level: 'error', message: 'idle database connection failed', error: errorText(e) }));
   const ac = new AbortController();

@@ -10,8 +10,14 @@
 /** The block's tag name. The instructions (lib/runner/instructions.md) name it. */
 export const CREATOR_TAG = 'creator_input';
 
-/** A tag-shaped run: `<`, an optional `/`, a name, anything but brackets, `>` (spaces allowed around the name). */
-const TAG_SHAPED = /<\s*\/?\s*[A-Za-z][\w:.-]*[^<>]*>/g;
+/**
+ * A tag-shaped run: `<`, an optional `/`, a letter, anything but brackets, `>` (spaces allowed before and after the
+ * `/`). The same strings as the earlier `<\s*\/?\s*[A-Za-z][\w:.-]*[^<>]*>` (a name's characters are already in
+ * `[^<>]`, and `\s*\/?\s*` is `\s*(?:\/\s*)?`), but with no two adjacent runs that can trade characters, so it does
+ * not backtrack: each `<` is scanned at most to the next `<` or `>`, linear in the text's length (F-REDOS of
+ * docs/verification/fix-rounds-2026-12-04.md: the earlier one took seconds on 65,000 characters).
+ */
+const TAG_SHAPED = /<\s*(?:\/\s*)?[A-Za-z][^<>]*>/g;
 
 /** The creator's text with every tag-shaped run neutralised (‹ › for < >). Plain "a < b" is left as written. */
 export function escapeCreatorText(s: string): string {

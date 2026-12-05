@@ -49,7 +49,9 @@ At a balance of zero or below, nothing is screened or queued and only `add_credi
   `.runOnce()`, `.loop({signal, idleMs})` (`creatorId`: claim only that creator's projects, for a host serving
   one customer); `purgeDeleted(pool, store)` (a sweep for replaced files whose removal failed);
   `sweepStrays(pool, store)` (for projects no worker holds: a video left under its temporary key is removed,
-  or moved to its key if it was recorded; a video or kept final no row records is removed).
+  or moved to its key if it was recorded; a video or kept final no row records is removed; returns `{removed, moved,
+  skipped, failed}`). Both are scheduled by lib/ops' `projectsTasks(pool, store)` (`sweep_project_strays`,
+  `purge_deleted_project_files`), run by `tools/ops/run-scheduler.ts` when `PROJECT_STORE_DIR` is set.
 - Reading back, each checking the project is the creator's (`not_found` otherwise), never showing cost or an
   internal reason (`read.ts`): `listProjects(db, {creatorId})`; `conversation(db, {projectId, creatorId})`
   (what was sent, how screening answered, what came back, which turn's video is still kept);
@@ -120,9 +122,17 @@ file costs nothing in a new version.
 A final the render tool reported (at `renders/final.mp4`, hashing to what it reported) is copied out at the next
 save point as a `project_files` row of kind `final_render` (`projects/<id>/renders/<fileId>.mp4`), with the code
 version saved at that point. One is kept per project (a unique index). It is:
+- **kept only for the film it was rendered from** (P5-2 of docs/verification/fix-rounds-2026-12-04.md): when the render
+  tool reports the final, the worker notes the film (code and voice, as a save would copy them out); a save keeps the
+  final only if its own film is that one, under that save's code version. A final whose own save point failed is kept
+  at the next save only if the film has not changed since (otherwise it is not kept: it could not be delivered);
 - **restored** at the next turn's start into `renders/final.mp4`, and named to the runner in
   `RunTurnInput.restoredFinal`, only if the film is still that code version; the agent may deliver it without
   rendering (and paying) again, after a pause for credits or a crash;
+- **dropped and raised** if it cannot be restored (P5-1): its object missing or unreadable, or its bytes not its
+  recorded hash. The row is marked deleted under the claim, the object removed, one `kept_final_lost` alert raised
+  (projectId, creatorId, turnId, fileId, codeVersion, why), and the turn goes on without it (the agent renders again).
+  A failure to drop it (the database away) is logged and the turn still goes on; only a lost lease stops it;
 - **dropped** (marked deleted and removed from storage) when it is delivered (the delivered video is a `video`
   row: REQ-PROD-69 "only the latest video is kept" holds for the delivered video), when a newer final replaces
   it, or at the first save whose code version differs from its own (the film changed: it could no longer be
@@ -134,6 +144,13 @@ At the stop, the video is put under a temporary key (`projects/<id>/video/incomi
 under the claim with its final key, then moved there (`ProjectStore.move`). A worker that lost the project
 removes its temporary object; a worker that died leaves one behind, which `sweepStrays` removes (or moves, if it
 was recorded). Between the record and the move (milliseconds), a reader of the video finds no object.
+
+`sweepStrays` is safe beside live workers (P5-3): it lists a free project's objects, then holds the project's row
+(`for update`) and acts only if the project is still free with the fence it first read. Every claim raises the fence,
+and recording a video or a final needs the row and an unexpired lease, so a worker that claimed the project after the
+sweep looked makes the sweep skip it (`skipped`), and none can claim or record it while the sweep acts. An object it
+cannot act on is reported in `failed`; the sweep goes on (the scheduled task then fails its run, so the heartbeat says
+so). A recorded video the worker moved meanwhile is left where it is.
 
 ## Settings (no defaults; tests state their own)
 
@@ -175,9 +192,9 @@ was recorded). Between the record and the move (milliseconds), a reader of the v
   worker DIES (a dead worker's still-running container could make calls; that is `lib/runner`/`lib/host`'s).
   A worker that LOSES its lease aborts the turn's signal at once, and lib/runner ends the run credential in its
   abort handler.
-- A final rendered while the film was being written in parallel (two tool calls at once) is recorded with the
-  code version saved after the render; lib/runner's `finalWriteSeq` refuses it within the turn, but a restored
-  one is judged by the code version only.
+- A final rendered while the film was being written in parallel (two tool calls at once) is judged by the film as it
+  was when the render tool reported it (after the render), not as it was when the render started; lib/runner's
+  `finalWriteSeq` refuses it within the turn, but a restored one is judged by the code version only.
 - Supabase Storage; signed URLs for the creator to fetch the video (`latestVideo.storageKey` only).
 - Deleting a reference or a project; retention of the conversation record (it grows for ever).
 - A sweep that reports a crashed turn when no worker claims anything: a crash is found when the next
@@ -185,7 +202,8 @@ was recorded). Between the record and the move (milliseconds), a reader of the v
   soon as any worker is running.
 - Content-addressed objects written before a refused (fenced) save are left in storage unrecorded (a kept
   final put before a refused save is removed).
-- `sweepStrays` and `purgeDeleted` are functions; nothing schedules them yet.
+- `sweepStrays` and `purgeDeleted` are scheduled only where the scheduler is given the store (`PROJECT_STORE_DIR`, the
+  local-folder store): Supabase Storage is not built.
 - `claim` reads the record through a second pool connection while it holds the project's row: the pool needs
   at least two connections per concurrent claim.
 - Frames for marks beyond the video's end fail the turn's preparation (the turn fails, ours).

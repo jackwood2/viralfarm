@@ -9,6 +9,7 @@ export {
   charge,
   chargeUpfront,
   returnCharge,
+  swapVoiceCharge,
   grantPlanCredits,
   purchaseCredits,
   refund,
@@ -28,6 +29,7 @@ export {
   type ChargeInput,
   type UpfrontInput,
   type UpfrontResult,
+  type SwapResult,
   type PurchaseResult,
   type RolloverResult,
 } from './credits';

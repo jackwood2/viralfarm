@@ -54,11 +54,16 @@ only when it is KNOWN the attempt was not billed.
   the voice was billed but cannot be used.
 - **Reconciled to the bill.** When the answer carries `character-cost`, the creator is charged exactly
   `character-cost` × `VOICE_USD_MICROS_PER_CHARACTER`:
-  - less than charged: the billed price is charged (`chargeUpfront`), then the first charge returned. If
-    that charge is refused (the balance), the first charge is kept and alert `voice_overcharged` says the
-    difference for the team to refund;
-  - more than charged: the remainder is taken (`chargeUpfront`, key `voice_remainder:<entry>`). If that is
-    refused, alert `voice_cost_not_covered`;
+  - less than charged: the billed price is charged, then the first charge returned, **in one transaction**
+    (lib/credits `swapVoiceCharge`: both or neither, so a process that dies in the middle never leaves both;
+    V5-1 of docs/verification/fix-rounds-2026-12-04.md). If the billed charge is refused (the balance, with
+    the first still held), the first charge is kept and alert `voice_overcharged` says the difference for the
+    team to refund;
+  - more than charged: the same swap; if the balance does not cover the billed price with the first charge
+    held, the remainder alone is taken (`chargeUpfront`, key `voice_remainder:<entry>`). If that is refused,
+    alert `voice_cost_not_covered`;
+  - the swap fails (the database): nothing changed, the first charge stands, and `voice_overcharged` or
+    `voice_cost_not_covered` is raised with the error; the audio is still delivered;
   - no header: the code-point price stands.
 - **A charge that cannot be returned** (the database is down) is logged `voice.return_failed`, alerted as
   `voice_charge_not_returned`, and reported as still taken.

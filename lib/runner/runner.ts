@@ -89,6 +89,8 @@ class Inbox implements AsyncIterable<SDKUserMessage> {
 }
 
 type Result = Extract<SDKMessage, { type: 'result' }> & { api_error_status?: number | null; result?: string };
+/** The SDK's result message as the runner reads it (with the CLI's api_error_status). */
+export type TurnResultMessage = Result;
 
 /** The CLI's working folder (R3): the file system's root, which says nothing about the host's layout. */
 const AGENT_CWD = path.parse(os.tmpdir()).root;
@@ -243,7 +245,10 @@ export function createSdkRunner(o: SdkRunnerOptions): Runner {
       } finally {
         inbox.close();
       }
-      const outcome = decide();
+      const outcome = decideTurnOutcome({
+        aborted: ac.signal.aborted, outcome: state.outcome, creditRefused: state.creditRefused, lastResult, threw, recordMissing,
+        resuming: !!input.sessionId, sawAssistant, maxTurns: cfg.maxTurns, stderrTail,
+      });
       log({ level: outcome.kind === 'failed' ? 'warn' : 'info', event: `turn.${outcome.kind}`, detail: outcome.kind === 'failed' ? outcome.reason : undefined, ...tag });
       return { sessionId, outcome, savePoints: state.savePoints };
     } catch (e) {
@@ -255,31 +260,58 @@ export function createSdkRunner(o: SdkRunnerOptions): Runner {
       o.gateway.endRun(token);
       fs.rmSync(scratch, { recursive: true, force: true });
     }
-
-    function decide(): TurnOutcome {
-      if (ac.signal.aborted) return { kind: 'failed', reason: 'aborted', ours: true };
-      if (state.outcome) return state.outcome;
-      if (isCreditResult(lastResult) || (threw !== null && isCreditRefusal(threw) && !lastResult)) return { kind: 'out_of_credits' };
-      if (state.creditRefused && !(lastResult?.is_error)) return { kind: 'out_of_credits' };
-      if (recordMissing && input.sessionId) return { kind: 'resume_failed', reason: 'session_not_found: the conversation\'s record could not be loaded' };
-      // R1 (REQ-TECH-75): the record loaded but the CLI could not use it (entries not in its format, after a CLI upgrade
-      // say): it ends the run with an execution error ("No conversation found with session ID") before any model
-      // request. Not a failure of the work: the host starts a new conversation with a recap. Only when resuming, only
-      // when nothing reached the model, and never for an API error (those carry a status).
-      if (input.sessionId && !sawAssistant) {
-        const errText = lastResult ? resultText(lastResult) : threw ?? '';
-        const unreadable = /no conversation found/i.test(errText)
-          || (lastResult?.is_error === true && lastResult.subtype === 'error_during_execution' && !lastResult.api_error_status);
-        if (unreadable) return { kind: 'resume_failed', reason: `session_unreadable: ${errText || 'the CLI could not resume the stored record'}`.slice(0, 500) };
-      }
-      if (lastResult?.subtype === 'error_max_turns') return { kind: 'failed', reason: `max_turns: the agent took ${cfg.maxTurns} model round trips without ending the turn`, ours: true };
-      if (lastResult?.is_error) {
-        const status = lastResult.api_error_status;
-        const text = resultText(lastResult);
-        return { kind: 'failed', reason: `${status ? `api_error ${status}` : lastResult.subtype}: ${text}`.slice(0, 500), ours: true };
-      }
-      if (!lastResult) return { kind: 'failed', reason: `sdk: ${threw ?? 'the run ended with no result'}${stderrTail.length ? ` (${stderrTail.join(' ').slice(-300)})` : ''}`, ours: true };
-      return { kind: 'failed', reason: 'no_ending: the agent stopped without asking, showing or delivering, after being prompted once', ours: true };
-    }
   }
+}
+
+/** How a run ended, as decideTurnOutcome reads it. */
+export interface TurnEnd {
+  /** The turn's signal aborted (the lease lost, or the turn stopped). */
+  aborted: boolean;
+  /** What a turn-ending tool recorded, if one was called. */
+  outcome: TurnOutcome | null;
+  /** A tool was refused for lack of credits during the turn. */
+  creditRefused: boolean;
+  /** The SDK's last result message, if any. */
+  lastResult: TurnResultMessage | null;
+  /** What the SDK's iterator threw, if it did. */
+  threw: string | null;
+  /** The record store had no record for the session being resumed (load returned nothing, or threw). */
+  recordMissing: boolean;
+  /** The turn resumed a stored conversation (it was given a sessionId). */
+  resuming: boolean;
+  /** The SDK reported an assistant message: the conversation reached the model. */
+  sawAssistant: boolean;
+  maxTurns: number;
+  stderrTail: string[];
+}
+
+/**
+ * The turn's outcome once the SDK run has ended (README "Outcomes"). A pure function of how the run ended, so each rule
+ * (R1's two detection rules and its status guard among them) is tested on its own (tests/runner-fix5.spec.ts).
+ */
+export function decideTurnOutcome(end: TurnEnd): TurnOutcome {
+  const { lastResult, threw, stderrTail } = end;
+  if (end.aborted) return { kind: 'failed', reason: 'aborted', ours: true };
+  if (end.outcome) return end.outcome;
+  if (isCreditResult(lastResult) || (threw !== null && isCreditRefusal(threw) && !lastResult)) return { kind: 'out_of_credits' };
+  if (end.creditRefused && !(lastResult?.is_error)) return { kind: 'out_of_credits' };
+  if (end.recordMissing && end.resuming) return { kind: 'resume_failed', reason: 'session_not_found: the conversation\'s record could not be loaded' };
+  // R1 (REQ-TECH-75): the record loaded but the CLI could not use it (entries not in its format, after a CLI upgrade
+  // say): it ends the run with an execution error ("No conversation found with session ID") before any model
+  // request. Not a failure of the work: the host starts a new conversation with a recap. Only when resuming, only
+  // when nothing reached the model, and never for an API error (those carry a status).
+  if (end.resuming && !end.sawAssistant) {
+    const errText = lastResult ? resultText(lastResult) : threw ?? '';
+    const unreadable = /no conversation found/i.test(errText)
+      || (lastResult?.is_error === true && lastResult.subtype === 'error_during_execution' && !lastResult.api_error_status);
+    if (unreadable) return { kind: 'resume_failed', reason: `session_unreadable: ${errText || 'the CLI could not resume the stored record'}`.slice(0, 500) };
+  }
+  if (lastResult?.subtype === 'error_max_turns') return { kind: 'failed', reason: `max_turns: the agent took ${end.maxTurns} model round trips without ending the turn`, ours: true };
+  if (lastResult?.is_error) {
+    const status = lastResult.api_error_status;
+    const text = resultText(lastResult);
+    return { kind: 'failed', reason: `${status ? `api_error ${status}` : lastResult.subtype}: ${text}`.slice(0, 500), ours: true };
+  }
+  if (!lastResult) return { kind: 'failed', reason: `sdk: ${threw ?? 'the run ended with no result'}${stderrTail.length ? ` (${stderrTail.join(' ').slice(-300)})` : ''}`, ours: true };
+  return { kind: 'failed', reason: 'no_ending: the agent stopped without asking, showing or delivering, after being prompted once', ours: true };
 }

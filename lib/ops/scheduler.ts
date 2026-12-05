@@ -25,8 +25,9 @@ import { findSecret } from '../host/secrets';
 import { expireLeases, sweepStaleJobs, loadJobsConfig, type JobsConfig } from '../jobs';
 import { loadLedgerConfig, type LedgerConfig } from '../ledger';
 import { chargePendingModelCalls, expireDuePurchases, raiseOpenModelCalls, type Env as CreditsEnv } from '../credits';
+import { purgeDeleted, sweepStrays, type ProjectStore } from '../projects';
 import { deliverAlerts } from './alerts';
-import { loadCreditsTaskConfig, loadOpsConfig, type CreditsTaskConfig, type OpsConfig } from './config';
+import { loadCreditsTaskConfig, loadOpsConfig, loadProjectsTaskConfig, type CreditsTaskConfig, type OpsConfig, type ProjectsTaskConfig } from './config';
 import type { Log } from './log';
 
 export type TaskSummary = Record<string, number | boolean>;
@@ -351,6 +352,38 @@ export function creditsTasks(db: pg.Pool, options: { config?: CreditsTaskConfig;
       name: 'raise_open_model_calls',
       intervalSeconds: intervals.raise_open_model_calls,
       run: async () => ({ raised: (await raiseOpenModelCalls(db, { env })).length }),
+    },
+  ];
+}
+
+/**
+ * The project files' sweeps (P5-3 of docs/verification/fix-rounds-2026-12-04.md: nothing scheduled them), to run beside
+ * the others where the scheduler can reach the projects' store: `[...opsTasks(pool), ...creditsTasks(pool),
+ * ...projectsTasks(pool, store)]`. Both are safe beside live workers and a second scheduler:
+ *   sweep_project_strays         lib/projects sweepStrays: what a worker that died left (a temporary video removed, or
+ *                                moved if it was recorded; an unrecorded video or kept final removed), each project
+ *                                only while the sweep holds its row and no worker has claimed it since it looked
+ *   purge_deleted_project_files  lib/projects purgeDeleted: objects of files recorded as no longer kept whose removal
+ *                                failed (removing one twice is not an error)
+ * A sweep that could not act on some objects throws after the rest are done, so the heartbeat records it. Each holds
+ * one connection at a time.
+ */
+export function projectsTasks(db: pg.Pool, store: ProjectStore, options: { config?: ProjectsTaskConfig } = {}): ScheduledTask[] {
+  const intervals = (options.config ?? loadProjectsTaskConfig()).intervals;
+  return [
+    {
+      name: 'sweep_project_strays',
+      intervalSeconds: intervals.sweep_project_strays,
+      run: async () => {
+        const r = await sweepStrays(db, store);
+        if (r.failed.length) throw new Error(`${r.failed.length} stray object(s) could not be swept (${r.removed.length} removed, ${r.moved.length} moved); first: ${r.failed[0].key}: ${r.failed[0].error}`);
+        return { removed: r.removed.length, moved: r.moved.length, skippedProjects: r.skipped.length };
+      },
+    },
+    {
+      name: 'purge_deleted_project_files',
+      intervalSeconds: intervals.purge_deleted_project_files,
+      run: async () => ({ purged: await purgeDeleted(db, store) }),
     },
   ];
 }

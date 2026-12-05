@@ -128,3 +128,27 @@ export function loadCreditsTaskConfig(env: Record<string, string | undefined> = 
     },
   };
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// The project files' sweeps (lib/projects; projectsTasks in ./scheduler.ts): what a worker that died left in storage
+// (sweepStrays) and replaced files whose removal failed (purgeDeleted). Kept apart like the credits sweeps, and run
+// only where the scheduler is given the projects' store. PLACEHOLDERS, not decisions.
+// ---------------------------------------------------------------------------------------------------------------
+
+/** Ten minutes: a stray object costs only storage, and a recorded video left under its temporary key is rare. */
+export const PLACEHOLDER_SWEEP_PROJECT_STRAYS_INTERVAL_SECONDS = 10 * 60;
+/** Ten minutes: a replaced file whose removal failed costs only storage. */
+export const PLACEHOLDER_PURGE_DELETED_PROJECT_FILES_INTERVAL_SECONDS = 10 * 60;
+
+export interface ProjectsTaskConfig {
+  intervals: { sweep_project_strays: number; purge_deleted_project_files: number };
+}
+
+export function loadProjectsTaskConfig(env: Record<string, string | undefined> = process.env): ProjectsTaskConfig {
+  return {
+    intervals: {
+      sweep_project_strays: wholeNumber(env, 'SWEEP_PROJECT_STRAYS_INTERVAL_SECONDS', 1) ?? PLACEHOLDER_SWEEP_PROJECT_STRAYS_INTERVAL_SECONDS,
+      purge_deleted_project_files: wholeNumber(env, 'PURGE_DELETED_PROJECT_FILES_INTERVAL_SECONDS', 1) ?? PLACEHOLDER_PURGE_DELETED_PROJECT_FILES_INTERVAL_SECONDS,
+    },
+  };
+}

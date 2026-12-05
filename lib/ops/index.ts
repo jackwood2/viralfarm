@@ -22,6 +22,10 @@ export {
   PLACEHOLDER_RAISE_OPEN_MODEL_CALLS_INTERVAL_SECONDS,
   loadCreditsTaskConfig,
   type CreditsTaskConfig,
+  PLACEHOLDER_SWEEP_PROJECT_STRAYS_INTERVAL_SECONDS,
+  PLACEHOLDER_PURGE_DELETED_PROJECT_FILES_INTERVAL_SECONDS,
+  loadProjectsTaskConfig,
+  type ProjectsTaskConfig,
 } from './config';
 export { createLogger, createEventLog, MESSAGE_MAX, type Log, type LogLevel, type LogFields, type Logger, type LoggerOptions, type Literal, type LogEvent, type EventLog } from './log';
 export { health, type HealthReport, type HealthOptions, type FailureShare, type TaskHealth } from './health';
@@ -34,6 +38,7 @@ export {
   runScheduler,
   opsTasks,
   creditsTasks,
+  projectsTasks,
   realClock,
   errorText,
   poolNeeded,

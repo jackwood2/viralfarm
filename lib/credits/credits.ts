@@ -365,6 +365,39 @@ export async function returnCharge(db: Db, input: { entryId: number }): Promise<
   });
 }
 
+export type SwapResult =
+  | { ok: true; duplicate: boolean; charged: CreditEntry; returned: CreditEntry }
+  | { ok: false; balanceMicroCredits: number; priceMicroCredits: number; shortfallMicroCredits: number };
+
+/**
+ * REQ-PROD-58, 60, 61 (lib/voice's reconcile): a voice charge taken before the request is replaced by the charge for what
+ * the provider reports it billed, in ONE transaction (V5-1 of docs/verification/fix-rounds-2026-12-04.md: as two, a
+ * process that died between them left both standing). Under the creator's lock: the billed charge is taken as an upfront
+ * charge (key `voice_billed:<entry>`, refused if the balance does not cover it while the first charge is still held:
+ * `{ok: false}`, nothing written), then the first charge is returned (`voice_return:<entry>`). Both or neither.
+ * Asked again, it writes nothing and returns the same two entries (`duplicate`). Refused (`invalid`, nothing written) for
+ * an entry that is not a voice charge, or a charge already returned without this swap (the team returned it by hand).
+ */
+export async function swapVoiceCharge(db: Db, input: { entryId: number; providerCostUsdMicros: number }, opts: Options = {}): Promise<SwapResult> {
+  const id = wholeAtLeast(input.entryId, 1, 'entryId');
+  const cost = wholeAtLeast(input.providerCostUsdMicros, 0, 'providerCostUsdMicros');
+  return atomically(db, async (tx): Promise<SwapResult> => {
+    const { rows } = await tx.query(`select * from credit_entries where id = $1`, [id]);
+    if (!rows.length) throw new CreditsError(`no credit entry ${id}`, 'not_found');
+    const orig = toEntry(rows[0]);
+    if (orig.kind !== 'voice') throw new CreditsError(`only a voice charge can be swapped; entry ${id} is ${orig.kind}`, 'invalid');
+    await lockCreator(tx, orig.creatorId);
+    const billedKey = `voice_billed:${orig.id}`;
+    if ((await byKey(tx, `voice_return:${orig.id}`)) && !(await byKey(tx, billedKey))) {
+      throw new CreditsError(`voice charge ${id} was already returned; there is nothing to swap`, 'invalid');
+    }
+    const c = await chargeUpfront(tx, { creatorId: orig.creatorId, projectId: orig.projectId as string, kind: 'voice', providerCostUsdMicros: cost, idempotencyKey: billedKey }, opts);
+    if (!c.ok) return c;
+    const r = await returnCharge(tx, { entryId: orig.id });
+    return { ok: true, duplicate: c.duplicate && r.duplicate, charged: c.entry, returned: r.entry };
+  });
+}
+
 // ----------------------------------------------------------------------------------------------
 // Credits added: the monthly grant, purchases, refunds. A deficit is filled first simply because the
 // balance is a sum.

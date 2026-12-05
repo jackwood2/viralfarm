@@ -26,7 +26,7 @@ import { filmFileRefusal, filmRulesText } from './film-rules';
 import type { FrameExtractor } from './media';
 import { sessionResumable } from './sessions';
 import { keys, type ProjectStore } from './store';
-import { copyOut, filmFilesNow, restoreVersion, takeVideo, type ManifestEntry } from './workspace';
+import { copyOut, filmFilesNow, restoreVersion, takeVideo, type CopyOut, type ManifestEntry } from './workspace';
 import {
   WORKSPACE,
   type CreatorInput,
@@ -92,6 +92,11 @@ interface Provenance {
   /** P1: the last final the render tool reported at renders/final.mp4 (or the one restored), and the one kept in storage. */
   final: { sha256: string; bytes: number } | null;
   keptFinal: string | null;
+  /**
+   * P5-2: the film (code and voice, as a save would copy it out) when the render tool reported that final: the final is
+   * kept only at a save whose film is this one, under that save's code version. Null: the film could not be saved then.
+   */
+  finalFilm: string | null;
 }
 
 /** Where the render tool writes a final, relative to the workspace (lib/runner's VIDEO_NAMES.final). */
@@ -297,11 +302,11 @@ export class ProjectWorker {
       try {
         prepared = await this.prepare(c, ws, scratch);
       } catch (e) {
-        return await this.finish(c, ws, scratch, null, { kind: 'failed', reason: `the workspace could not be prepared: ${errText(e)}`, ours: true }, () => lost, { videos: new Set(), voice: new Set(), final: null, keptFinal: null });
+        return await this.finish(c, ws, scratch, null, { kind: 'failed', reason: `the workspace could not be prepared: ${errText(e)}`, ours: true }, () => lost, { videos: new Set(), voice: new Set(), final: null, keptFinal: null, finalFilm: null });
       }
       // REQ-TECH-74: what the turn's tools made. Voice restored from the last version counts as the tool's, and so does
       // a final restored from storage (P1): both were made by the tools in an earlier turn and checked by hash.
-      const made: Provenance = { videos: new Set(), voice: new Set(prepared.restoredVoice), final: prepared.restoredFinal, keptFinal: prepared.restoredFinal?.sha256 ?? null };
+      const made: Provenance = { videos: new Set(), voice: new Set(prepared.restoredVoice), final: prepared.restoredFinal, keptFinal: prepared.restoredFinal?.sha256 ?? null, finalFilm: null };
       if (prepared.restoredFinal) made.videos.add(prepared.restoredFinal.sha256);
       const hooks: TurnHooks = {
         onSavePoint: async (label: string) => {
@@ -313,7 +318,12 @@ export class ProjectWorker {
           if (!o || !/^[0-9a-f]{64}$/.test(o.sha256)) throw new ProjectsError('a tool output needs its sha256', 'invalid');
           if (o.kind === 'video') {
             made.videos.add(o.sha256);
-            if (o.path === FINAL_PATH) made.final = { sha256: o.sha256, bytes: o.bytes };
+            if (o.path === FINAL_PATH) {
+              made.final = { sha256: o.sha256, bytes: o.bytes };
+              // P5-2: the film this final was rendered from, read now (the render has just ended), not at the save
+              // that keeps it: that save may come after the agent changed the film (render_final's own save failed).
+              made.finalFilm = filmKey(copyOut(ws, copyOutLimits(this.env), (sha) => made.voice.has(sha)));
+            }
           } else if (o.kind === 'voice_audio' || o.kind === 'voice_words') made.voice.add(o.sha256);
           else throw new ProjectsError(`unknown tool output kind ${String((o as { kind?: unknown }).kind)}`, 'invalid');
           this.log({ event: 'tool_output', projectId: c.projectId, turnId: c.turnId, kind: o.kind, path: o.path, bytes: o.bytes });
@@ -387,15 +397,23 @@ export class ProjectWorker {
     // would only be refused at delivery; it was dropped when the code changed).
     let restoredFinal: { sha256: string; bytes: number } | null = null;
     const fin = (await this.o.pool.query(
-      `select storage_key, sha256, bytes, code_version from public.project_files where project_id = $1 and kind = 'final_render' and deleted_at is null`,
+      `select id, storage_key, sha256, bytes, code_version from public.project_files where project_id = $1 and kind = 'final_render' and deleted_at is null`,
       [c.projectId],
     )).rows[0];
     if (fin && v && fin.code_version === v.version) {
       const dest = path.join(ws, ...FINAL_PATH.split('/'));
-      await this.o.store.getToFile(fin.storage_key, dest);
-      if (hashFile(dest) !== fin.sha256) {
+      // P5-1: a kept final that cannot be put back (its object missing or unreadable, or not the bytes recorded) never
+      // stops the turn: it is dropped and raised to the team, and the turn goes on without it (the agent renders again).
+      let why: string | null = null;
+      try {
+        await this.o.store.getToFile(fin.storage_key, dest);
+        if (hashFile(dest) !== fin.sha256) why = 'its stored bytes are not the ones recorded';
+      } catch (e) {
+        why = `it could not be read from storage: ${errText(e)}`;
+      }
+      if (why) {
         fs.rmSync(dest, { force: true });
-        this.log({ event: 'final.restore_mismatch', projectId: c.projectId, key: fin.storage_key });
+        await this.dropLostFinal(c, fin, why);
       } else restoredFinal = { sha256: fin.sha256, bytes: int(fin.bytes) };
     }
 
@@ -450,7 +468,10 @@ export class ProjectWorker {
     // P1: a final the render tool reported and that is not kept yet: copied out (checked against the reported hash) so a
     // pause or a crash before delivery does not make the creator pay for it again.
     let final: { fileId: string; key: string; sha256: string; bytes: number } | null = null;
-    if (made.final && made.keptFinal !== made.final.sha256) {
+    // P5-2: only at a save whose film is the one the final was rendered from, so its code version is that film's.
+    const filmChanged = made.final !== null && made.keptFinal !== made.final.sha256 && (made.finalFilm === null || filmKey(out) !== made.finalFilm);
+    if (filmChanged) this.log({ event: 'final.not_kept', projectId: c.projectId, turnId: c.turnId, label, why: 'the film changed since the final was rendered (or could not be saved)' });
+    if (made.final && made.keptFinal !== made.final.sha256 && !filmChanged) {
       const scratch = path.join(path.dirname(ws), 'scratch');
       try {
         const copy = takeVideo(ws, FINAL_PATH, copyOutLimits(this.env).videoMaxBytes, scratch);
@@ -526,6 +547,31 @@ export class ProjectWorker {
     for (const f of dropped) await this.purge(f.id, f.storage_key);
     this.log({ event: 'save', projectId: c.projectId, turnId: c.turnId, label, version, ...(final ? { finalKept: final.fileId } : {}) });
     return { version, skipped: out.skipped, refused: out.refused };
+  }
+
+  /**
+   * P5-1: a kept final that could not be restored is dropped (the row marked deleted under the claim, then its object
+   * removed) and raised once (`kept_final_lost`). A failure to drop it (the database away) is logged and the turn goes
+   * on without it; the next turn tries again. Only a lost lease stops the turn.
+   */
+  private async dropLostFinal(c: Claim, fin: { id: string; storage_key: string; code_version: number | null }, why: string): Promise<void> {
+    this.log({ event: 'final.lost', projectId: c.projectId, turnId: c.turnId, fileId: fin.id, why });
+    try {
+      const dropped = await atomically(this.o.pool, async (tx) => {
+        await this.assertClaim(tx, c);
+        const r = await tx.query(`update public.project_files set deleted_at = now() where id = $1 and deleted_at is null returning id`, [fin.id]);
+        if (r.rows.length) {
+          await raiseAlert(tx, 'kept_final_lost', {
+            projectId: c.projectId, creatorId: c.creatorId, turnId: c.turnId, fileId: fin.id, codeVersion: fin.code_version, why: why.slice(0, 500),
+          });
+        }
+        return r.rows.length > 0;
+      });
+      if (dropped) await this.purge(fin.id, fin.storage_key);
+    } catch (e) {
+      if ((e as ProjectsError).code === 'lease_lost') throw e;
+      this.log({ event: 'final.drop_failed', projectId: c.projectId, turnId: c.turnId, fileId: fin.id, error: errText(e) });
+    }
   }
 
   private async assertClaim(tx: Tx, c: Claim): Promise<void> {
@@ -661,34 +707,79 @@ export async function purgeDeleted(pool: pg.Pool, store: ProjectStore): Promise<
 /**
  * P4: removes what a worker that died left in storage, for every project no worker holds: a video written under its
  * temporary key and never recorded (removed), one recorded but not yet moved to its key (moved), and a video or kept
- * final object no row records (removed). Returns what it did. For a sweep, like purgeDeleted.
+ * final object no row records (removed). Returns what it did. For a sweep, like purgeDeleted; lib/ops' projectsTasks
+ * schedules both.
+ *
+ * Safe against a live worker (P5-3 of docs/verification/fix-rounds-2026-12-04.md): a project is acted on only while the
+ * sweep holds its row and it is still free with the fence the sweep first read. Every claim raises the fence, and every
+ * write a worker makes (recording a video or a final) needs the row and an unexpired lease; so a worker that claimed the
+ * project after the sweep looked is seen (the project is skipped), and none can claim or record it while the sweep acts.
+ * An object the sweep cannot act on is reported in `failed` and the sweep goes on.
  */
-export async function sweepStrays(pool: pg.Pool, store: ProjectStore): Promise<{ removed: string[]; moved: string[] }> {
+export async function sweepStrays(
+  pool: pg.Pool,
+  store: ProjectStore,
+): Promise<{ removed: string[]; moved: string[]; skipped: string[]; failed: { key: string; error: string }[] }> {
   const removed: string[] = [];
   const moved: string[] = [];
-  const projects = (await pool.query(`select id from public.projects where status <> 'running' or lease_expires_at < now()`)).rows;
+  const skipped: string[] = [];
+  const failed: { key: string; error: string }[] = [];
+  const free = `(status <> 'running' or lease_expires_at < now())`;
+  const projects = (await pool.query(`select id, fence from public.projects where ${free}`)).rows as { id: string; fence: string | number }[];
   for (const p of projects) {
-    const rows = (await pool.query(
-      `select id, storage_key, purged_at from public.project_files where project_id = $1 and kind in ('video', 'final_render')`,
-      [p.id],
-    )).rows as { id: string; storage_key: string; purged_at: Date | null }[];
-    const kept = new Set(rows.filter((r) => !r.purged_at).map((r) => r.storage_key));
     const incomingPrefix = `projects/${p.id}/video/incoming`;
-    for (const key of await store.list(incomingPrefix)) {
-      const fileId = path.basename(key, '.mp4');
-      const row = rows.find((r) => r.id === fileId && !r.purged_at);
-      if (row && !(await store.has(row.storage_key))) { await store.move(key, row.storage_key); moved.push(key); }
-      else { await store.delete(key); removed.push(key); }
+    // Listed before the project is held (a listing may be slow); anything put after it is not touched.
+    let incoming: string[];
+    let others: string[];
+    try {
+      incoming = await store.list(incomingPrefix);
+      others = [...(await store.list(`projects/${p.id}/video`)).filter((k) => !k.startsWith(`${incomingPrefix}/`)), ...(await store.list(`projects/${p.id}/renders`))];
+    } catch (e) {
+      failed.push({ key: `projects/${p.id}`, error: errText(e) });
+      continue;
     }
-    for (const prefix of [`projects/${p.id}/video`, `projects/${p.id}/renders`]) {
-      for (const key of await store.list(prefix)) {
-        if (key.startsWith(`${incomingPrefix}/`) || kept.has(key)) continue;
-        await store.delete(key);
-        removed.push(key);
+    if (!incoming.length && !others.length) continue;
+    await atomically(pool, async (tx) => {
+      const still = await tx.query(`select 1 from public.projects where id = $1 and fence = $2 and ${free} for update`, [p.id, p.fence]);
+      if (!still.rows.length) { skipped.push(p.id); return; } // a worker claimed it since: its objects are its own
+      const rows = (await tx.query(
+        `select id, storage_key, purged_at from public.project_files where project_id = $1 and kind in ('video', 'final_render')`,
+        [p.id],
+      )).rows as { id: string; storage_key: string; purged_at: Date | null }[];
+      const kept = new Set(rows.filter((r) => !r.purged_at).map((r) => r.storage_key));
+      for (const key of incoming) {
+        const fileId = path.basename(key, '.mp4');
+        const row = rows.find((r) => r.id === fileId && !r.purged_at);
+        try {
+          if (row && !(await store.has(row.storage_key))) {
+            try {
+              await store.move(key, row.storage_key);
+            } catch (e) {
+              // the worker that recorded it may have moved it meanwhile (it no longer holds the project, so it may)
+              if (await store.has(row.storage_key)) continue;
+              throw e;
+            }
+            moved.push(key);
+          } else {
+            await store.delete(key);
+            removed.push(key);
+          }
+        } catch (e) {
+          failed.push({ key, error: errText(e) });
+        }
       }
-    }
+      for (const key of others) {
+        if (kept.has(key)) continue;
+        try {
+          await store.delete(key);
+          removed.push(key);
+        } catch (e) {
+          failed.push({ key, error: errText(e) });
+        }
+      }
+    });
   }
-  return { removed, moved };
+  return { removed, moved, skipped, failed };
 }
 
 /** A file's sha256, read in pieces. */
@@ -759,6 +850,11 @@ async function recap(tx: Tx | pg.Pool, projectId: string, currentInputId: string
     ...(events.length ? events.map((e, i) => `${i + 1}. ${e.line}`) : ['(nothing was shown to the creator yet)']),
     `The project's saved files (the video's code in ${WORKSPACE.code}/ and the voice in ${WORKSPACE.voice}/) are in your workspace as last saved; carry on from them.`,
   ].join('\n');
+}
+
+/** The film a save would keep (code and voice), as one comparable string; null when it is over the limits (not saved). */
+function filmKey(out: CopyOut): string | null {
+  return out.refused ? null : JSON.stringify(out.files.map((f) => [f.role, f.path, f.sha256, f.bytes]));
 }
 
 function sameManifest(a: ManifestEntry[], b: ManifestEntry[]): boolean {

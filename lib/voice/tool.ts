@@ -19,7 +19,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import { chargeUpfront, returnCharge, formatCredits, type Env as CreditsEnv } from '../credits';
+import { chargeUpfront, returnCharge, swapVoiceCharge, formatCredits, type Env as CreditsEnv } from '../credits';
 import type { VoiceRequest, VoiceResult, VoiceTool, WrittenFile } from '../runner/tools';
 import { resolveInside } from '../runner/workspace';
 import { WORKSPACE } from '../projects/types';
@@ -257,7 +257,9 @@ export class ElevenLabsVoice implements VoiceTool {
 
   /**
    * V6: the billed attempt's charge made to equal what ElevenLabs reports it billed (`character-cost` × the rate),
-   * exactly: the billed price is charged first, then the first charge returned. If the balance does not cover that,
+   * exactly: the billed price is charged, then the first charge returned, both in one transaction (lib/credits
+   * swapVoiceCharge; if the database fails it, nothing changed: the first charge stands, raised as voice_overcharged or
+   * voice_cost_not_covered with the error). If the balance does not cover that,
    * a smaller charge is kept as it is (raised as voice_overcharged, for the team to refund the difference), and a larger
    * one takes the remainder alone (raised as voice_cost_not_covered if even that is refused). Returns the credits that
    * stand for this attempt.
@@ -268,16 +270,22 @@ export class ElevenLabsVoice implements VoiceTool {
     const billedUsd = cc * this.config.usdMicrosPerCharacter;
     if (billedUsd === ch.usdMicros) return ch.microCredits;
     const detail = { ...ids, entryId: ch.entryId, characterCost: cc, chargedUsdMicros: ch.usdMicros, billedUsdMicros: billedUsd };
-    const exact = await chargeUpfront(this.o.db, { creatorId: ids.creatorId as string, projectId: ids.projectId as string, kind: 'voice', providerCostUsdMicros: billedUsd, idempotencyKey: `voice_billed:${ch.entryId}` }, { env: this.env as CreditsEnv });
+    // V5-1: the billed charge and the first charge's return are ONE transaction (lib/credits swapVoiceCharge): a process
+    // that dies in the middle leaves the first charge alone, never both.
+    let exact: Awaited<ReturnType<typeof swapVoiceCharge>>;
+    try {
+      exact = await swapVoiceCharge(this.o.db, { entryId: ch.entryId, providerCostUsdMicros: billedUsd }, { env: this.env as CreditsEnv });
+    } catch (e) {
+      // Nothing was swapped (the database failed us): the first charge stands; the team settles the difference.
+      const error = String((e as Error)?.message ?? e).slice(0, 300);
+      this.log({ level: 'error', event: 'voice.reconcile_failed', detail: { ...detail, error } });
+      if (billedUsd < ch.usdMicros) await this.raise('voice_overcharged', { ...detail, differenceUsdMicros: ch.usdMicros - billedUsd, error });
+      else await this.raise('voice_cost_not_covered', { ...detail, remainderUsdMicros: billedUsd - ch.usdMicros, error });
+      return ch.microCredits;
+    }
     if (exact.ok) {
-      const took = -exact.entry.microCredits;
-      try { await returnCharge(this.o.db, { entryId: ch.entryId }); } catch (e) {
-        this.log({ level: 'error', event: 'voice.return_failed', detail: { ...detail, error: (e as Error)?.message } });
-        await this.raise('voice_charge_not_returned', { ...detail, microCredits: ch.microCredits, error: String((e as Error)?.message ?? e).slice(0, 300) });
-        return took + ch.microCredits;
-      }
       this.log({ level: 'info', event: 'voice.reconciled', detail });
-      return took;
+      return -exact.charged.microCredits;
     }
     if (billedUsd < ch.usdMicros) {
       await this.raise('voice_overcharged', { ...detail, differenceUsdMicros: ch.usdMicros - billedUsd });

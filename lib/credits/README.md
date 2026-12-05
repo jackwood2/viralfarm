@@ -71,6 +71,13 @@ direct SQL writer alike; through a pool the loser is refused for lack of cover.
 - `returnCharge(db, {entryId})` — gives a **voice** charge back (after every try of the voice tool
   failed). One return per charge (`returns_entry_id` is unique), mirroring it: same project and rates,
   opposite credits and provider cost.
+- `swapVoiceCharge(db, {entryId, providerCostUsdMicros}, {env?})` — lib/voice's reconcile: a voice charge taken
+  before the request replaced by the charge for what the provider billed, **in one transaction** under the creator's
+  lock (V5-1 of `docs/verification/fix-rounds-2026-12-04.md`): the billed charge as an upfront charge (key
+  `voice_billed:<entry>`; refused, `{ok: false, …}` and nothing written, if the balance does not cover it while the
+  first charge is still held), then the first charge returned (`voice_return:<entry>`). Both or neither. Asked again
+  it writes nothing and returns the same two entries (`duplicate`). Refused (`invalid`) for an entry that is not a
+  voice charge, or one already returned without this swap. Tested: `tests/credits-swap.spec.ts`.
 - `grantPlanCredits(db, {creatorId, billingMonth: 'YYYY-MM', hasPaidPlan})` — `PLAN_MONTHLY_CREDITS` or
   `FREE_TIER_CREDITS`. One per creator and month (a second call returns the first grant). **Use
   `startBillingMonth`**; this stays exported for tests only. It refuses (`out_of_order`, writing nothing) when

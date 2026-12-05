@@ -46,6 +46,10 @@ const { sessionId, outcome, savePoints } = await runner.runTurn(
 
 `failed` with `ours: false` is never returned: nothing here can tell that a failure is the creator's.
 
+The table is one exported pure function, `decideTurnOutcome(end)` (`runner.ts`), of how the run ended (aborted, the
+recorded outcome, the SDK's last result, what it threw, resuming or not, whether the model answered); each rule, R1's
+two detection rules and its status guard among them, is tested on its own in `tests/runner-fix5.spec.ts`.
+
 ## The tools (`tools.ts`)
 
 `write_file` (under `film/` only), `read_file`, `list_files` (the workspace); `make_voice`; `render_draft`, `render_final`;
