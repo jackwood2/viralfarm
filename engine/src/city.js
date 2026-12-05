@@ -11,15 +11,22 @@ import { need, isNum, isPos, isColour, show } from './check.js';
 const V = (x, y, z) => new THREE.Vector3(x, y, z);
 const KEYDIR = V(0.5, 0.45, -0.75).normalize();
 
-// vSeed, one building's seed for its lit windows, is `flat` (taken from one vertex, not interpolated): interpolated,
-// it came out a hair different from pixel to pixel, and the window hash (sin(...) * 43758) turned that into lit
-// and unlit pixels scattered over a pane, a different scatter at every drawing size (found 2026-12-04: on an NVIDIA
-// card a draft's windows differed from the full-size picture's by up to 195 of 255 over 60 x 60 px; in SwiftShader
-// by up to 31)
-const IVS = `attribute float aKind; varying vec3 vP; varying vec3 vN; varying vec3 vS; varying vec3 vC; flat varying float vSeed; varying float vKind; varying vec3 vW; varying vec3 vNW;
+// vSeedU, one building's seed for its lit windows, is `flat` (taken from one vertex, not interpolated): interpolated,
+// it came out a hair different from pixel to pixel, and a float hash turned that into lit and unlit pixels scattered
+// over a pane, a different scatter at every drawing size (found 2026-12-04: on an NVIDIA card a draft's windows
+// differed from the full-size picture's by up to 195 of 255 over 60 x 60 px; in SwiftShader by up to 31).
+// The hash is on whole numbers (GLSL ES 3.00 uint arithmetic, exact on every GPU and in software), not
+// fract(sin(x) * 43758.5453), whose result depends on how precisely each renderer computes sin: with it the graphics
+// card and SwiftShader lit different windows in every frame of the sample (F5 of
+// docs/verification/sandbox-gpu-2026-12-04.md). Its inputs are whole numbers made exactly: the building's position
+// (an attribute, the same bits everywhere) in sixteenths of a metre, and a window's cell number (floor of its place).
+const HASH = `uint vfHash(uint x){ x ^= x >> 16u; x *= 0x7feb352du; x ^= x >> 15u; x *= 0x846ca68bu; x ^= x >> 16u; return x; }
+  uint vfWhole(float v){ return uint(int(floor(v)) + 16777216); }`;
+const IVS = `attribute float aKind; varying vec3 vP; varying vec3 vN; varying vec3 vS; varying vec3 vC; flat varying uint vSeedU; varying float vKind; varying vec3 vW; varying vec3 vNW;
+  ${HASH}
   void main(){ vec3 sz = vec3(length(instanceMatrix[0].xyz), length(instanceMatrix[1].xyz), length(instanceMatrix[2].xyz)); vS = sz; vP = position * sz;
     vN = normalize(mat3(instanceMatrix) * normal); vNW = normalize(mat3(modelMatrix) * mat3(instanceMatrix) * normal); vC = instanceColor; vKind = aKind;
-    vSeed = fract(sin(dot(instanceMatrix[3].xz, vec2(12.9898, 78.233))) * 43758.5453); vec4 wp = modelMatrix * instanceMatrix * vec4(position, 1.0); vW = wp.xyz; gl_Position = projectionMatrix * viewMatrix * wp; }`;
+    vSeedU = vfHash(vfWhole(instanceMatrix[3].x * 16.0 + 0.5) * 0x9e3779b1u ^ vfHash(vfWhole(instanceMatrix[3].z * 16.0 + 0.5) + 0x632be5abu)); vec4 wp = modelMatrix * instanceMatrix * vec4(position, 1.0); vW = wp.xyz; gl_Position = projectionMatrix * viewMatrix * wp; }`;
 
 /**
  * The buildings' material. fog: { col, near, far } fades far buildings into the sky's colour.
@@ -27,8 +34,10 @@ const IVS = `attribute float aKind; varying vec3 vP; varying vec3 vN; varying ve
  */
 export function buildingMaterial({ fog = null } = {}) {
   return new THREE.ShaderMaterial({ uniforms: { fogCol: { value: new THREE.Color(fog ? fog.col : '#c9e6ef') }, fogNear: { value: fog ? fog.near : 1e9 }, fogFar: { value: fog ? fog.far : 2e9 }, keyDir: { value: KEYDIR }, tint: { value: new THREE.Color(1, 1, 1) }, tintAmt: { value: 0 } },
-    vertexShader: IVS, fragmentShader: `uniform vec3 fogCol, keyDir, tint; uniform float fogNear, fogFar, tintAmt; varying vec3 vP; varying vec3 vN; varying vec3 vS; varying vec3 vC; flat varying float vSeed; varying float vKind; varying vec3 vW; varying vec3 vNW;
-  float h2(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7)) + vSeed * 91.7) * 43758.5453); }
+    vertexShader: IVS, fragmentShader: `uniform vec3 fogCol, keyDir, tint; uniform float fogNear, fogFar, tintAmt; varying vec3 vP; varying vec3 vN; varying vec3 vS; varying vec3 vC; flat varying uint vSeedU; varying float vKind; varying vec3 vW; varying vec3 vNW;
+  ${HASH}
+  // p is a cell's number (whole); the result in [0, 1), the same bits on every renderer
+  float h2(vec2 p){ return float(vfHash(vfWhole(p.x) * 0x9e3779b1u ^ vfHash(vfWhole(p.y) ^ vSeedU)) >> 8u) * (1.0 / 16777216.0); }
   void main(){ vec3 n = normalize(vN), col; float kind = floor(vKind + 0.5);
     float litF = dot(normalize(vNW), keyDir) > 0.0 ? 1.0 : 0.74;
     if (n.y > 0.5) { vec2 p = vP.xz, hf = vS.xz * 0.5; float e = min(hf.x - abs(p.x), hf.y - abs(p.y)); vec3 roof = mix(vC, vec3(0.86, 0.85, 0.82), kind == 3.0 ? 0.1 : 0.62); col = mix(vC * 0.8, roof, step(0.7, e));

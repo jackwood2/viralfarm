@@ -150,6 +150,8 @@ export interface JobContainer {
   copyOutTo(dest: string, opts?: CopyOutOptions): Promise<CopyOutToResult>;
   /** Stops the container and destroys it with everything in it. Safe to call twice. */
   destroy(): Promise<void>;
+  /** What the host did to the container on its own (the graphics card's watchdog), for the caller's messages. */
+  readonly notes?: readonly string[];
 }
 
 export interface WorkerHost {

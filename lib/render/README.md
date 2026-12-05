@@ -34,17 +34,28 @@ the check limits) and lib/host's (`JOB_RENDER_CPUS`, `JOB_RENDER_MEMORY_MB`, ...
 1. **Nothing is charged for a request that cannot be rendered.** The film must be a `.js` file under `film/`, the
    voice's audio and word timings under `voice/`, no link anywhere in `film/`, the beats in spoken order with word
    indices inside the word timings. Otherwise: refused `error`, nothing charged, nothing started.
-2. **Every block is charged before its time begins** (`./blocks.ts`). Block 1 before anything starts (refused: nothing
-   starts). Block k + 1 when the running time reaches k × `RENDER_BLOCK_SECONDS`, while the render keeps running.
-   Each block is one lib/credits `chargeUpfront`, kind `renderer`, naming the project, priced
+2. **Every block is charged before its time begins** (`./blocks.ts`). The box (the job container) is started first,
+   empty; a box that cannot start (no card, no image, Docker down: ViralFarm's machine) costs nothing (fix round 6,
+   F4). Block 1 is then charged before anything of the film's goes in (refused: the box is removed, nothing ran,
+   nothing is charged). Block k + 1 when the running time reaches k × `RENDER_BLOCK_SECONDS`, while the render keeps
+   running. Each block is one lib/credits `chargeUpfront`, kind `renderer`, naming the project, priced
    `RENDER_USD_MICROS_PER_SECOND × RENDER_BLOCK_SECONDS`, key `renderer:<render id>:<block>`. No estimate is made
    before a render; unused time in the last block is not returned. A render that finishes is charged exactly
-   ceil(running time / block) blocks. Draft and final are charged alike.
+   ceil(running time / block) blocks: blocks missed while a charge was slow or the process was held up are charged
+   when the clock next wakes, and the rest when the render ends; a render that ends at the very instant a block
+   begins is not charged that block. Draft and final are charged alike.
 3. **A refused block stops the render at once.** The paid blocks stay paid; the result is the `credits` refusal (which
-   lib/runner turns into the out-of-credits pause); nothing is put in `renders/`.
+   lib/runner turns into the out-of-credits pause); nothing is put in `renders/`. A charge still unanswered 100 ms
+   after it was made (a lock held, a slow database) is checked against a plain read of the balance that no lock
+   holds up (counting the render's own charges already written): if the balance cannot pay, the render is stopped
+   then. A charge unanswered for 15 s (or a block, if longer) stops the render whatever the balance (`error`).
 4. **The clock** is monotonic (`performance.now()`), in the process that drives the render, outside any container.
    Running time is the box's lifetime: from the start of the container (or local folder) to its removal, copy-in,
-   render, probe and copy-out included. The checks run after, on the control plane, are not charged.
+   render, probe and copy-out included. The checks run after, on the control plane, are not charged. The container
+   cannot outlive the process that drives it (lib/host's lease and sweep), and its own lifetime is at most the
+   render's and the probe's time limits plus ten minutes (or `JOB_RENDER_MAX_SECONDS`, if lower).
+   The driver exits the moment it has printed its result, so a worker that fails (an image too old for the mode, a
+   page that throws) ends the render and its charges at once.
 5. **The film's words are the voice's.** The voice's `<name>.words.json` is copied in as `words.json` beside the
    film's entry, replacing whatever the agent wrote there; the voice's audio is mixed in as the film declares it.
 6. **Only a whole file appears in `renders/`.** The video is copied beside its place under a name nothing reads, its
@@ -59,7 +70,9 @@ the check limits) and lib/host's (`JOB_RENDER_CPUS`, `JOB_RENDER_MEMORY_MB`, ...
    Reported with where and how much: blank or unchanging picture, bands, still stretches, clipped sound, frame
    geometry, a beat's subject out of frame, no hook text, a shot out of sync with its first word, a declared cut not
    seen, a cut no shot declares, the draft against a full-size render of the same frames, and on a final, the draft
-   of the same film files against the final (REQ-TECH-39).
+   of the same film files against the final (REQ-TECH-39), with the draft's renderer named when it is not the final's.
+   A final whose workspace draft was drawn in another render mode is refused before anything is charged (render the
+   draft again): a draft and its final are drawn by the same kind of renderer (F5).
 8. **The film's own errors come back readable** (`error`, with the worker's code and message: the page threw, a frame
    timed out, a request outside the page); the blocks it used are charged.
 
@@ -78,6 +91,14 @@ with nothing drawn); the worker refuses any renderer string that names software 
 run's page and every fresh page; and the control plane checks the record's renderer and mode again. What `--gpus` adds
 to the container, and the measurements: `docs/research/render-gpu-container-2026-12-04.md`.
 
+The renderer every check reads is the browser process's own (DevTools `SystemInfo.getInfo`, the GL renderer with the
+driver's version), never the page's `window.engineRenderer`, which the film can assign (F2). The card's memory is
+bounded by lib/host's watchdog (`lib/host/gpuwatch.ts`): past the card's memory the NVIDIA driver keeps a film's
+textures in host memory the container's limit does not count, so a container's processes on the card are killed
+before the card fills (`JOB_GPU_CARD_RESERVE_MB`), and the container destroyed if the host's memory runs low
+(`JOB_GPU_HOST_RESERVE_MB`). A render stopped that way fails with the watchdog's note in its message. Measurements:
+`docs/research/render-gpu-memory-2026-12-05.md`.
+
 ## TEST-ONLY: `RENDER_MODE=local-gpu-test-only`
 
 **In this mode the agent's film code runs UNSANDBOXED on the machine that runs the tool**: in the system Chrome, on the
@@ -89,6 +110,9 @@ no resource limits. It exists to render fast on a developer's machine with a gra
   and at every render.
 - Every result is marked: a report `unsandboxed` on every video, `TEST-ONLY, unsandboxed render:` before every
   refusal's message, `unsandboxed: true` in `renders/<kind>.json` and in what `onRendered` reports.
+- The page server is the browser's only proxy, loopback included (engine/tools/page.mjs, `chrome` mode): requests the
+  page's request fence cannot see (`navigator.sendBeacon`, `fetch` with `keepalive`) reach nothing but that server,
+  which serves its own origin only.
 - The work folder is `tmp/render-local/<id>/` under the repository (the engine's page serves the repository); the
   processes run in their own process group with a minimal environment (no key, no setting of the control plane's)
   and a throwaway home, and are killed at a stop or the end.
@@ -102,6 +126,8 @@ no resource limits. It exists to render fast on a developer's machine with a gra
 - The draft against the final across turns: `renders/` is not kept between turns (lib/projects copies only the video
   out), so a final is compared with a draft only when both were made in the same turn.
 - An exact bound on unpaid running time: the next block's charge is made at the boundary, while the render runs; if it
-  is refused, the render ran for one database round trip and the stop into a block nobody paid for.
+  is refused, the render ran for the charge's round trip (at most 100 ms before the balance is read) and the stop
+  into a block nobody paid for. While a charge waits on a lock and the balance covers it, the render runs on (up to
+  15 s): a concurrent spend in that window can leave that much unpaid.
 - Measured token cost of one 360 × 640 frame (no evidence file yet; measure before tuning the size).
 - The graphics-card path on a hosted service (Modal): not tried; see the research file's notes.

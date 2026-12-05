@@ -325,7 +325,8 @@ describe('the render tool (fake render process; lib/credits on Postgres)', () =>
   it('a final is compared with the draft of the same film files (a report), and marked when it was made unsandboxed', async () => {
     const creatorId = await creator(1000 * 1_000_000);
     const ws = workspace();
-    const d = tool({ runMs: 1000 });
+    // the draft in the final's mode: a final whose draft was drawn in another mode is refused (fix round 6, F5)
+    const d = tool({ runMs: 1000, unsandboxed: true, env: { RENDER_MODE: 'local-gpu-test-only' } });
     expect((await d.render(request(ws, creatorId))).ok).toBe(true);
     const finalOf = (video: string, hash = 'h'.repeat(64)) => tool({ runMs: 1000, video, unsandboxed: true, env: { RENDER_MODE: 'local-gpu-test-only' }, probe: fakeProbe({ fps: 30 }), driver: okDriver({ record: { ...RECORD, filmHash: hash } }) });
     const same = await finalOf(media.final).render(request(ws, creatorId, { kind: 'final' }));

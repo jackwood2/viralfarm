@@ -32,9 +32,14 @@
 //      entry's declared (apparent) size before its bytes are read, the stream cut the moment one is passed,
 //      and never the whole archive or (with copyOutTo) a whole file held in memory.
 //  10. Limits can differ by stage (a render needs more processors, memory and time than an agent's tools).
+//  11. A container does not outlive the process that started it (fix round 6): the local host's lease ends it when
+//      that process ends, however it ends, and a sweep at the next start removes any whose owner is gone.
+//  12. With the graphics card, the card's memory is bounded so the driver never spills a job's textures into host
+//      memory that the container's memory limit does not count (./gpuwatch.ts).
 export * from './types';
 export { hostConfig, assertValidLimits, copyOutLimits, STAGE_NAME, type HostConfig } from './config';
-export { DockerHost, startArgs, checkImage, gpuArgs, checkGpuRuntime } from './docker';
+export { DockerHost, startArgs, checkImage, gpuArgs, checkGpuRuntime, sweepOrphans, ownerId, ownerGone, OWNER_LABEL } from './docker';
+export { GpuWatch, gpuWatchConfig, cardsFreeMb, type GpuWatchConfig } from './gpuwatch';
 export { findSecret, assertNoSecrets, assertSafeEnv, controlPlaneSecrets, SECRET_NAME } from './secrets';
 export { packTar, unpackTarStrict, safeRelativeName, StrictTarStream, type CopyOutLimits, type EntrySink } from './tar';
 export { readFolder, saveFiles, openSafeFile } from './files';

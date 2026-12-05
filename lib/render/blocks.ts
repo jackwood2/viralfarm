@@ -14,10 +14,27 @@
 // render that finishes (a render that ends exactly on a boundary is not charged the next block).
 //
 // The one gap, stated: the charge for block k + 1 is made AT the boundary, so the render runs for as long as that
-// charge takes (one database round trip) into block k + 1 before its charge is confirmed. If the charge is refused,
-// that much running time (plus the time the stop takes) was not paid for. A render that finishes while the charge of
-// its next block is being made counts as having started that block: charged if the charge passes; if it is refused,
-// the outcome is `credits` and the finished render is not kept (it ran on unpaid time).
+// charge takes into block k + 1 before its charge is confirmed. If the charge is refused, that much running time (plus
+// the time the stop takes) was not paid for. That time is bounded (fix round 6, tests/render-verify-tool-blocks.spec.ts):
+//   - a charge that has not answered `graceMs` after it was made (a lock held, a slow database) makes the clock ask
+//     `canCover`, a plain read of the balance that no lock holds up: if the balance cannot pay the blocks still waiting
+//     for their charge, the render is stopped then, without waiting for the charge's answer;
+//   - whatever `canCover` says, a charge still unanswered `maxUnpaidMs` after it was made stops the render
+//     (`failed`): a database that never answers cannot keep a render running unpaid.
+// A render that finishes while the charge of its next block is being made counts as having started that block: charged
+// if the charge passes; if it is refused, the outcome is `credits` and the finished render is not kept (it ran on unpaid
+// time).
+//
+// Missed blocks are charged, never skipped (fix round 6): each time the clock wakes it charges every block whose time
+// has begun and has no charge yet (several at once after a charge slower than a block, or an event loop held up past
+// several boundaries), and when the render ends it charges up to ceil(running time / block). So a render that finishes
+// is charged exactly that many blocks however slow the charges were; one that ends at the very instant a block begins
+// is not charged that block (the end is looked for before the block is charged).
+//
+// The box (fix round 6, F4 of docs/verification/sandbox-gpu-2026-12-04.md): `open`, if given, starts what the render
+// runs in (the job container) BEFORE block 1 is charged, and the running time counts from its start. If it cannot be
+// started (no card, no image, Docker down: ViralFarm's machine, never the customer's film), nothing is charged. If block
+// 1 is then refused, `release` removes it and nothing of the customer's ran.
 
 export interface Clock {
   /** Milliseconds on a monotonic clock. */
@@ -55,32 +72,56 @@ export interface BlockEvent { block: number; atMs: number; ok: boolean; microCre
 
 export interface RunInBlocksOptions<T> {
   blockMs: number;
-  /** Charges block n (1, 2, ...). Called before block n's time begins. */
+  /** Charges block n (1, 2, ...). Called before block n's time begins (later blocks may be charged together). */
   charge(n: number): Promise<BlockCharge>;
-  /** Starts the render. Called once, after block 1 is charged. */
+  /** Starts the render. Called once, after block 1 is charged (and after `open`). */
   start(): RunningRender<T>;
+  /** Starts the box the render runs in, before block 1 is charged. A throw: `failed`, nothing charged. */
+  open?(): Promise<void>;
+  /** Removes what `open` started, when the render itself never starts (block 1 refused, its charge failed, aborted). */
+  release?(): Promise<void>;
+  /**
+   * Asked once per block whose charge is unanswered `graceMs` after it was made: can the balance pay the blocks still
+   * waiting (their numbers given)? false: the render is stopped now (`credits`). A throw, or no answer within
+   * `graceMs` x 10: stopped (`failed`). Absent: no such check.
+   */
+  canCover?(pending: number[]): Promise<boolean>;
+  /** Default 100 ms, on the real monotonic clock (a database's wait is real time, whatever `clock` is). */
+  graceMs?: number;
+  /** The longest a charge may go unanswered (real time) while the render runs: then it is stopped (`failed`). Default: no bound. */
+  maxUnpaidMs?: number;
   clock?: Clock;
   /** Aborted: the render is stopped and the outcome is `failed` with `aborted: true`. */
   signal?: AbortSignal;
   onBlock?(e: BlockEvent): void;
 }
 
+type Answer = { n: number; c: BlockCharge } | { n: number; error: unknown };
+
 export async function runInBlocks<T>(o: RunInBlocksOptions<T>): Promise<BlockOutcome<T>> {
   if (!(Number.isFinite(o.blockMs) && o.blockMs > 0)) throw new Error('blockMs must be above 0');
   const clock = o.clock ?? monotonicClock;
+  const graceMs = o.graceMs ?? 100;
   let blocks = 0, cost = 0;
   const tally = (runningMs: number): Tally => ({ blocks, costMicroCredits: cost, runningMs });
   if (o.signal?.aborted) return { kind: 'failed', error: new Error('aborted'), aborted: true, ...tally(0) };
 
+  // the running time counts from the start of the box
+  const t0 = clock.now();
+  const release = async () => { try { await o.release?.(); } catch { /* best effort: the box's own lifetime remains */ } };
+  if (o.open) {
+    try { await o.open(); } catch (error) { await release(); return { kind: 'failed', error, aborted: false, ...tally(0) }; }
+    if (o.signal?.aborted) { await release(); return { kind: 'failed', error: new Error('aborted'), aborted: true, ...tally(0) }; }
+  }
+
   let c: BlockCharge;
-  try { c = await o.charge(1); } catch (error) { return { kind: 'failed', error, aborted: false, ...tally(0) }; }
-  o.onBlock?.({ block: 1, atMs: 0, ok: c.ok, microCredits: c.ok ? c.microCredits : 0 });
-  if (!c.ok) return { kind: 'credits', message: c.message, ...tally(0) };
+  try { c = await o.charge(1); } catch (error) { await release(); return { kind: 'failed', error, aborted: false, ...tally(0) }; }
+  o.onBlock?.({ block: 1, atMs: clock.now() - t0, ok: c.ok, microCredits: c.ok ? c.microCredits : 0 });
+  if (!c.ok) { await release(); return { kind: 'credits', message: c.message, ...tally(0) }; }
   blocks = 1; cost += c.microCredits;
 
-  const t0 = clock.now();
   let run: RunningRender<T>;
-  try { run = o.start(); } catch (error) { return { kind: 'failed', error, aborted: false, ...tally(0) }; }
+  try { run = o.start(); } catch (error) { await release(); return { kind: 'failed', error, aborted: false, ...tally(0) }; }
   let endedAt: number | null = null;
   const settled = run.done.then((value) => ({ ok: true as const, value }), (error: unknown) => ({ ok: false as const, error }));
   void settled.then(() => { endedAt ??= clock.now(); });
@@ -91,29 +132,124 @@ export async function runInBlocks<T>(o: RunInBlocksOptions<T>): Promise<BlockOut
   });
   const stopAndWait = async () => { try { await run.stop(); } catch { /* done settles regardless */ } await settled; };
 
-  for (;;) {
-    const wait = clock.sleep(t0 + blocks * o.blockMs - clock.now());
-    const next = await Promise.race([settled.then((r) => ({ t: 'end' as const, r })), wait.promise.then(() => ({ t: 'block' as const })), aborted.then(() => ({ t: 'abort' as const }))]);
-    wait.cancel();
-    if (next.t === 'end') {
-      const runningMs = (endedAt ?? clock.now()) - t0;
-      return next.r.ok ? { kind: 'done', value: next.r.value, ...tally(runningMs) } : { kind: 'failed', error: next.r.error, aborted: false, ...tally(runningMs) };
+  // the charges made and not yet answered, by block
+  let issued = 1;
+  const pending = new Map<number, Promise<Answer>>();
+  /** When each block's charge was made, on the render's clock. */
+  const issuedAt = new Map<number, number>();
+  /** When each block's charge was made, on the real monotonic clock (how long a charge waits is real time). */
+  const issuedReal = new Map<number, number>();
+  let refused: string | null = null, fault: unknown = null, faultSet = false;
+  const take = (a: Answer) => {
+    pending.delete(a.n);
+    if ('error' in a) { if (!faultSet) { fault = a.error; faultSet = true; } return; }
+    o.onBlock?.({ block: a.n, atMs: issuedAt.get(a.n) ?? beganAt(a.n), ok: a.c.ok, microCredits: a.c.ok ? a.c.microCredits : 0 });
+    if (a.c.ok) { blocks += 1; cost += a.c.microCredits; } else refused ??= a.c.message;
+  };
+  const beganAt = (n: number) => (n - 1) * o.blockMs;
+  const issueUpTo = (n: number) => {
+    while (issued < n) {
+      const k = ++issued;
+      issuedAt.set(k, clock.now() - t0);
+      issuedReal.set(k, monotonicClock.now());
+      pending.set(k, o.charge(k).then((ch): Answer => ({ n: k, c: ch }), (error: unknown): Answer => ({ n: k, error })));
     }
+  };
+  /**
+   * Waits for every charge still out and takes its answer; with `limitMs` (real time), no longer than that: after a
+   * stop for a database that does not answer, a charge that never comes back must not hold the render's result.
+   */
+  const drain = async (limitMs?: number) => {
+    const limit = limitMs === undefined ? null : monotonicClock.sleep(limitMs);
+    try {
+      while (pending.size) {
+        const a = await Promise.race([Promise.race(pending.values()), ...(limit ? [limit.promise.then(() => null)] : [])]);
+        if (a === null) return;
+        take(a);
+      }
+    } finally { limit?.cancel(); }
+  };
+  /** How long a stop waits for charges still out. */
+  const STOP_DRAIN_MS = 10_000;
+  const asked = new Set<number>();
+  const elapsed = () => clock.now() - t0;
+
+  for (;;) {
+    // the next moment the clock must act: the next block's start; on the real clock, a waiting charge's grace or its
+    // last moment
+    const wait = clock.sleep(issued * o.blockMs - elapsed());
+    const oldest = pending.size ? Math.min(...pending.keys()) : null;
+    let realAt = Infinity;
+    if (oldest !== null) {
+      if (o.canCover && !asked.has(oldest)) realAt = Math.min(realAt, issuedReal.get(oldest)! + graceMs);
+      if (o.maxUnpaidMs !== undefined) realAt = Math.min(realAt, issuedReal.get(oldest)! + o.maxUnpaidMs);
+    }
+    const realWait = realAt === Infinity ? null : monotonicClock.sleep(realAt - monotonicClock.now());
+    const next = await Promise.race([
+      settled.then((r) => ({ t: 'end' as const, r })),
+      wait.promise.then(() => ({ t: 'tick' as const })),
+      ...(realWait ? [realWait.promise.then(() => ({ t: 'waited' as const }))] : []),
+      aborted.then(() => ({ t: 'abort' as const })),
+      ...(pending.size ? [Promise.race(pending.values()).then((a) => ({ t: 'answer' as const, a }))] : []),
+    ]);
+    wait.cancel();
+    realWait?.cancel();
+    if (next.t === 'answer') take(next.a);
     if (next.t === 'abort') {
       await stopAndWait();
+      await drain(STOP_DRAIN_MS);
       return { kind: 'failed', error: new Error('aborted'), aborted: true, ...tally((endedAt ?? clock.now()) - t0) };
     }
-    // Block blocks + 1 begins now: charged now, the render running on.
-    const n = blocks + 1, atMs = clock.now() - t0;
-    try { c = await o.charge(n); } catch (error) {
-      await stopAndWait();
-      return { kind: 'failed', error, aborted: false, ...tally((endedAt ?? clock.now()) - t0) };
+    if (next.t === 'tick') {
+      // a render that ends at the very instant a block begins has not used that block: let an end that came with the
+      // same tick be seen first
+      for (let i = 0; i < 16 && endedAt === null; i++) await Promise.resolve();
     }
-    o.onBlock?.({ block: n, atMs, ok: c.ok, microCredits: c.ok ? c.microCredits : 0 });
-    if (!c.ok) {
-      await stopAndWait();
-      return { kind: 'credits', message: c.message, ...tally((endedAt ?? clock.now()) - t0) };
+    if (next.t === 'end' || (next.t === 'tick' && endedAt !== null)) {
+      const r = next.t === 'end' ? next.r : await settled;
+      // every block begun before the end is charged: up to ceil(running time / block)
+      const runningMs = (endedAt ?? clock.now()) - t0;
+      issueUpTo(Math.max(1, Math.ceil(runningMs / o.blockMs)));
+      await drain();
+      if (faultSet) return { kind: 'failed', error: fault, aborted: false, ...tally(runningMs) };
+      if (refused !== null) return { kind: 'credits', message: refused, ...tally(runningMs) };
+      return r.ok ? { kind: 'done', value: r.value, ...tally(runningMs) } : { kind: 'failed', error: r.error, aborted: false, ...tally(runningMs) };
     }
-    blocks = n; cost += c.microCredits;
+    if (faultSet || refused !== null) {
+      await stopAndWait();
+      await drain(STOP_DRAIN_MS);
+      const runningMs = (endedAt ?? clock.now()) - t0;
+      if (faultSet) return { kind: 'failed', error: fault, aborted: false, ...tally(runningMs) };
+      return { kind: 'credits', message: refused!, ...tally(runningMs) };
+    }
+    // every block whose time has begun is charged now (more than one if the clock woke late)
+    issueUpTo(Math.floor(elapsed() / o.blockMs) + 1);
+    // a charge unanswered for too long (real time): ask the balance, or give up
+    const first = pending.size ? Math.min(...pending.keys()) : null;
+    if (first !== null) {
+      const waited = monotonicClock.now() - issuedReal.get(first)!;
+      let stopWith: BlockOutcome<T> | null = null;
+      if (o.maxUnpaidMs !== undefined && waited >= o.maxUnpaidMs) {
+        stopWith = { kind: 'failed', error: new Error(`the charge of block ${first} was not confirmed within ${Math.round(waited)} ms (the database is slow or down); the render was stopped so as not to run unpaid`), aborted: false, ...tally(0) };
+      } else if (o.canCover && waited >= graceMs && !asked.has(first)) {
+        asked.add(first);
+        const limit = monotonicClock.sleep(graceMs * 10);
+        const ans = await Promise.race([
+          o.canCover([...pending.keys()].sort((a, b) => a - b)).then((ok) => ({ ok }), (error: unknown) => ({ error })),
+          limit.promise.then(() => ({ error: new Error(`the balance could not be read within ${graceMs * 10} ms`) })),
+        ]);
+        limit.cancel();
+        if ('error' in ans) stopWith = { kind: 'failed', error: new Error(`the charge of block ${first} is waiting and ${String((ans.error as Error)?.message ?? ans.error)}; the render was stopped so as not to run unpaid`), aborted: false, ...tally(0) };
+        else if (!ans.ok) stopWith = { kind: 'credits', message: `the balance does not cover block ${first} of rendering`, ...tally(0) };
+      }
+      if (stopWith) {
+        await stopAndWait();
+        await drain(STOP_DRAIN_MS);
+        const runningMs = (endedAt ?? clock.now()) - t0;
+        if (faultSet && stopWith.kind !== 'failed') return { kind: 'failed', error: fault, aborted: false, ...tally(runningMs) };
+        if (stopWith.kind === 'credits') return { kind: 'credits', message: refused ?? stopWith.message, ...tally(runningMs) };
+        return { ...stopWith, ...tally(runningMs) };
+      }
+    }
   }
 }

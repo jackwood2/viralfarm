@@ -18,7 +18,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { chargeUpfront, formatCredits } from '../credits';
+import { balance, chargeUpfront, formatCredits } from '../credits';
 import type { JobContainer, WorkerHost } from '../host';
 import { DockerHost, hostConfig } from '../host';
 import { probeFilm, type ProbeResult } from '../pipeline/probe';
@@ -88,6 +88,11 @@ const UNSANDBOXED_REPORT: CheckReport = {
   message: 'TEST-ONLY: rendered with RENDER_MODE=local-gpu-test-only on the developer\'s machine with its graphics card, OUTSIDE any sandbox. Not a production render.',
 };
 
+/** How long a block's charge may go unanswered before the balance is read (./blocks.ts `graceMs`). */
+const CHARGE_GRACE_MS = 100;
+/** The longest a block runs with its charge unconfirmed, at least one block (./blocks.ts `maxUnpaidMs`). */
+const MAX_UNPAID_MS = 15_000;
+
 const MAX_FILM_FILES = 2000;
 const MAX_FILM_BYTES = 50 * 1024 * 1024;
 const MAX_WORDS = 10_000;
@@ -125,7 +130,11 @@ export class RenderTool implements Renderer {
     const tag = cfg.mode === 'local-gpu' ? 'TEST-ONLY, unsandboxed render: ' : '';
     const id = randomUUID();
     const info: RenderInfo = { renderId: id, kind: r.kind, mode: cfg.mode, unsandboxed: cfg.mode === 'local-gpu', outcome: 'error', blocks: 0, costMicroCredits: 0, runningMs: 0, blockEvents: [], renderer: null, frames: null, filmSeconds: null };
+    let box: RenderBox | null = null;
     const done = (res: RenderResult): RenderResult => {
+      // what the host did to the box on its own (the graphics card's watchdog) is part of why a render failed
+      const notes = box?.notes ?? [];
+      if (!res.ok && res.refused === 'error' && notes.length) res = { ...res, message: `${res.message} The host: ${notes.join('; ')}.` };
       info.outcome = res.ok ? 'video' : res.refused;
       try { this.o.onRendered?.(info); } catch { /* a listener's fault is not the render's */ }
       this.log({ level: res.ok ? 'info' : 'warn', event: `render.${info.outcome}`, detail: { renderId: id, kind: r.kind, blocks: info.blocks, runningMs: Math.round(info.runningMs), costMicroCredits: info.costMicroCredits } });
@@ -139,7 +148,14 @@ export class RenderTool implements Renderer {
         if (e instanceof Refusal || e instanceof WorkspaceError) return done({ ok: false, refused: 'error', message: `${tag}nothing was rendered or charged: ${(e as Error).message}`, costMicroCredits: 0 });
         throw e;
       }
+      // a final is made with the renderer its draft was made with (F5): a draft drawn in another mode (software against
+      // the graphics card) is not what this final will look like, so the final is refused before anything is charged
+      if (r.kind === 'final') {
+        const why = draftModeMismatch(r.workspaceDir, cfg.mode);
+        if (why) return done({ ok: false, refused: 'error', message: `${tag}nothing was rendered or charged: ${why}`, costMicroCredits: 0 });
+      }
       this.log({ level: 'info', event: 'render.start', detail: { renderId: id, kind: r.kind, mode: cfg.mode, projectId: r.projectId, blockSeconds: cfg.blockSeconds } });
+      let blockPrice: number | null = null;
       const outcome = await runInBlocks<Rendered>({
         blockMs: cfg.blockSeconds * 1000,
         clock: this.o.clock,
@@ -147,10 +163,28 @@ export class RenderTool implements Renderer {
         onBlock: (e) => { info.blockEvents.push(e); this.log({ level: e.ok ? 'info' : 'warn', event: e.ok ? 'render.block_charged' : 'render.block_refused', detail: { renderId: id, block: e.block, atMs: Math.round(e.atMs) } }); },
         charge: async (n) => {
           const c = await chargeUpfront(this.o.db, { creatorId: r.creatorId, projectId: r.projectId, kind: 'renderer', providerCostUsdMicros: cfg.blockUsdMicros, idempotencyKey: `renderer:${id}:${n}` }, { env: this.env });
-          if (c.ok) return { ok: true, microCredits: Math.abs(c.entry.microCredits) };
+          if (c.ok) { blockPrice ??= Math.abs(c.entry.microCredits); return { ok: true, microCredits: Math.abs(c.entry.microCredits) }; }
           return { ok: false, message: `the balance (${formatCredits(c.balanceMicroCredits, 2)} credits) does not cover block ${n} of rendering (${formatCredits(c.priceMicroCredits, 2)} credits for ${cfg.blockSeconds} s)` };
         },
-        start: () => (this.o.startProcess ?? ((j, c) => this.startProcess(j, c)))(job, cfg),
+        // the box is started before block 1 is charged: a box that cannot start (ViralFarm's machine) costs nothing (F4)
+        ...(this.o.startProcess ? {} : {
+          open: async () => { box = await this.openBox(job, cfg); },
+          release: async () => { await box?.destroy(); },
+        }),
+        start: () => (this.o.startProcess ? this.o.startProcess(job, cfg) : this.startProcess(job, cfg, box!)),
+        // a block whose charge waits (a lock, a slow database) is checked against a plain read of the balance, and
+        // never runs unconfirmed for more than RENDER_MAX_UNPAID_MS (./blocks.ts)
+        canCover: async (pending) => {
+          // the balance first, then which of the waiting charges are already written (read in that order, a charge
+          // written between the two reads is counted as paid and the balance read before it covers the rest: never a
+          // false "does not cover")
+          const bal = await balance(this.o.db, r.creatorId, { env: this.env });
+          const keys = pending.map((n) => `renderer:${id}:${n}`);
+          const written = Number((await this.o.db.query(`select count(*)::int as n from credit_entries where idempotency_key = any($1::text[])`, [keys])).rows[0].n);
+          return bal >= (pending.length - written) * (blockPrice ?? Infinity);
+        },
+        graceMs: CHARGE_GRACE_MS,
+        maxUnpaidMs: Math.max(MAX_UNPAID_MS, cfg.blockSeconds * 1000),
       });
       Object.assign(info, { blocks: outcome.blocks, costMicroCredits: outcome.costMicroCredits, runningMs: outcome.runningMs });
       const cost = outcome.costMicroCredits;
@@ -244,35 +278,52 @@ export class RenderTool implements Renderer {
   // 3. The render process: the box, the driver, the probe, the copy-out
   // ---------------------------------------------------------------------------------------------
 
-  private startProcess(job: RenderJob, cfg: RenderConfig): RunningRender<Rendered> {
-    let box: RenderBox | null = null;
-    let stopped = false;
-    const alive = () => { if (stopped) throw new Error('the render was stopped'); };
+  /** The worker's environment for every command of a render. */
+  private boxEnv(cfg: RenderConfig): Record<string, string> {
     const p = cfg.pipeline;
-    const boxEnv: Record<string, string> = {
+    return {
       ...workerEnv(this.env),
       MIN_VIDEO_SECONDS: String(p.timelineBounds.minSeconds), MAX_VIDEO_SECONDS: String(p.timelineBounds.maxSeconds),
       // the worker's own draft comparison is measured but must not refuse (REQ-PROD-71): it comes back as a report
       DRAFT_MATCH_MAX: '1000000', DRAFT_MATCH_LOCAL_MAX: '1000000',
     };
+  }
+
+  /**
+   * Starts the box a render runs in, before block 1 is charged (./blocks.ts `open`). Nothing of the film's is in it
+   * yet. A box that cannot start throws here and the render costs nothing (F4).
+   */
+  private async openBox(job: RenderJob, cfg: RenderConfig): Promise<RenderBox> {
+    const p = cfg.pipeline;
+    // the container's own lifetime (lib/host's `sleep <maxSeconds>`) is no longer than this render can need: the
+    // driver's limit, the probe's, and ten minutes for the copies, so a container this process lost cannot outlive it
+    const limits = hostConfig(this.env, 'render').limits;
+    const maxSeconds = Math.min(limits.maxSeconds, Math.ceil((p.renderTimeoutMs + p.probeTimeoutMs) / 1000) + 600);
+    if (cfg.mode === 'sandbox') {
+      this.host ??= new DockerHost();
+      // the render container's limits as the render's own settings give them (JOB_RENDER_*, then JOB_*: lib/host)
+      return SandboxBox.start(this.host, { jobId: `render-${job.id.slice(0, 8)}`, namePrefix: p.containerPrefix, image: p.workerImage, limits: { ...limits, maxSeconds } });
+    }
+    if (cfg.mode === 'sandbox-gpu') {
+      this.host ??= new DockerHost();
+      // the same container with the card (lib/host's gpu option) and the GPU image; every command in it (the driver
+      // and lib/pipeline's probe) draws in gpu mode and refuses a renderer that is not an accepted card
+      const g = cfg.gpu!;
+      return SandboxBox.start(this.host, {
+        jobId: `render-${job.id.slice(0, 8)}`, namePrefix: p.containerPrefix, image: g.image, limits: { ...limits, maxSeconds },
+        gpu: { devices: g.devices }, env: { ENGINE_BROWSER: 'gpu', ENGINE_GPU_RENDERER: g.renderers.join(',') },
+      });
+    }
+    return new LocalBox(`r-${job.id}`, this.boxEnv(cfg));
+  }
+
+  private startProcess(job: RenderJob, cfg: RenderConfig, box: RenderBox): RunningRender<Rendered> {
+    let stopped = false;
+    const alive = () => { if (stopped) throw new Error('the render was stopped'); };
+    const p = cfg.pipeline;
+    const boxEnv = this.boxEnv(cfg);
     const done = (async (): Promise<Rendered> => {
       try {
-        if (cfg.mode === 'sandbox') {
-          this.host ??= new DockerHost();
-          // the render container's limits as the render's own settings give them (JOB_RENDER_*, then JOB_*: lib/host)
-          box = await SandboxBox.start(this.host, { jobId: `render-${job.id.slice(0, 8)}`, namePrefix: p.containerPrefix, image: p.workerImage, limits: hostConfig(this.env, 'render').limits });
-        } else if (cfg.mode === 'sandbox-gpu') {
-          this.host ??= new DockerHost();
-          // the same container with the card (lib/host's gpu option) and the GPU image; every command in it (the driver
-          // and lib/pipeline's probe) draws in gpu mode and refuses a renderer that is not an accepted card
-          const g = cfg.gpu!;
-          box = await SandboxBox.start(this.host, {
-            jobId: `render-${job.id.slice(0, 8)}`, namePrefix: p.containerPrefix, image: g.image, limits: hostConfig(this.env, 'render').limits,
-            gpu: { devices: g.devices }, env: { ENGINE_BROWSER: 'gpu', ENGINE_GPU_RENDERER: g.renderers.join(',') },
-          });
-        } else {
-          box = new LocalBox(`r-${job.id}`, boxEnv);
-        }
         alive();
         const wd = box.workDir;
         const spec: DriverSpec = {
@@ -300,12 +351,12 @@ export class RenderTool implements Renderer {
         if (!f) throw new Error(`the render left no out/${job.kind}.mp4`);
         return { driver, file: f.path, sha256: f.sha256, probe, unsandboxed: box.unsandboxed };
       } finally {
-        await (box as RenderBox | null)?.destroy();
+        await box.destroy();
       }
     })();
     return {
       done,
-      stop: async () => { stopped = true; await (box as RenderBox | null)?.destroy(); },
+      stop: async () => { stopped = true; await box.destroy(); },
     };
   }
 
@@ -336,15 +387,22 @@ export class RenderTool implements Renderer {
 
     // a final is compared with the latest draft of the same film files, if the workspace has one
     let draft: { file: string; fps: number; scale: number } | null = null;
+    let otherRenderer: string | null = null;
     if (job.kind === 'final') {
       try {
         const rec = JSON.parse(fs.readFileSync(resolveInside(r.workspaceDir, `${WORKSPACE.renders}/draft.json`), 'utf8'));
         const file = resolveInside(r.workspaceDir, `${WORKSPACE.renders}/draft.mp4`);
-        if (rec.filmHash === d.record.filmHash && rec.sha256 === sha256File(file)) draft = { file, fps: rec.fps, scale: rec.scale };
+        if (rec.filmHash === d.record.filmHash && rec.sha256 === sha256File(file)) {
+          // the draft's renderer is recorded with it (the browser's own word, driver version included): a final drawn by
+          // another renderer is still compared, and the difference is named
+          if (String(rec.renderer ?? '') !== String(d.record.renderer ?? '')) otherRenderer = String(rec.renderer ?? '(not recorded)');
+          draft = { file, fps: rec.fps, scale: rec.scale };
+        }
       } catch { draft = null; }
     }
     const reports = await videoReports({ file: out.file, facts: tech.facts!, audio: tech.audio, probe: out.probe, driver: d, beats: job.beats, words: job.words, maxStillSeconds: p.maxStillSeconds, kind: job.kind, scale: job.scale, worker: cfg.worker, draft });
     if (out.unsandboxed) reports.unshift(UNSANDBOXED_REPORT);
+    if (otherRenderer !== null) reports.push({ check: 'draft_renderer_differs', message: `the draft was drawn by "${otherRenderer}", this final by "${String(d.record.renderer)}"; the picture is meant not to depend on the renderer, and the draft-against-final comparison above says how far it does` });
 
     // only a whole file ever appears in renders/: copied beside it under a name no reader takes, then renamed over it
     const rel = `${WORKSPACE.renders}/${job.kind}.mp4`;
@@ -365,6 +423,17 @@ export class RenderTool implements Renderer {
       fs.rmSync(part, { force: true });
     }
   }
+}
+
+/**
+ * Why a final may not be made from the workspace's draft in `mode`, or null: the draft's record names another render
+ * mode (renders/draft.json, written with every draft). No draft, or one without a mode: null.
+ */
+function draftModeMismatch(workspaceDir: string, mode: RenderMode): string | null {
+  let rec: { mode?: unknown };
+  try { rec = JSON.parse(fs.readFileSync(resolveInside(workspaceDir, `${WORKSPACE.renders}/draft.json`), 'utf8')); } catch { return null; }
+  if (typeof rec?.mode !== 'string' || rec.mode === mode) return null;
+  return `the draft in renders/ was drawn in render mode "${rec.mode}" and this final would be drawn in "${mode}", which can draw a different picture; render the draft again first`;
 }
 
 function sha256File(f: string): string {

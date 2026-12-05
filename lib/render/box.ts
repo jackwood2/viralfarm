@@ -40,6 +40,8 @@ export interface RenderBox {
   collect(names: string[], dest: string): Promise<Map<string, CollectedFile>>;
   /** Ends everything running in the box and removes it. Safe to call twice. */
   destroy(): Promise<void>;
+  /** What the host did to the box on its own (lib/host's graphics card watchdog), for the render's message. */
+  readonly notes?: readonly string[];
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -62,6 +64,7 @@ export class SandboxBox implements RenderBox {
     try { return new SandboxBox(c); } catch (e) { await c.destroy(); throw e; }
   }
   get name(): string { return this.c.name; }
+  get notes(): readonly string[] { return this.c.notes ?? []; }
   copyIn(files: Map<string, Buffer>) { return this.c.copyIn(files); }
   run(argv: string[], opts: RunOptions) { return this.c.run(argv, opts); }
   async collect(names: string[], dest: string): Promise<Map<string, CollectedFile>> {

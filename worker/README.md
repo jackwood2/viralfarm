@@ -11,7 +11,7 @@ engine's own page opener (`engine/tools/page.mjs`).
 | `plan.mjs` | `plan()` (chunks), `filmInfo()`, `renderFilm()` (the whole film, final or draft) |
 | `sync.mjs` | `checkSync()`, `syncReport()`, `validateWords()`: the beats against the word timings |
 | `cuts.mjs` | `measureCuts()`: the picture at every shot the film declares a cut |
-| `page.mjs` | `openFilm()`: the engine's fenced `openPage`, the renderer check, `fresh()` (a new browser context) for fresh draws |
+| `page.mjs` | `openFilm()`: the engine's fenced `openPage`, the renderer check (the renderer as the browser process reports it through the DevTools protocol, never the page's `window.engineRenderer`, which film code can assign), `fresh()` (a new browser context) for fresh draws |
 | `ffmpeg.mjs` | the encode settings, ffprobe, the MP4's box order |
 | `config.mjs` | the config constants, from environment variables with defaults |
 | `identity.mjs` | the worker image's identity, measured from the files that decide the pixels |

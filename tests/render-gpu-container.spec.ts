@@ -92,8 +92,9 @@ function job(): RenderJob {
 async function startOptionsFor(env: Record<string, string>): Promise<StartOptions> {
   const host = new RecordingHost();
   const t = new RenderTool({ db: {} as never, env, host });
-  const run = (t as unknown as { startProcess: (j: RenderJob, c: ReturnType<typeof readRenderConfig>) => { done: Promise<unknown> } }).startProcess(job(), readRenderConfig(env));
-  await expect(run.done).rejects.toThrow(/recorded, not started/);
+  // the box is started by openBox, before block 1 is charged (fix round 6, F4)
+  const open = (t as unknown as { openBox: (j: RenderJob, c: ReturnType<typeof readRenderConfig>) => Promise<unknown> }).openBox(job(), readRenderConfig(env));
+  await expect(open).rejects.toThrow(/recorded, not started/);
   expect(host.asked).toHaveLength(1);
   return host.asked[0];
 }
@@ -132,12 +133,15 @@ describe('sandbox-gpu: reached only by its exact name; the default unchanged', (
   });
 
   it('the render tool starts the default container exactly as before, and the card only in sandbox-gpu', async () => {
+    // the render container's own lifetime is the render's and the probe's time limits plus ten minutes, when that is
+    // shorter than JOB_RENDER_MAX_SECONDS (fix round 6: a container this process lost cannot outlive the render)
+    const limits = { ...hostConfig({}, 'render').limits, maxSeconds: Math.min(hostConfig({}, 'render').limits.maxSeconds, (30 * 60 + 10 * 60) + 600) };
     const plain = await startOptionsFor({ ...BASE_ENV, WORKER_IMAGE: 'viralfarm-worker:test', RENDER_GPU_IMAGE: GPU_IMAGE });
-    expect(plain).toEqual({ jobId: plain.jobId, namePrefix: 'vf-job-', stage: 'render', image: 'viralfarm-worker:test', limits: hostConfig({}, 'render').limits });
+    expect(plain).toEqual({ jobId: plain.jobId, namePrefix: 'vf-job-', stage: 'render', image: 'viralfarm-worker:test', limits });
     expect(plain).not.toHaveProperty('gpu');
     expect(plain).not.toHaveProperty('env');
     const gpu = await startOptionsFor({ ...BASE_ENV, WORKER_IMAGE: 'viralfarm-worker:test', RENDER_MODE: 'sandbox-gpu', RENDER_GPU_IMAGE: GPU_IMAGE });
-    expect(gpu).toEqual({ jobId: gpu.jobId, namePrefix: 'vf-job-', stage: 'render', image: GPU_IMAGE, limits: hostConfig({}, 'render').limits, gpu: { devices: 'all' }, env: { ENGINE_BROWSER: 'gpu', ENGINE_GPU_RENDERER: 'NVIDIA' } });
+    expect(gpu).toEqual({ jobId: gpu.jobId, namePrefix: 'vf-job-', stage: 'render', image: GPU_IMAGE, limits, gpu: { devices: 'all' }, env: { ENGINE_BROWSER: 'gpu', ENGINE_GPU_RENDERER: 'NVIDIA' } });
   });
 
   it('worker/Dockerfile.gpu is worker/Dockerfile but for its header and the lines under "# GPU:"', () => {

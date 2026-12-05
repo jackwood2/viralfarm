@@ -118,7 +118,9 @@ export async function openFilm({ film, mode = process.env.ENGINE_BROWSER || 'chr
     if (unhashed.length) throw notHashed();
     if (blocked.length) throw outside(blocked);
     const want = expectedRenderer(mode);
-    if (!p.renderer) throw new RenderError('renderer', 'the page has no WebGL renderer');
+    // p.renderer is the browser process's own word (engine/tools/page.mjs browserRenderer), not the page's global
+    if (!p.renderer) throw new RenderError('renderer', 'the browser reports no WebGL renderer');
+    if (p.webgl && !/^enabled/.test(p.webgl)) throw new RenderError('renderer', `the browser reports WebGL as "${p.webgl}", not enabled`);
     if (want && !want.test(p.renderer)) throw new RenderError('renderer', `the browser is drawing with "${p.renderer}", not the renderer this mode needs (${want})`);
     if (mode === 'gpu') { const why = gpuRendererProblem(p.renderer); if (why) throw new RenderError('renderer', `${why}: gpu mode never falls back to software`); }
     const info = await page.evaluate(() => ({ end: window.filmEnd, shots: window.shotTimes, kinds: window.shotKinds || {} }));
@@ -148,8 +150,8 @@ export async function openFilm({ film, mode = process.env.ENGINE_BROWSER || 'chr
       // in gpu mode every fresh page's renderer is checked too: a graphics process that crashed and came back in
       // software would otherwise draw the time check's frames in software, unnoticed
       if (mode === 'gpu') {
-        const r2 = await q.page.evaluate(() => window.engineRenderer).catch(() => null);
-        const why = gpuRendererProblem(r2);
+        const b = await p.browserRenderer();
+        const why = b && b.webgl && !/^enabled/.test(b.webgl) ? `the browser reports WebGL as "${b.webgl}"` : gpuRendererProblem(b?.renderer);
         if (why) { await q.close(); throw new RenderError('renderer', `a fresh page: ${why}: gpu mode never falls back to software`); }
       }
       return { page: q.page, close: q.close, check, said };

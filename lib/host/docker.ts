@@ -42,17 +42,30 @@
 //                             Off unless StartOptions.gpu is given; without it these arguments are not there at all.
 //   sleep <maxSeconds>        the main process: when the total time is up it ends, the container stops, every
 //                             process in it dies and --rm deletes it, whether or not the control plane is alive.
+//   (owner label, the lease)  added by DockerHost.start, not by startArgs' default (fix round 6; the Verifier's
+//                             tests/render-verify-tool-orphan.spec.ts): the label viralfarm.owner=<host>/<pid>/<start>
+//                             names the process that started the container, and right after `docker run` a lease is
+//                             started in it as the timer's user: `docker exec -i ... sh -c 'cat >/dev/null; kill -9 -1'`,
+//                             its standard input a pipe from this process. When this process ends, however it ends
+//                             (SIGKILL included), the pipe closes, `cat` sees the end, and `kill -9 -1` ends the timer
+//                             and with it the container (measured: gone within 3 s). The job's user cannot signal the
+//                             lease (another user). A container whose lease never started (this process died between
+//                             `docker run` and the lease) is removed by the sweep the next DockerHost.start on the
+//                             same machine makes (sweepOrphans: owner's process gone), and by its own lifetime.
+//   (gpu option only)         the card's memory watchdog (./gpuwatch.ts), see there.
 //
 // Chromium: the render runs with `--no-sandbox` (engine/tools/page.mjs). Its own sandbox cannot start here:
 // it needs either user namespaces (blocked by Docker's default seccomp profile, and `unshare -U` fails in
 // the container) or its set-user-id helper (not set-user-id in the image, and no-new-privileges forbids it).
 // Turning either on would mean loosening the container, which is the actual security boundary; it is not done.
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { assertValidLimits, copyOutLimits, hostConfig, STAGE_NAME, type HostConfig } from './config';
 import { openSafeFile, realDestination } from './files';
+import { cardsFreeMb, GpuWatch, gpuWatchConfig } from './gpuwatch';
 import { assertNoSecrets, assertSafeEnv, SECRET_NAME } from './secrets';
 import { packTar, StrictTarStream, type EntrySink } from './tar';
 import {
@@ -162,17 +175,53 @@ export function gpuArgs(gpu: GpuOptions): string[] {
   return ['--gpus', `${devices === 'all' ? 'all' : `device=${devices}`},capabilities=graphics`, '--tmpfs', '/run/nvidia-persistenced:ro,nosuid,nodev,noexec,size=1k,mode=0555'];
 }
 
+export const OWNER_LABEL = 'viralfarm.owner';
+
+/** A process's start time in clock ticks since boot (/proc/<pid>/stat, field 22), or null if it is not running. */
+function processStart(pid: number): string | null {
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] ?? null;
+  } catch { return null; }
+}
+
+/** This process as a container's owner: <host>/<pid>/<start time>. A pid reused by another process has another start. */
+export function ownerId(pid = process.pid): string {
+  return `${os.hostname().replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 64)}/${pid}/${processStart(pid) ?? '0'}`;
+}
+
+/** True if the owner a label names is a process on this machine that is no longer running. */
+export function ownerGone(owner: string): boolean {
+  const m = /^([^/]+)\/(\d+)\/(\d+)$/.exec(owner);
+  if (!m || m[1] !== ownerId().split('/')[0]) return false;   // another machine's, or not ours to judge
+  return processStart(Number(m[2])) !== m[3];
+}
+
+/**
+ * Removes the job containers on this Docker daemon whose owner (the label) was a process on this machine that has
+ * ended: containers a killed control plane left behind before their lease started. Containers without the label (an
+ * older control plane's), another machine's, or a live owner's are never touched. Returns the names removed.
+ */
+export async function sweepOrphans(): Promise<string[]> {
+  const r = await docker(['ps', '-a', '--filter', 'label=viralfarm.role=job-container', '--filter', `label=${OWNER_LABEL}`, '--format', `{{.Names}}\t{{.Label "${OWNER_LABEL}"}}`], { timeoutMs: 30_000 });
+  if (r.code !== 0) return [];
+  const gone = r.stdout.toString().split('\n').map((l) => l.split('\t')).filter(([n, o]) => n && o && ownerGone(o)).map(([n]) => n);
+  if (gone.length) await docker(['rm', '-f', '-v', ...gone], { timeoutMs: 120_000 });
+  return gone;
+}
+
 /**
  * The `docker run` arguments for a job's container. Exported so a test can read exactly what is passed. Without
  * `gpu` they are what they were before the option existed (tests/render-gpu-container.spec.ts compares).
  */
-export function startArgs(name: string, jobId: string, image: string, limits: ContainerLimits, cfg: HostConfig, env: [string, string][], stage?: string, gpu?: GpuOptions): string[] {
+export function startArgs(name: string, jobId: string, image: string, limits: ContainerLimits, cfg: HostConfig, env: [string, string][], stage?: string, gpu?: GpuOptions, owner?: string): string[] {
   const [uid, gid] = cfg.user.split(':');
   const fsOpts = 'rw,nosuid,nodev,noexec';
   return [
     'run', '-d', '--rm', '--name', name,
     '--label', 'viralfarm.role=job-container', '--label', `viralfarm.job=${jobId}`,
     ...(stage ? ['--label', `viralfarm.stage=${stage}`] : []),
+    ...(owner ? ['--label', `${OWNER_LABEL}=${owner}`] : []),
     '--pull', 'never',
     '--init',
     '--user', `${HOST_USER}:${HOST_USER}`,
@@ -199,13 +248,51 @@ export function startArgs(name: string, jobId: string, image: string, limits: Co
   ];
 }
 
+/** The lease's command, run as the timer's user: ends every process of that user (the timer) when its input ends. */
+const LEASE = ['sh', '-c', 'echo lease; cat >/dev/null; kill -9 -1'];
+
+/**
+ * Starts the container's lease (see the header) and resolves once it runs in the container. Its input is a pipe from
+ * this process that is never written: it ends when this process ends. Neither end keeps this process alive.
+ */
+function startLease(name: string): Promise<ChildProcess> {
+  return new Promise((resolve, reject) => {
+    const p = spawn('docker', ['exec', '-i', '-u', `${HOST_USER}:${HOST_USER}`, name, ...LEASE], { env: clientEnv(), stdio: ['pipe', 'pipe', 'ignore'] });
+    let said = '';
+    const timer = setTimeout(() => { p.kill('SIGKILL'); reject(new HostError('start-failed', `the container's lease did not start within 30 s`)); }, 30_000);
+    p.on('error', (e) => { clearTimeout(timer); reject(new HostError('host-unavailable', `cannot run the docker client: ${e.message}`)); });
+    p.on('exit', (code) => { clearTimeout(timer); reject(new HostError('start-failed', `the container's lease ended at once (exit ${code})`)); });
+    p.stdout!.on('data', (b: Buffer) => {
+      said += b.toString();
+      if (!said.includes('lease')) return;
+      clearTimeout(timer);
+      p.removeAllListeners('exit');
+      p.stdout!.removeAllListeners('data');
+      p.stdout!.resume();
+      p.unref();
+      (p.stdin as unknown as { unref?: () => void }).unref?.();
+      (p.stdout as unknown as { unref?: () => void }).unref?.();
+      resolve(p);
+    });
+    p.stdin!.on('error', () => { /* the lease ended with the container */ });
+  });
+}
+
+/** The process-wide watchdog over the graphics card's memory (./gpuwatch.ts), made at the first gpu container. */
+let gpuWatch: GpuWatch | null = null;
+/** The sweep of orphaned containers, once per process, before its first container. */
+let swept: Promise<unknown> | null = null;
+
 class DockerJobContainer implements JobContainer {
   readonly workDir: string;
   /** sha256 of every file copied in, by name: what "changed" is measured against. */
   private manifest = new Map<string, string>();
   private destroyed = false;
+  /** What the host did to the container on its own (the card's watchdog), for the caller's messages. */
+  readonly notes: string[] = [];
+  lease: ChildProcess | null = null;
 
-  constructor(readonly jobId: string, readonly name: string, readonly limits: ContainerLimits, private cfg: HostConfig, private env: [string, string][]) {
+  constructor(readonly jobId: string, readonly name: string, readonly limits: ContainerLimits, private cfg: HostConfig, private env: [string, string][], readonly id: string = '') {
     this.workDir = cfg.workDir;
   }
 
@@ -369,6 +456,7 @@ class DockerJobContainer implements JobContainer {
    */
   destroy(): Promise<void> {
     this.destroyed = true;
+    if (this.id) gpuWatch?.remove(this.id);
     this.removal ??= (async () => {
       const deadline = Date.now() + 60_000;
       for (;;) {
@@ -449,12 +537,19 @@ export class DockerHost implements WorkerHost {
     if (!NAME_PREFIX.test(prefix)) throw new HostError('bad-input', `bad name prefix ${JSON.stringify(prefix)}`);
     const name = `${prefix}${opts.jobId}-${crypto.randomBytes(4).toString('hex')}`;
     if (opts.gpu !== undefined && (opts.gpu === null || typeof opts.gpu !== 'object')) throw new HostError('bad-input', 'gpu is { devices?: "all" | "<index>" } or absent');
-    const args = startArgs(name, opts.jobId, image, limits, cfg, env, opts.stage, opts.gpu);
+    const args = startArgs(name, opts.jobId, image, limits, cfg, env, opts.stage, opts.gpu, ownerId());
     assertNoSecrets(args.map((a, i) => [`docker run argument ${i}`, a]));
+    const watchCfg = opts.gpu ? gpuWatchConfig(process.env) : null;
 
     const v = await docker(['version', '--format', '{{.Server.Version}}'], { timeoutMs: 30_000 });
     if (v.code !== 0 || !v.stdout.toString().trim()) throw new HostError('host-unavailable', `the Docker daemon does not answer: ${v.stderr.toString().trim().slice(0, 300)}`);
-    if (opts.gpu) await checkGpuRuntime();
+    swept ??= sweepOrphans().catch(() => []);
+    await swept;
+    if (opts.gpu) {
+      await checkGpuRuntime();
+      // the card's memory must be readable, or it cannot be bounded (./gpuwatch.ts): no container with the card without it
+      if (!(await cardsFreeMb(clientEnv()))) throw new HostError('gpu-unavailable', 'the graphics card\'s memory cannot be read on this machine (nvidia-smi), so a container\'s use of it could not be bounded; a container with the card is never started without that');
+    }
     await checkImage(image);
     const r = await docker(args, { timeoutMs: 120_000 });
     if (r.code !== 0) {
@@ -463,6 +558,17 @@ export class DockerHost implements WorkerHost {
       if (opts.gpu && GPU_START_ERROR.test(said)) throw new HostError('gpu-unavailable', `the graphics card asked for (${args[args.indexOf('--gpus') + 1]}) is not available on this machine; a container with the card is never started without it. docker said: ${said}`);
       throw new HostError('start-failed', `docker run failed: ${said}`);
     }
-    return new DockerJobContainer(opts.jobId, name, limits, cfg, env);
+    const c = new DockerJobContainer(opts.jobId, name, limits, cfg, env, r.stdout.toString().trim());
+    try {
+      c.lease = await startLease(name);
+    } catch (e) {
+      await c.destroy();
+      throw e;
+    }
+    if (watchCfg) {
+      gpuWatch ??= new GpuWatch(clientEnv());
+      gpuWatch.add({ id: c.id, name, user: cfg.user, cfg: watchCfg, note: (t) => { c.notes.push(t); }, destroy: () => c.destroy() });
+    }
+    return c;
   }
 }

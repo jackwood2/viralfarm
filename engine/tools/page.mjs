@@ -50,10 +50,20 @@ export function pathAllowed(pathname, prefixes) {
  * A static file server over `root` on a free local port. Only paths under `prefixes` are served (null: the
  * whole root); anything else, and anything resolving outside root, is answered 404.
  */
-export async function serve(root = repoRoot, prefixes = null) {
+export async function serve(root = repoRoot, prefixes = null, onOutside = null) {
   const base = path.resolve(root), realBase = fs.realpathSync(base);
   const server = http.createServer((req, res) => {
-    const rel = decoded((req.url || '/').split('?')[0]);
+    // as the browser's proxy (`onOutside` given, see openPage): a request in absolute form names its target; only this
+    // server's own origin is served, anything else is refused here and reported, whatever API in the page sent it
+    let url = req.url || '/';
+    if (/^[a-z][a-z0-9+.-]*:/i.test(url)) {
+      let u = null;
+      try { u = new URL(url); } catch { u = null; }
+      const self = `127.0.0.1:${server.address().port}`;
+      if (!u || u.protocol !== 'http:' || u.host !== self) { onOutside?.(url); res.writeHead(403); res.end(); return; }
+      url = u.pathname + u.search;
+    }
+    const rel = decoded(url.split('?')[0]);
     const file = rel === null ? '' : path.resolve(base, '.' + rel);
     // the file's real path (links followed) must itself lie under root and inside an allowed folder's real path:
     // a symbolic link in a film's folder must not serve a file from outside it
@@ -61,10 +71,12 @@ export async function serve(root = repoRoot, prefixes = null) {
     try { real = fs.realpathSync(file); } catch { real = ''; }
     const inside = (p) => p.startsWith(realBase + path.sep);
     const allowedReal = !prefixes || prefixes.some((x) => { try { const d = fs.realpathSync(path.resolve(base, '.' + x)); return real === d || real.startsWith(d + path.sep); } catch { return false; } });
-    if (rel === null || !real || (prefixes && !pathAllowed((req.url || '/').split('?')[0], prefixes)) || !file.startsWith(base + path.sep) || !inside(real) || !allowedReal || fs.statSync(real).isDirectory()) { res.writeHead(404); res.end(); return; }
+    if (rel === null || !real || (prefixes && !pathAllowed(url.split('?')[0], prefixes)) || !file.startsWith(base + path.sep) || !inside(real) || !allowedReal || fs.statSync(real).isDirectory()) { res.writeHead(404); res.end(); return; }
     res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-store' });
     fs.createReadStream(real).pipe(res);
   });
+  // a tunnel (https, a WebSocket through the proxy) is never opened
+  server.on('connect', (req, socket) => { onOutside?.(`CONNECT ${req.url}`); socket.destroy(); });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   return { server, base: `http://127.0.0.1:${server.address().port}` };
 }
@@ -124,6 +136,26 @@ const PAGE_GUARD = `(() => {
 })();`;
 
 /**
+ * What the BROWSER process says it draws with (the DevTools protocol's SystemInfo.getInfo): the GL renderer string
+ * (with the driver's version) and WebGL's status. The film's code runs in the page and cannot reach this (it can
+ * assign `window.engineRenderer`, which the engine's driver sets: F2 of docs/verification/sandbox-gpu-2026-12-04.md).
+ * Null if the browser does not say.
+ */
+export async function browserRenderer(browser) {
+  let s;
+  try {
+    s = await browser.newBrowserCDPSession();
+    const i = await s.send('SystemInfo.getInfo');
+    const renderer = i?.gpu?.auxAttributes?.glRenderer;
+    return typeof renderer === 'string' && renderer ? { renderer, webgl: String(i?.gpu?.featureStatus?.webgl ?? '') } : null;
+  } catch {
+    return null;
+  } finally {
+    await s?.detach().catch(() => {});
+  }
+}
+
+/**
  * Opens `/engine/index.html?film=<film>` and waits until the page says it is ready.
  * Fails at once, with the page's own message, if the page reports an error, throws, or asks for a file
  * the server does not have; fails after `timeout` ms if it simply never becomes ready.
@@ -139,12 +171,24 @@ const PAGE_GUARD = `(() => {
  * `scale` (0 < scale <= 1) draws the frame at that share of 1080 x 1920: the canvas, the finishing pass and
  * the lettering are all drawn smaller, the composition is the same (engine/README.md).
  * `onPage(page, base)`, if given, runs after the page is made and before it loads anything.
- * Returns { page, browser, base, renderer, requests, failed, blocked, scale, width, height, close }.
+ * Returns { page, browser, base, renderer, pageRenderer, webgl, browserRenderer(), requests, failed, blocked, scale,
+ * width, height, close }. `renderer` is the browser process's (browserRenderer), never the page's.
  */
 export async function openPage({ film = '/engine/films/sample/film.js', root = repoRoot, mode, timeout = 60_000, log = null, onPage = null, fence = true, scale = 1 } = {}) {
   const { width, height } = framePixels(scale);
   const prefixes = fence ? filmPrefixes(film) : null;
-  const { server, base } = await serve(root, prefixes);
+  // the launch options first: a mode this engine does not know throws here, before anything is started (an error
+  // after the page server was listening left it open and kept the caller's process alive: F3 of
+  // docs/verification/sandbox-gpu-2026-12-04.md)
+  const opts = launchOptions(mode);
+  // In `chrome` mode (the system Chrome on this machine, RENDER_MODE=local-gpu-test-only: no container around it) the
+  // page server is also the browser's only proxy, loopback included: a request the request fence cannot see
+  // (navigator.sendBeacon, fetch with keepalive: measured reaching another port on 127.0.0.1, tests/
+  // render-verify-tool-localgpu.spec.ts) still reaches nothing but this server, which serves its own origin only.
+  const proxied = fence && (mode ?? process.env.ENGINE_BROWSER ?? 'chrome') === 'chrome';
+  // Refused there without being reported: the browser's own background requests (measured: Chrome opens a tunnel to
+  // its own services at start) come the same way and are not the film's.
+  const { server, base } = await serve(root, prefixes, proxied ? () => {} : null);
   // fontconfig and the browser's caches read nothing a job can write: in the image the browser uses the image's
   // own font configuration (IMAGE_FONTCONFIG, or ENGINE_FONTCONFIG if set), and HOME and the XDG folders point at
   // a fresh empty folder made for this browser and removed with it
@@ -152,10 +196,11 @@ export async function openPage({ film = '/engine/films/sample/film.js', root = r
   const env = { ...process.env, HOME: home, XDG_CONFIG_HOME: path.join(home, 'config'), XDG_CACHE_HOME: path.join(home, 'cache'), XDG_DATA_HOME: path.join(home, 'data') };
   const fontconfig = process.env.ENGINE_FONTCONFIG || (fs.existsSync(IMAGE_FONTCONFIG) ? IMAGE_FONTCONFIG : '');
   if (fontconfig) env.FONTCONFIG_FILE = fontconfig;
-  const opts = launchOptions(mode);
   let browser;
   try {
-    browser = await chromium.launch({ ...opts, env, args: [...opts.args, ...(fence ? FENCE_ARGS : [])] });
+    const proxyArgs = proxied ? [`--proxy-server=${base}`, '--proxy-bypass-list=<-loopback>'] : [];
+    const fenceArgs = !fence ? [] : proxied ? FENCE_ARGS.filter((a) => a !== '--no-proxy-server') : FENCE_ARGS;
+    browser = await chromium.launch({ ...opts, env, args: [...opts.args, ...fenceArgs, ...proxyArgs] });
   } catch (e) {
     server.close(); fs.rmSync(home, { recursive: true, force: true });
     throw e;
@@ -217,7 +262,11 @@ export async function openPage({ film = '/engine/films/sample/film.js', root = r
   try {
     const page = await newPage();
     await load(page);
-    const renderer = await page.evaluate(() => window.engineRenderer);
+    // the renderer is the browser's own word, read where the film cannot write (F2); the page's string, which the
+    // film can assign, is kept beside it only for comparison
+    const pageRenderer = await page.evaluate(() => window.engineRenderer).catch(() => null);
+    const fromBrowser = await browserRenderer(browser);
+    const renderer = fromBrowser?.renderer ?? null;
     /**
      * The film loaded again in a new browser context: a really fresh page (no storage, no history), in the same
      * browser, at `scale` (default: this page's). Returns { page, close }. Refusals and failures go to the same lists.
@@ -228,7 +277,7 @@ export async function openPage({ film = '/engine/films/sample/film.js', root = r
       try { await load(p2, sc); } catch (e) { await p2.context().close().catch(() => {}); throw e; }
       return { page: p2, close: () => p2.context().close().catch(() => {}) };
     };
-    return { page, browser, base, renderer, requests, failed, blocked, scale, width, height, fresh, close };
+    return { page, browser, base, renderer, pageRenderer, webgl: fromBrowser?.webgl ?? null, browserRenderer: () => browserRenderer(browser), requests, failed, blocked, scale, width, height, fresh, close };
   } catch (e) {
     await close();
     if (blocked.length && !e.blocked) e.blocked = blocked;

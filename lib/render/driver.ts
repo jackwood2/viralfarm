@@ -10,12 +10,21 @@
 //   2. renders the film with the worker's renderFilm (skipSync: the check above stands in for its guard), as a
 //      draft or the final: chunks, the time-only checks of REQ-TECH-33 (whose failure, `time-dependence`, refuses
 //      the video), the join with the audio.
-//   3. prints one line `VF_RESULT <json>`: { ok, sync, record, draftChecks } or { ok: false, code, message }.
+//   3. prints one line `VF_RESULT <json>`: { ok, sync, record, draftChecks } or { ok: false, code, message }, and EXITS
+//      at once, whatever is still open (F3 of docs/verification/sandbox-gpu-2026-12-04.md: an image whose engine left
+//      its page server listening after an error kept this process, and so the render and its charges, alive until
+//      RENDER_TIMEOUT_MS). This script comes from the control plane, so the exit holds for any image, old or new.
 export const DRIVER_SCRIPT = String.raw`
 import fs from 'node:fs';
-const spec = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
-const say = (o) => process.stdout.write('\nVF_RESULT ' + JSON.stringify(o) + '\n');
-try {
+const say = (o) => {
+  const line = '\nVF_RESULT ' + JSON.stringify(o) + '\n';
+  // the result is the last thing this process does: nothing left open (a server, a browser) may keep it alive
+  setTimeout(() => process.exit(0), 2000).unref();
+  process.stdout.write(line, () => process.exit(0));
+};
+let spec;
+try { spec = JSON.parse(fs.readFileSync(process.argv[2], 'utf8')); } catch (e) { say({ ok: false, code: 'error', message: 'cannot read the spec: ' + String(e && e.message || e) }); }
+if (spec) try {
   const { renderFilm } = await import('/app/worker/plan.mjs');
   const { syncReport } = await import('/app/worker/sync.mjs');
   const words = JSON.parse(fs.readFileSync(spec.words, 'utf8'));
@@ -23,7 +32,7 @@ try {
   try {
     sync = await syncReport({ film: spec.film, beats: spec.beats, words, fps: spec.fps, scale: spec.scale });
   } catch (e) {
-    if (e && e.code === 'bad-input') { say({ ok: false, code: 'bad-input', message: String(e.message) }); process.exit(0); }
+    if (e && e.code === 'bad-input') { say({ ok: false, code: 'bad-input', message: String(e.message) }); await new Promise(() => {}); }
     throw e;
   }
   const r = await renderFilm({
