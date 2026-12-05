@@ -6,6 +6,10 @@
 last session changed and why, what to do next, and any traps a new session would fall into. It is
 not a document of record; where it disagrees with the files below, they win.
 
+**Working alongside someone else? `docs/COORDINATION.md` says who holds which part right now.**
+Read it before you change anything, take a part by adding your row, and update it before you
+stop. It is authoritative over nothing.
+
 **`docs/REQUIREMENTS.md` is the single source of truth for this project.** Read it before
 making any product, scope, or architecture decision. Where anything conflicts with it — including
 your own instincts about what the product should do — that file wins.
@@ -19,6 +23,7 @@ Supporting documents, all authoritative in their own area:
 | `docs/ORCHESTRATION.md` | Agent roles and build discipline for the autonomous build — who may implement, who may mark done, who may cite an external source |
 | `docs/evidence/` | Market/competitor research and customer conversations a requirement cites — only the Source-curator role (see `ORCHESTRATION.md`) adds files here |
 | `docs/HANDOFF.md` | Session bridge only. Authoritative over nothing |
+| `docs/COORDINATION.md` | Who is working on what right now. Authoritative over nothing |
 
 ## What this project is
 
