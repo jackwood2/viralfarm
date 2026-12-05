@@ -149,16 +149,20 @@ outside the repository; below are names and non-secret values only.
    `SCREENING_HOST` to `tools/worker` now (default `127.0.0.1`; set `0.0.0.0` on Fly), for the
    screening listener only, with a body limit, request limits and timeouts since it will face the
    internet. The billing proxy stays on `127.0.0.1` whatever is set, with a test for that. Expose
-   port 443 only, TLS by Fly, forwarding to `SCREENING_PORT`; nothing else. It will be on the
-   shared branch in the next push; do not build the forwarder.
+   port 443 only, TLS by Fly, forwarding to `SCREENING_PORT`; nothing else. **It is on the shared branch now** (commit `d13b980`;
+   `tools/worker/README.md` has the setting and the limits). Do not build the forwarder.
 7. **Keys for real mode**: the Modal token is the one to use. The Anthropic key on Yesh's machine
    has a USD 10 limit and is a testing key: Yesh decides whether production gets its own. The
    ElevenLabs key is a FREE plan, which is for testing and not for commercial use: real mode with
    real customers needs a paid ElevenLabs plan first. None of this matters for `--dry`.
 8. **Real-mode settings**: `AGENT_MAX_OUTPUT_TOKENS=16000` (the value the first real video ran
    with). `JOB_HOST=modal` and `RENDER_MODE=sandbox-gpu`. The Modal images that exist were built
-   from an older tree (before the bitrate cap and the last renderer fixes): this session rebuilds
-   both and writes the two image ids here; do not use the old ids. The four Modal rate settings,
+   from an older tree (before the bitrate cap and the last renderer fixes): they were rebuilt
+   from the current code on 2026-12-05 (commit `d13b980`): **`MODAL_IMAGE_ID=im-o65YVodnGeCT4LjjLo3uJK`**
+   (processor-only, for the command container) and
+   **`MODAL_GPU_IMAGE_ID=im-YCIl0sZWmcaag7rhyHLcET`** (with the graphics card, for rendering). Use
+   these two; do not use any older id. They are rebuilt whenever `worker/` or `engine/` changes
+   (`tools/modal/build-image.sh`), and the new ids will be written here. The four Modal rate settings,
    from `docs/evidence/provider-costs.md` section 3.1: `MODAL_CPU_USD_PER_CORE_SECOND=0.0000131`,
    `MODAL_MEMORY_USD_PER_GIB_SECOND=0.00000222`, `MODAL_GPU_USD_PER_SECOND=T4:0.000150`,
    `MODAL_SANDBOX_CPU_MEMORY_MULTIPLIER=3`. The full list of what `JOB_HOST=modal` needs is in

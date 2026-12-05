@@ -221,6 +221,17 @@ No credential, an unknown one, an ended run's, or two that disagree: 401, nothin
   process is killed anyway, every request already forwarded is an `open` call in lib/credits naming its
   creator, project and run (`tests/req-prod-58.spec.ts`, a child process SIGKILLed with three requests in
   flight).
+- **The usage seen so far is recorded on the open call** (REQ-PROD-58: a call whose proxy dies is settled from it by
+  lib/credits' `settleOpenModelCalls`). With `instance` (the proxy's heartbeat instance) each call is opened naming it.
+  As a streamed reply passes, the meter reports its usage (the raw `usage` of `message_start` with each `message_delta`'s
+  fields laid over it: the streaming reference says "The token counts shown in the `usage` field of the `message_delta`
+  event are *cumulative*"), read as the settlement reads it (`readUsage`; a floor keeps its reason) and written with the
+  provider's request id through the optional `Charger.recordUsage`: the input side at once, then a grown count when
+  `usageRecordEveryMs` (5 s) has passed since the last attempt or it grew by `usageRecordEveryTokens` (1,000) (a timer
+  writes a held-back figure when the pause ends). One write in flight per call; the stream never waits for it; a failed
+  write is logged once (`call.usage_record_failed`) and tried again at the pace. Nothing more is written once the call is
+  being settled. In practice a reply reports its output count once, at the end, so what is recorded before a death is
+  usually the input side and a placeholder output count (1 to 3 tokens).
 - Every path after `openCall` ends in exactly one of `closeCall` or `abandonCall`; measuring never
   throws and leaves no unhandled rejection.
 - An error reply (status outside 2xx) with no usage is closed at cost 0.
@@ -291,7 +302,9 @@ measured; any other encoding leaves the call unconfirmed.
 - That the real SDK sends every model request to `ANTHROPIC_BASE_URL` and nothing else to Anthropic
   needs a run in a network sandbox (evidence section 4: version checks and downloads go direct).
 - Whether the API bills tokens generated before a cut-off is not documented; a cut call is left for the
-  team (abandoned, raised), never guessed.
+  team (abandoned, raised), never guessed. A call left OPEN by this proxy's death is settled from its seen usage by
+  lib/credits (above); the provider's own figure may be higher by the output written after the last record (it
+  charges "a request that was on track to succeed" whose client disconnected: provider-costs.md 1.1).
 - The probe saw `inference_geo: "global"`, `speed: "standard"`, `service_tier: "standard"` on every real
   reply; if a real reply carries another value on every call, every call becomes a floor (deducted,
   raised) until the lists are corrected.

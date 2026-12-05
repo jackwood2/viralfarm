@@ -254,8 +254,11 @@ const NEVER_READABLE = [
   // 20261205130000_free_allowance_and_plan_change.sql, 20261205130100_creator_blocks.sql
   // (docs/handover/accounts-plans-team.md): who received the free allowance, and every block and unblock
   ...['free_allowance_grants', 'creator_blocks'],
+  // 20261205140000_voice_attempts.sql (REQ-PROD-80) and 20261205150500_program_heartbeats.sql (REQ-TECH-93): each voice
+  // attempt with its provider price, and each program's heartbeat: team-only
+  ...['voice_attempts', 'program_heartbeats'],
 ];
-/** Added by the three scripts above: no privilege of any kind for anon or authenticated; what service_role holds. */
+/** Added by the scripts above: no privilege of any kind for anon or authenticated; what service_role holds. */
 const TEAM_ONLY_SINCE_DAY_2: Record<string, string[]> = {
   payments_creator_claims: ['INSERT', 'SELECT', 'UPDATE'],
   render_slot_claims: ['DELETE', 'INSERT', 'SELECT', 'UPDATE'],
@@ -264,6 +267,8 @@ const TEAM_ONLY_SINCE_DAY_2: Record<string, string[]> = {
   alert_resolutions: ['INSERT', 'SELECT'],
   free_allowance_grants: ['INSERT', 'SELECT'],
   creator_blocks: ['INSERT', 'SELECT'],
+  voice_attempts: ['INSERT', 'SELECT', 'UPDATE'],
+  program_heartbeats: ['DELETE', 'INSERT', 'SELECT', 'UPDATE'],
 };
 /** Columns that hold a cost, a rate, a lease or internal detail: never readable by a creator. */
 const SECRET_COLUMNS: Record<string, string[]> = {
@@ -278,7 +283,9 @@ const SECRET_COLUMNS: Record<string, string[]> = {
 const PRIVATE_SCHEMAS = ['ledger_private', 'jobs_private', 'ops_private', 'credits_private', 'credits_read', 'projects_private', 'payments_private', 'render_slots_private', 'container_runs_private', 'team_private', 'supabase_migrations',
   // 20261205130000 to 130200 (docs/handover/accounts-plans-team.md); team_reads, the agents' SECURITY DEFINER door, is
   // checked apart (its own test below), so the rule "no SECURITY DEFINER" still holds for every other private schema.
-  'accounts_private', 'team_logs', 'team_reads'];
+  'accounts_private', 'team_logs', 'team_reads',
+  // 20261205140000_voice_attempts.sql
+  'voice_attempts_private'];
 /** The private schemas whose functions must all be SECURITY INVOKER (every one but the agents' door). */
 const INVOKER_SCHEMAS = PRIVATE_SCHEMAS.filter((x) => x !== 'team_reads');
 
@@ -733,14 +740,26 @@ describe.skipIf(!ON)('the real Supabase project: roles, row-level security and t
       expectDenied(await api(`/rest/v1/${table}`, 'anon', { method: 'POST', body: {} }), `anon api insert ${table}`);
       expect({ table, code: await sqlDenied('authenticated', A.authId, `delete from public.${table}`) }).toEqual({ table, code: '42501' });
     }
-    // The render-slot sequence and functions: service_role only.
-    for (const role of ['anon', 'authenticated']) {
-      const { rows } = await admin.query(
-        `select has_sequence_privilege($1, 'public.render_slot_claims_id_seq', 'USAGE') as u, has_sequence_privilege($1, 'public.render_slot_claims_id_seq', 'SELECT') as s,
-                has_sequence_privilege($1, 'public.render_slot_claims_id_seq', 'UPDATE') as w`,
-        [role],
-      );
-      expect({ role, ...rows[0] }).toEqual({ role, u: false, s: false, w: false });
+    // The render-slot and voice-attempt sequences and functions: service_role only.
+    for (const seq of ['public.render_slot_claims_id_seq', 'public.voice_attempts_id_seq']) {
+      for (const role of ['anon', 'authenticated']) {
+        const { rows } = await admin.query(
+          `select has_sequence_privilege($1, $2, 'USAGE') as u, has_sequence_privilege($1, $2, 'SELECT') as s, has_sequence_privilege($1, $2, 'UPDATE') as w`,
+          [role, seq],
+        );
+        expect({ seq, role, ...rows[0] }).toEqual({ seq, role, u: false, s: false, w: false });
+      }
+    }
+    // 20261205160000_model_call_seen_usage.sql: the new columns of credit_model_calls are as closed as the table (no
+    // column grant to anyone), and its guard (credits_private) is executable by no API role.
+    const { rows: mcCols } = await admin.query(
+      `select a.attname from pg_attribute a where a.attrelid = 'public.credit_model_calls'::regclass and a.attnum > 0 and not a.attisdropped
+          and a.attname in ('proxy_instance', 'seen_usage', 'seen_at', 'partial', 'topup_entry_id', 'topup_cost_usd_micros') and a.attacl is null order by 1`,
+    );
+    expect(mcCols.map((r) => r.attname)).toEqual(['partial', 'proxy_instance', 'seen_at', 'seen_usage', 'topup_cost_usd_micros', 'topup_entry_id']);
+    for (const role of ['anon', 'authenticated', 'service_role']) {
+      const { rows } = await admin.query(`select has_function_privilege($1, 'credits_private.credit_model_calls_guard()', 'EXECUTE') as x`, [role]);
+      expect({ role, x: rows[0].x }).toEqual({ role, x: false });
     }
     const { rows: fns } = await admin.query(
       `select p.oid::regprocedure::text as sig, has_function_privilege('service_role', p.oid, 'EXECUTE') as service
@@ -751,6 +770,14 @@ describe.skipIf(!ON)('the real Supabase project: roles, row-level security and t
       { sig: 'container_runs_private.refuse_truncate()', service: false },
       { sig: 'render_slots_private.leave(uuid)', service: true },
       { sig: 'render_slots_private.take(text,uuid,text,integer,integer,uuid,uuid,boolean)', service: true },
+    ]);
+    const { rows: vfns } = await admin.query(
+      `select p.oid::regprocedure::text as sig, has_function_privilege('service_role', p.oid, 'EXECUTE') as service
+         from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'voice_attempts_private' order by 1`,
+    );
+    expect(vfns).toEqual([
+      { sig: 'voice_attempts_private.guard()', service: false },
+      { sig: 'voice_attempts_private.refuse_truncate()', service: false },
     ]);
     expect(await sqlDenied('authenticated', A.authId, `select * from render_slots_private.take('render', gen_random_uuid(), 'x', 1, 1)`)).toBe('42501');
     expect(await sqlDenied('anon', null, `select render_slots_private.leave(gen_random_uuid())`)).toBe('42501');

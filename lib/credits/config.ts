@@ -14,7 +14,8 @@ export type SettingName =
   | 'FREE_TIER_CREDITS' // REQ-MON-12: whole credits a creator without a plan gets each billing month
   | 'ROLLOVER_CAP_CREDITS' // REQ-MON-14: whole credits a paid creator may carry into the next month
   | 'BOUGHT_CREDITS_MONTHS' // REQ-MON-14 (amended): months after which what is left of a purchase expires
-  | 'OPEN_MODEL_CALL_ALERT_MINUTES'; // REQ-TECH-70: a model call open longer than this is raised to the team
+  | 'OPEN_MODEL_CALL_ALERT_MINUTES' // REQ-TECH-70: a model call open longer than this is raised to the team
+  | 'OPEN_MODEL_CALL_SETTLE_MINUTES'; // REQ-PROD-58: a call open longer than this, its proxy gone, is settled from seen usage
 
 const MIN: Record<SettingName, number> = {
   CREDIT_COVERS_USD_MICROS: 1,
@@ -24,6 +25,7 @@ const MIN: Record<SettingName, number> = {
   ROLLOVER_CAP_CREDITS: 0,
   BOUGHT_CREDITS_MONTHS: 1,
   OPEN_MODEL_CALL_ALERT_MINUTES: 1,
+  OPEN_MODEL_CALL_SETTLE_MINUTES: 1,
 };
 
 /**
@@ -43,7 +45,20 @@ const ROW: Record<SettingName, string> = {
   ROLLOVER_CAP_CREDITS: 'REQ-MON-14',
   BOUGHT_CREDITS_MONTHS: 'REQ-MON-14',
   OPEN_MODEL_CALL_ALERT_MINUTES: 'REQ-TECH-70',
+  OPEN_MODEL_CALL_SETTLE_MINUTES: 'REQ-PROD-58',
 };
+
+/**
+ * OPEN_MODEL_CALL_SETTLE_MINUTES: how long a model call must have been open, its billing proxy gone, before it is
+ * settled from the usage the proxy recorded (lib/credits settleOpenModelCalls). Unset: the value of
+ * OPEN_MODEL_CALL_ALERT_MINUTES, so a call is settled at the moment it would otherwise have been raised, and the team
+ * gets one alert for it, not two. A PLACEHOLDER; the proxy's death is judged from its heartbeat, so it may be short.
+ */
+export function settleMinutes(env: Env = process.env): number {
+  const raw = env.OPEN_MODEL_CALL_SETTLE_MINUTES;
+  if (raw === undefined || raw.trim() === '') return readSetting('OPEN_MODEL_CALL_ALERT_MINUTES', env);
+  return readSetting('OPEN_MODEL_CALL_SETTLE_MINUTES', env);
+}
 
 /** A setting as a whole number, or a CreditsError('config') naming it. */
 export function readSetting(name: SettingName, env: Env = process.env): number {

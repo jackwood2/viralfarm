@@ -67,7 +67,9 @@ export const ALERT_SENTENCES: Record<string, string> = {
   // Model calls through the billing proxy (lib/credits, lib/gateway).
   model_call_floor: 'A model call was charged at a floor, not at the tokens the provider reported (its usage was not fully read); check its cost against the provider\'s console.',
   model_call_abandoned: 'A model call\'s charge could not be written; it is kept as a charge pending and taken by the scheduler, or settled by hand if no cost was measured.',
-  model_call_open: 'A model call has been open too long: the billing proxy stopped between forwarding it and charging its reply. Settle it by hand at the provider\'s cost (settleModelCallByHand).',
+  model_call_open: 'A model call has been open too long: the billing proxy stopped between forwarding it and charging its reply, before any usage of the reply reached it (or what it saw could not be priced), so nothing was charged. Settle it by hand at the provider\'s cost (settleModelCallByHand).',
+  model_call_settled_partial: 'A model call\'s billing proxy died while the reply was streaming; the call was charged automatically from the usage the proxy had recorded. The provider\'s true figure may be slightly higher (output after the last record is not counted).',
+  model_call_rest_charged: 'A model call settled from partial usage was later measured in full by its billing proxy (it came back); the rest was charged once.',
   gateway_spill_rejected: 'A line of the billing proxy\'s spill file failed its checksum and was not charged; check the file.',
   // Projects (lib/projects).
   project_turn_crashed: 'A worker died during a creator\'s turn; the turn carried on from its last save. What the lost work cost the creator was charged and may be given back by hand.',

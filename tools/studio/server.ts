@@ -13,6 +13,7 @@ import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import pg from 'pg';
 import { balance, creatorReport, CreditsCharger, CreditsError, formatCredits, projectReport } from '../../lib/credits';
+import { alertingProblemReporter } from '../../lib/ops';
 import { guardPool } from '../../lib/db';
 import { createGateway } from '../../lib/gateway';
 import {
@@ -119,7 +120,8 @@ async function main(): Promise<void> {
   const media = new FfmpegMedia();
   const runner = createSdkRunner({
     gateway: gw, sessions,
-    tools: { renderer: tools.renderer, voice: tools.voice, viewer: tools.viewer, balanceOf: (c) => balance(pool, c, { env }) },
+    // REQ-PROD-81: the agent's report_problem tool and its instructions paragraph; each report is an alert of its own kind.
+    tools: { renderer: tools.renderer, voice: tools.voice, viewer: tools.viewer, balanceOf: (c) => balance(pool, c, { env }), reporter: alertingProblemReporter(pool) },
     settings: cfg.runnerSettings, scratchDir: path.join(cfg.dataDir, 'scratch'),
     baseEnv: { PATH: process.env.PATH, LANG: 'C.UTF-8' },
     log: (e) => log({ src: 'runner', ...(e as unknown as Record<string, unknown>) }),

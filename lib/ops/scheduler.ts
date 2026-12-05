@@ -31,7 +31,8 @@ import type pg from 'pg';
 import { findSecret } from '../host/secrets';
 import { expireLeases, sweepStaleJobs, loadJobsConfig, type JobsConfig } from '../jobs';
 import { loadLedgerConfig, type LedgerConfig } from '../ledger';
-import { chargePendingModelCalls, expireDuePurchases, raiseOpenModelCalls, type Env as CreditsEnv } from '../credits';
+import { chargePendingModelCalls, expireDuePurchases, raiseOpenModelCalls, settleOpenModelCalls, type Env as CreditsEnv } from '../credits';
+import { loadWatchConfig } from './watch';
 import { purgeDeleted, sweepStrays, type ProjectStore } from '../projects';
 import { PLACEHOLDER_VOICE_UNCONFIRMED_AFTER_SECONDS, raiseUnansweredVoiceAttempts } from '../voice/attempts';
 import { deliverAlerts } from './alerts';
@@ -378,17 +379,25 @@ export function opsTasks(
  *                               cost has that cost deducted, once (row lock, and the key model_call:<call id>)
  *   expire_due_purchases        lib/credits expireDuePurchases (C3-2): the expiry entry of each purchase past its expiry
  *                               (the creator's lock, one entry per purchase); the balance left it out already
- *   raise_open_model_calls      lib/credits raiseOpenModelCalls (F5): one alert per call open too long (a unique index)
+ *   raise_open_model_calls      first lib/credits settleOpenModelCalls (REQ-PROD-58): each call left open by a billing
+ *                               proxy whose heartbeat is gone (older than HEARTBEAT_STALE_SECONDS, or stopped) is charged
+ *                               from the usage the proxy recorded, once, with one alert; judged only once this task has
+ *                               reached the database for HEARTBEAT_STALE_SECONDS in a row (after an outage every beat is
+ *                               old). Then raiseOpenModelCalls (F5): one alert per call still open too long (a unique
+ *                               index), leaving out calls due for that settlement
  *   raise_voice_unconfirmed     lib/voice raiseUnansweredVoiceAttempts (REQ-PROD-80): one voice_unconfirmed alert per
  *                               voice attempt left awaiting the provider's answer past VOICE_UNCONFIRMED_AFTER_SECONDS
  *                               (our process died during the request), settled in the same transaction (a row lock)
  * A run that fails some calls throws after the rest are done, so the heartbeat records the failure and the next run
  * tries them again. Each holds one connection at a time.
  */
-export function creditsTasks(db: pg.Pool, options: { config?: CreditsTaskConfig; env?: CreditsEnv } = {}): ScheduledTask[] {
+export function creditsTasks(db: pg.Pool, options: { config?: CreditsTaskConfig; env?: CreditsEnv; heartbeatStaleSeconds?: number } = {}): ScheduledTask[] {
   const config = options.config ?? loadCreditsTaskConfig();
   const intervals = config.intervals;
   const env = options.env;
+  const staleSeconds = options.heartbeatStaleSeconds ?? loadWatchConfig(env ?? process.env).staleSeconds;
+  // Since when this task has reached the database without a gap (performance.now(), a monotonic clock).
+  const reach = { upSince: null as number | null, lastRun: null as number | null };
   return [
     {
       name: 'charge_pending_model_calls',
@@ -410,7 +419,25 @@ export function creditsTasks(db: pg.Pool, options: { config?: CreditsTaskConfig;
     {
       name: 'raise_open_model_calls',
       intervalSeconds: intervals.raise_open_model_calls,
-      run: async () => ({ raised: (await raiseOpenModelCalls(db, { env })).length }),
+      run: async () => {
+        const t = performance.now();
+        if (reach.lastRun !== null && t - reach.lastRun > Math.max(intervals.raise_open_model_calls * 3000, staleSeconds * 1000)) reach.upSince = null;
+        try {
+          if (reach.upSince === null) reach.upSince = t;
+          const judge = t - reach.upSince >= staleSeconds * 1000;
+          const s = judge ? await settleOpenModelCalls(db, { env, staleSeconds }) : null;
+          const raised = (await raiseOpenModelCalls(db, { env, staleSeconds })).length;
+          reach.lastRun = performance.now();
+          if (s?.failed.length) throw new Error(`${s.failed.length} open model call(s) could not be settled from their seen usage (${s.settled.length} settled); first: ${s.failed[0].error}`);
+          return {
+            raised, settledFromSeen: s?.settled.length ?? 0, unpriced: s?.unpriced.length ?? 0,
+            settledMicroUsd: s?.settled.reduce((a, c) => a + c.costUsdMicros, 0) ?? 0, judged: judge ? 1 : 0,
+          };
+        } catch (e) {
+          reach.upSince = null; // the database failed us: judge proxies dead again only after a stale period
+          throw e;
+        }
+      },
     },
     {
       name: 'raise_voice_unconfirmed',
