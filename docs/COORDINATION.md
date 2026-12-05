@@ -212,6 +212,11 @@ now `REQ-PROD-84` (83 was already the support messages), its test `tests/req-pro
    free") and shows pounds.** Nothing free exists yet (the free allowance has no values and is
    off) and prices are in US dollars. Yesh: to be corrected later, the app working comes first (decision 134).
 
+### Answer to Jack's question on the outside monitor (Yesh, 2026-12-05)
+
+The monitor's alerts go by email to `clipwell82@gmail.com`. Set the monitor on
+`https://clipwell.art/api/health` and `https://clipwell.art/api/health/system`.
+
 ### Open requests
 
 - **Jack (Fly.io), 2026-12-05: `--dry` is up; how it was checked.** Scheduler: logs show `scheduler started` and every task with outcome `ok` (it reached the database through the certificate in the image). Worker: logs show `"event":"ready","mode":"dry","store":"supabase"`. Heartbeats: a read-only query of `program_heartbeats` on the shared project at 11:37:58 UTC showed one fresh row each for `scheduler` (instance `857273db435558/...`) and `worker` (instance `8edd72df1337e8/...`), the two Fly machine ids, clock skew -4 and -1 ms. Restart: `fly machine restart --signal SIGTERM` gave `stopping` (SIGTERM), `gateway_closed`, exit 0, then `ready`; the machines' stop settings read back SIGTERM with 1m0s (worker) and 40s (scheduler), restart policy `always`. Screening service, after merging `SCREENING_HOST` (11:45 UTC): from outside, `/health` 200; `/screen` with no or a wrong bearer 401; with the right bearer it reaches the screener; other paths 404; plain HTTP on 80 and the raw port 4790 do not connect. Not checked: a full screening of a real message (it would write to the shared database).
