@@ -4,7 +4,7 @@
 # Built from the REPOSITORY ROOT as context:
 #   fly deploy --config deploy/fly/worker.fly.toml      (the dockerfile path is in the toml)
 # The build context is cut down by deploy/fly/Dockerfile.dockerignore, and only the folders listed below are copied in:
-# no .env, no web/, no tests/, no docs/. No setting and no key is baked into the image: every one is a Fly secret
+# no .env, no web/, no tests/ beyond tests/helpers, no docs/. No setting and no key is baked into the image: every one is a Fly secret
 # (deploy/fly/README.md). The database certificate is public and is put in the image (Orchestrator session's answer,
 # 2026-12-05): copied to deploy/fly/certs/supabase-ca.crt before the build, git-ignored there.
 
@@ -31,6 +31,8 @@ COPY lib ./lib
 COPY tools ./tools
 COPY engine ./engine
 COPY worker ./worker
+# --dry runs a scripted model and a stand-in upstream from tests/helpers (tools/studio/dry.ts imports them).
+COPY tests/helpers ./tests/helpers
 COPY deploy/fly/certs/supabase-ca.crt /app/certs/supabase-ca.crt
 
 # Run as the image's unprivileged user. Its data folder (workspaces, scratch, the billing proxy's spill file) is on the

@@ -8,7 +8,7 @@ The settings below follow the Orchestrator session's answers in `docs/COORDINATI
 | File | What |
 |---|---|
 | `Dockerfile` | One image for both: Node 22, ffmpeg, the back-end modules, the database certificate. No setting or key |
-| `Dockerfile.dockerignore` | The build context: only `package*.json`, `tsconfig.json`, `lib/`, `tools/`, `engine/`, `worker/` and the certificate (never `.env`) |
+| `Dockerfile.dockerignore` | The build context: only `package*.json`, `tsconfig.json`, `lib/`, `tools/`, `engine/`, `worker/`, `tests/helpers/` (the scripted model `--dry` runs) and the certificate (never `.env`) |
 | `worker.fly.toml` | App `viralfarm-worker`: shared CPU, 2 GB, SIGTERM with 60 s, restart always, `--dry`; port 443 only for the screening service |
 | `scheduler.fly.toml` | App `viralfarm-scheduler`: shared CPU, 512 MB, SIGTERM with 40 s, restart always, no public address |
 | `deploy.sh` | `deploy.sh worker`, `deploy.sh scheduler`, `deploy.sh stop worker` (scale to 0: stops the spending) |
@@ -31,7 +31,9 @@ when Yesh says so; then:
 
 Not secret, in the tomls' `[env]`: `PROJECT_STORE=supabase`, `PROJECT_STORE_BUCKET=project-files`,
 `JOB_HOST=modal`, `WORKER_MAX_TURNS=4`, `AGENT_MODEL=claude-sonnet-5-5`, `SCREEN_MODEL=claude-haiku-5-5`,
-`SCREENING_HOST=0.0.0.0`, `SCREENING_PORT=4790` (worker); `EXPECTED_PROGRAMS=worker:1,scheduler:1` (scheduler; `web`
+`SCREENING_HOST=0.0.0.0`, `SCREENING_PORT=4790`, and the product and limit settings that have no default in code
+(`PROJECT_LEASE_MS`, `MEDIA_LINK_SECONDS`, the `*_MAX_*` limits, the credit settings: the values of
+`web/local.settings.env`, test values for Yesh to confirm; the web app on Vercel must use the same) (worker); `EXPECTED_PROGRAMS=worker:1,scheduler:1` (scheduler; `web`
 left out: on Vercel it runs as short-lived functions). In the image: `DATABASE_CA_FILE=/app/certs/supabase-ca.crt`,
 `WORKER_DATA_DIR=/app/tmp/worker`, `NODE_ENV=production`.
 
@@ -63,7 +65,8 @@ ones), `MODAL_CPU_USD_PER_CORE_SECOND=0.0000131`, `MODAL_MEMORY_USD_PER_GIB_SECO
    - `fly logs --app viralfarm-worker --no-tail`: no `refusing to start`.
    - the heartbeats: in the database, `program_heartbeats` has a fresh row for `scheduler` and for `worker`
      (read-only query), and the web app's `/api/health/system` answers 200 once it is deployed.
-7. Restart check: `fly machine restart <id> --app viralfarm-worker`, and see a clean stop then a start in the logs.
+7. Restart check: `fly machine restart <id> --app viralfarm-worker --signal SIGTERM` (without `--signal` flyctl sends
+   SIGINT), and see `stopping` with `SIGTERM`, `gateway_closed`, exit code 0, then `ready` in the logs.
 
 ## Cost (spending limit: USD 10, shared with the other session; record every spend in `docs/COORDINATION.md`)
 

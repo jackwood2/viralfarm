@@ -42,6 +42,28 @@ kill_timeout = 60
   SCREEN_MODEL = "claude-haiku-5-5"
   SCREENING_HOST = "0.0.0.0"      # the screening listener only; the billing proxy stays on 127.0.0.1 whatever is set
   SCREENING_PORT = "4790"
+  # Product and limit settings with no default in code, the same values as web/local.settings.env (test values; the web
+  # app on Vercel must use the same ones). For Yesh to confirm before real mode.
+  PROJECT_LEASE_MS = "60000"
+  MEDIA_LINK_SECONDS = "300"
+  REFERENCE_MAX_PIXELS = "1000000"
+  REFERENCE_MAX_COUNT = "5"
+  CODE_MAX_FILES = "50"
+  CODE_MAX_FILE_BYTES = "262144"
+  CODE_MAX_TOTAL_BYTES = "1048576"
+  VOICE_MAX_FILES = "8"
+  VOICE_MAX_FILE_BYTES = "20000000"
+  VIDEO_MAX_BYTES = "200000000"
+  LOW_CREDITS_THRESHOLD = "20"
+  AGENT_MAX_TURNS = "40"
+  CREDIT_COVERS_USD_MICROS = "500"
+  CREDITS_PER_USD = "1000"
+  PLAN_MONTHLY_CREDITS = "20000"
+  FREE_TIER_CREDITS = "0"
+  ROLLOVER_CAP_CREDITS = "5000"
+  BOUGHT_CREDITS_MONTHS = "12"
+  VOICE_RETRIES = "2"
+  VOICE_MAX_CHARACTERS = "1000"
 
 # The screening service, for the web app on Vercel (SCREENING_URL=https://viralfarm-worker.fly.dev): port 443 only, TLS
 # by Fly, forwarded to SCREENING_PORT. No port 80, nothing else exposed. Every /screen request needs the bearer
