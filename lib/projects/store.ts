@@ -1,6 +1,6 @@
 // Where a project's files are kept (REQ-PROD-69, REQ-TECH-74): a small object-storage interface. The
-// local-folder implementation below is for tests and this machine; Supabase Storage is one more
-// implementation later. The agent never holds a ProjectStore: only the control plane writes to it.
+// local-folder implementation below is for tests and this machine; Supabase Storage (supabase-store.ts,
+// REQ-TECH-90) is the other. The agent never holds a ProjectStore: only the control plane writes to it.
 //
 // A key is a relative path of plain parts, e.g. `projects/<project id>/video/<file id>.mp4`.
 import fs from 'node:fs';
@@ -25,6 +25,47 @@ export interface ProjectStore {
   move(from: string, to: string): Promise<void>;
   /** Every key under the prefix (a folder of keys), sorted. */
   list(prefix: string): Promise<string[]>;
+}
+
+/** A link to one stored object that works without our keys until `expiresAt` (REQ-TECH-90). */
+export interface MediaLink {
+  url: string;
+  expiresAt: string;
+}
+
+/** Signs links to stored objects. Only the back end holds one; it signs after checking the project is the creator's (read.ts). */
+export interface MediaLinkSigner {
+  /** A link to the object that works for `seconds` (a whole number, at least 1), then fails. Throws if there is no object. */
+  signLink(key: string, seconds: number): Promise<MediaLink>;
+}
+
+/**
+ * The error every store throws for an object that is not there: code `ENOENT`, as the local folder's file system gives it.
+ * Callers tell "missing" from "failed" with isMissingObject.
+ */
+export class MissingObjectError extends Error {
+  readonly code = 'ENOENT';
+  constructor(key: string) {
+    super(`no stored object at ${key}`);
+    this.name = 'MissingObjectError';
+  }
+}
+
+/** True when the error says the object is not there (from any store), not that the store failed. */
+export function isMissingObject(e: unknown): boolean {
+  return typeof e === 'object' && e !== null && (e as { code?: unknown }).code === 'ENOENT';
+}
+
+/**
+ * Removes every stored file of a project (REQ-TECH-90: "deleting a project removes its files"). Returns how many were
+ * removed. The project's rows are not touched here (the tables refuse deletes; see README, "Not built").
+ */
+export async function removeProjectFiles(store: ProjectStore, projectId: string): Promise<number> {
+  const all = await store.list(keys.project(projectId));
+  const many = (store as Partial<{ deleteMany(keys: string[]): Promise<void> }>).deleteMany;
+  if (typeof many === 'function') await many.call(store, all);
+  else for (const k of all) await store.delete(k);
+  return all.length;
 }
 
 const PART = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/;

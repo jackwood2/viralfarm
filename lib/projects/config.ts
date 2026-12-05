@@ -14,7 +14,8 @@ export type ProjectSetting =
   | 'VOICE_MAX_FILES' // REQ-TECH-74: voice audio files kept with one version
   | 'VOICE_MAX_FILE_BYTES' // REQ-TECH-74: bytes in one voice audio file
   | 'VIDEO_MAX_BYTES' // REQ-TECH-74: bytes in the stored video file
-  | 'PROJECT_LEASE_MS'; // REQ-TECH-75: how long a worker holds a project without renewing; after it, another worker takes it
+  | 'PROJECT_LEASE_MS' // REQ-TECH-75: how long a worker holds a project without renewing; after it, another worker takes it
+  | 'MEDIA_LINK_SECONDS'; // REQ-TECH-90: how long a signed link to a creator's video or reference picture works
 
 const ROW: Record<ProjectSetting, string> = {
   REFERENCE_MAX_PIXELS: 'REQ-PROD-69',
@@ -26,6 +27,7 @@ const ROW: Record<ProjectSetting, string> = {
   VOICE_MAX_FILE_BYTES: 'REQ-TECH-74',
   VIDEO_MAX_BYTES: 'REQ-TECH-74',
   PROJECT_LEASE_MS: 'REQ-TECH-75',
+  MEDIA_LINK_SECONDS: 'REQ-TECH-90',
 };
 
 /** A setting as a whole number of at least 1, or a ProjectsError('config') naming it. */

@@ -10,7 +10,9 @@
 // intervals, ALERT_WEBHOOK_URL, ...), lib/jobs' and lib/ledger's, and lib/credits' (CREDIT_COVERS_USD_MICROS,
 // CREDITS_PER_USD, BOUGHT_CREDITS_MONTHS, OPEN_MODEL_CALL_ALERT_MINUTES: read by each run, so a credits task whose
 // settings are missing fails each run, with its heartbeat saying why, and the other tasks go on);
-// PROJECT_STORE_DIR (optional: the projects' local-folder store; when set, lib/projects' two sweeps run too:
+// PROJECT_STORE (optional: `local` with PROJECT_STORE_DIR, or `supabase` with SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY and
+// PROJECT_STORE_BUCKET: lib/projects' projectStoreFromEnv) or, as before, PROJECT_STORE_DIR alone (the local-folder
+// store); when either is set, lib/projects' two sweeps run too:
 // projectsTasks, sweep_project_strays and purge_deleted_project_files, at SWEEP_PROJECT_STRAYS_INTERVAL_SECONDS and
 // PURGE_DELETED_PROJECT_FILES_INTERVAL_SECONDS); SCHEDULER_POLL_MS (default 1000: how often due tasks are looked
 // for); SCHEDULER_STOP_GRACE_MS (default 30000: how long runs in progress may take to finish after SIGTERM before the
@@ -24,7 +26,7 @@
 // both runs in one, and the other logs it `busy`. Each copy needs its own pool of poolNeeded(tasks) connections.
 import pg from 'pg';
 import { createLogger, createScheduler, creditsTasks, errorText, opsTasks, poolNeeded, projectsTasks, realClock, type RunOutcome, type ScheduledTask } from '../../lib/ops';
-import { LocalDirProjectStore } from '../../lib/projects';
+import { LocalDirProjectStore, projectStoreFromEnv } from '../../lib/projects';
 
 function whole(name: string, d: number): number {
   const raw = process.env[name];
@@ -57,10 +59,10 @@ async function main(): Promise<number> {
   const logger = createLogger({ component: 'scheduler' });
   // The pool's size from the tasks' own needs (the scheduler refuses a smaller one): the task lists are built once
   // without a pool only to count, then for real.
-  // The project files' sweeps need the projects' store: run only where PROJECT_STORE_DIR names it (the local-folder
-  // store; Supabase Storage is not built). Without it the six tasks above run alone.
+  // The project files' sweeps need the projects' store: run only where PROJECT_STORE (or PROJECT_STORE_DIR alone) names
+  // it. Without it the six tasks above run alone.
   const storeDir = process.env.PROJECT_STORE_DIR?.trim();
-  const store = storeDir ? new LocalDirProjectStore(storeDir) : null;
+  const store = process.env.PROJECT_STORE?.trim() ? projectStoreFromEnv(process.env).store : storeDir ? new LocalDirProjectStore(storeDir) : null;
   const build = (db: pg.Pool): ScheduledTask[] => [...opsTasks(db, { log: logger.log }), ...creditsTasks(db), ...(store ? projectsTasks(db, store) : [])];
   const pool = new pg.Pool({ connectionString: url, max: poolNeeded(build({} as pg.Pool)) });
   pool.on('error', (e) => line({ level: 'error', message: 'idle database connection failed', error: errorText(e) }));

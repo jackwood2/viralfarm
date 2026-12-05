@@ -1,13 +1,14 @@
 // Reading a project back, as the creator's own pages show it (the public read API; tools/studio uses it): the creator's
 // projects, the conversation (what was sent and what came back, without cost or internal reasons), the code versions
-// with their time, a range of the stored video, and a reference picture. Every read checks the project is the
-// creator's; nothing here writes.
+// with their time, a range of the stored video, a reference picture, and signed links to the video and the references
+// (REQ-TECH-90). Every read checks the project is the creator's; nothing here writes.
 import type { Db } from './db';
 import { isUuid } from './db';
 import { ProjectsError } from './errors';
 import { assertOwner } from './projects';
-import type { ProjectStore } from './store';
+import { isMissingObject, type MediaLink, type MediaLinkSigner, type ProjectStore } from './store';
 import { imageInfo, type ImageFormat } from './media';
+import { readProjectSetting, type Env } from './config';
 import type { ProjectStatus, Wants } from './types';
 
 export interface ProjectListItem { id: string; title: string | null; status: ProjectStatus; createdAt: string }
@@ -129,6 +130,75 @@ export async function readVideo(
   const end = Math.min(asked, total - 1);
   const bytes = await deps.store.getRange(row.storage_key, start, end);
   return { fileId: row.id, total, start, end, bytes, sha256: row.sha256 };
+}
+
+export interface VideoLink {
+  fileId: string;
+  /** Works without our keys until `expiresAt` (MEDIA_LINK_SECONDS), then fails. Plays and seeks (it answers ranges). */
+  url: string;
+  expiresAt: string;
+  /** The video's length: what one full fetch of the link sends (REQ-TECH-90: what is sent is counted per creator). */
+  bytes: number;
+  sha256: string;
+}
+
+/**
+ * REQ-TECH-90: a link to the project's kept video, signed for this creator after checking the project is theirs, valid
+ * for MEDIA_LINK_SECONDS. `fileId`, when given, must be the kept one. Another creator's project, or no kept video:
+ * 'not_found', and nothing is signed. (readVideo, above, stays: the studio reads ranges through the back end.)
+ */
+export async function videoLink(
+  deps: { db: Db; links: MediaLinkSigner; env?: Env },
+  input: { projectId: string; creatorId: string; fileId?: string },
+): Promise<VideoLink> {
+  const seconds = readProjectSetting('MEDIA_LINK_SECONDS', deps.env);
+  await assertOwner(deps.db, input.projectId, input.creatorId);
+  if (input.fileId !== undefined && !isUuid(input.fileId)) throw new ProjectsError('fileId must be a UUID', 'invalid');
+  const row = (await deps.db.query(
+    `select id, storage_key, sha256, bytes from public.project_files where project_id = $1 and kind = 'video' and deleted_at is null and ($2::uuid is null or id = $2)`,
+    [input.projectId, input.fileId ?? null],
+  )).rows[0];
+  if (!row) throw new ProjectsError('no such video kept for this project', 'not_found');
+  const link = await signOrNotFound(deps.links, row.storage_key, seconds, 'the kept video');
+  return { fileId: row.id, url: link.url, expiresAt: link.expiresAt, bytes: Number(row.bytes), sha256: row.sha256 };
+}
+
+export interface ReferenceLink {
+  referenceId: string;
+  url: string;
+  expiresAt: string;
+  format: ImageFormat;
+  width: number;
+  height: number;
+  bytes: number;
+}
+
+/** REQ-TECH-90: a link to one of the project's kept reference pictures, signed as videoLink signs. */
+export async function referenceLink(
+  deps: { db: Db; links: MediaLinkSigner; env?: Env },
+  input: { projectId: string; creatorId: string; referenceId: string },
+): Promise<ReferenceLink> {
+  const seconds = readProjectSetting('MEDIA_LINK_SECONDS', deps.env);
+  await assertOwner(deps.db, input.projectId, input.creatorId);
+  if (!isUuid(input.referenceId)) throw new ProjectsError('referenceId must be a UUID', 'invalid');
+  const row = (await deps.db.query(
+    `select id, storage_key, width, height, bytes from public.project_files where id = $1 and project_id = $2 and kind = 'reference' and deleted_at is null`,
+    [input.referenceId, input.projectId],
+  )).rows[0];
+  if (!row) throw new ProjectsError('no such reference picture kept for this project', 'not_found');
+  const ext = String(row.storage_key).split('.').pop();
+  const format: ImageFormat = ext === 'jpg' || ext === 'jpeg' ? 'jpeg' : ext === 'gif' ? 'gif' : ext === 'webp' ? 'webp' : 'png';
+  const link = await signOrNotFound(deps.links, row.storage_key, seconds, 'the reference picture');
+  return { referenceId: row.id, url: link.url, expiresAt: link.expiresAt, format, width: row.width, height: row.height, bytes: Number(row.bytes) };
+}
+
+async function signOrNotFound(links: MediaLinkSigner, key: string, seconds: number, what: string): Promise<MediaLink> {
+  try {
+    return await links.signLink(key, seconds);
+  } catch (e) {
+    if (isMissingObject(e)) throw new ProjectsError(`${what} is recorded but not in storage`, 'not_found');
+    throw e;
+  }
 }
 
 /** A kept reference picture of the project: its bytes as stored (encoded again on arrival) and its format and size. */

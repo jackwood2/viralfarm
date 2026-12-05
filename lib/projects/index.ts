@@ -4,7 +4,11 @@ export * from './types';
 export { ProjectsError, type ProjectsErrorCode } from './errors';
 export { CREATOR_TAG, escapeCreatorText, creatorBlock } from './creator-text';
 export { readProjectSetting, copyOutLimits, type ProjectSetting, type CopyOutLimits, type Env } from './config';
-export { LocalDirProjectStore, assertKey, keys, type ProjectStore } from './store';
+export {
+  LocalDirProjectStore, assertKey, keys, isMissingObject, removeProjectFiles, MissingObjectError,
+  type ProjectStore, type MediaLink, type MediaLinkSigner,
+} from './store';
+export { SupabaseProjectStore, StorageRequestError, projectStoreFromEnv, mediaLinkSeconds, type SupabaseProjectStoreOptions } from './supabase-store';
 export { FfmpegMedia, imageInfo, fitWithin, looksLikeMp4, pictureStructureFault, MAX_DECODE_PIXELS, type ImageShrinker, type FrameExtractor, type ImageInfo, type ImageFormat } from './media';
 export { PostgresSessionRecordStore, sessionResumable, type PostgresSessionRecordStoreOptions } from './sessions';
 export { copyOut, restoreVersion, takeVideo, CODE_EXTENSIONS, VOICE_EXTENSIONS, VOICE_WORDS_SUFFIX, type ManifestEntry, type CopyOut } from './workspace';
@@ -36,6 +40,10 @@ export {
   codeVersions,
   readVideo,
   readReference,
+  videoLink,
+  referenceLink,
+  type VideoLink,
+  type ReferenceLink,
   type ProjectListItem,
   type ConversationItem,
   type CodeVersionItem,

@@ -58,7 +58,17 @@ At a balance of zero or below, nothing is screened or queued and only `add_credi
   `codeVersions(db, {projectId, creatorId})` (newest first, with their time and files);
   `readVideo({db, store}, {projectId, creatorId, fileId?, range?: {start, end?}})` (the kept video or a range
   of it, `end` included and clipped; only those bytes are read from storage); `readReference({db, store},
-  {projectId, creatorId, referenceId})`.
+  {projectId, creatorId, referenceId})`; `videoLink({db, links, env}, {projectId, creatorId, fileId?})` and
+  `referenceLink({db, links, env}, {projectId, creatorId, referenceId})` (`REQ-TECH-90`: a link the back end signs
+  after the same ownership check, valid for `MEDIA_LINK_SECONDS`; another creator's project or no kept file:
+  `not_found`, and nothing is signed; each answer carries the file's `bytes`, what one full fetch sends).
+- Storage (`store.ts`, `supabase-store.ts`): `ProjectStore` with two implementations, `LocalDirProjectStore` (a folder)
+  and `SupabaseProjectStore` (`REQ-TECH-90`: one private bucket on Supabase Storage, its REST API through fetch and
+  node:http, the secret key; also a `MediaLinkSigner`); `projectStoreFromEnv(env)` (`PROJECT_STORE=local` with
+  `PROJECT_STORE_DIR`, or `supabase` with `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `PROJECT_STORE_BUCKET`) →
+  `{store, links}`; `mediaLinkSeconds(env)`; `removeProjectFiles(store, projectId)` (every file of a project);
+  `isMissingObject(e)` (both stores throw code `ENOENT` for a missing object); `SupabaseProjectStore.ensurePrivateBucket`
+  (run by `tools/storage/setup-supabase.ts`).
 - `filmFileRefusal(path, bytes, limits?, others?)`, `filmRulesText(limits?)` (`film-rules.ts`): which film files
   are kept. ONE rule: the copy-out applies it at every save, and the agent's `write_file` asks it (through
   `TurnHooks.checkWrite`, with the project's limits and the film's other files) before writing, so a file the
@@ -85,6 +95,7 @@ At a balance of zero or below, nothing is screened or queued and only `add_credi
 | `REQ-TECH-75` | `tests/req-tech-75.spec.ts` | a killed worker: another goes on from the last save in the same conversation with `{kind:'resume'}`, every charge on the balance; with `load` throwing, a new conversation starts from the saved files with the input as sent and a `recap` beside it; a runner that answers `resume_failed` gets a new conversation with the recap at once, in the same turn (`session_record_unresumable` raised, `fresh_after_loss` set); a worker cut off from its lease writes nothing; one open turn per project in the database |
 | `REQ-TECH-76` | `tests/req-tech-76.spec.ts` | a project paused on worker A resumes on worker B (fresh runner, empty disk) from the stored record; repeated entries kept once; a failed write raises `session_record_write_failed`, marks the record incomplete, and the turn finishes |
 | `REQ-TECH-77` (project) | `tests/projects-db.spec.ts` | a project's screening and model entries name it; `lib/credits`' `projectReport` shows each kind; the turn's recorded cost matches |
+| `REQ-TECH-90` | `tests/project-store.spec.ts`, `tests/project-store-supabase.spec.ts`; on the real project `tests/req-tech-90.spec.ts` (`SUPABASE_REMOTE_TESTS=1`) | the store's suite (`tests/helpers/project-store-suite.ts`) on the folder, on a local stand-in of the Storage API, and on the real project; a visitor, another creator and the owner, each through the Storage API with the publishable key and their own token, cannot list, read, sign or write the bucket; no storage policy names `anon`, `authenticated` or PUBLIC; a link signed for the owner works for `MEDIA_LINK_SECONDS` and then fails, another creator gets none; deleting a project's files removes them; retries with a limit, nothing secret in an error, a 60 MB file up and down with about 1 MB held |
 | grants, RLS, guards | `tests/projects-db.spec.ts` | under plain Postgres and both Supabase default-privilege set-ups: private trigger functions, no sequence privilege for API roles, service_role without DELETE/TRUNCATE/REFERENCES/TRIGGER, the library working as service_role; a creator reads only their own projects and never a cost, a watermark, a lease token, an internal reason or the record; closed turns, inputs, versions and files change only as allowed; nothing deleted or truncated, the owner included |
 
 Media helpers: `tests/projects-media.spec.ts`.
@@ -156,7 +167,9 @@ so). A recorded video the worker moved meanwhile is left where it is.
 
 `REFERENCE_MAX_PIXELS`, `REFERENCE_MAX_COUNT` (named in `REQ-PROD-69`); `CODE_MAX_FILES`,
 `CODE_MAX_FILE_BYTES`, `CODE_MAX_TOTAL_BYTES`, `VOICE_MAX_FILES`, `VOICE_MAX_FILE_BYTES`, `VIDEO_MAX_BYTES`
-(the "limits on size and number of files" of `REQ-TECH-74`; names are this module's); `PROJECT_LEASE_MS`.
+(the "limits on size and number of files" of `REQ-TECH-74`; names are this module's); `PROJECT_LEASE_MS`;
+`MEDIA_LINK_SECONDS` (`REQ-TECH-90`). The store: `PROJECT_STORE`, `PROJECT_STORE_DIR`, `PROJECT_STORE_BUCKET`, `SUPABASE_URL`,
+`SUPABASE_SERVICE_ROLE_KEY`.
 
 ## Stand-ins (not the real thing)
 
@@ -164,8 +177,21 @@ so). A recorded video the worker moved meanwhile is left where it is.
 - **Screening**: `StandInScreener` refuses text containing `HARMFUL` and charges its call itself, as the real
   one does. The real one is lib/screening's `GatewayScreener` (its call goes through the gateway and is charged
   by lib/credits' `CreditsCharger` as kind `screening`: the screener's run credential carries the kind).
-- **Storage**: `LocalDirProjectStore` (a folder). Supabase Storage is another `ProjectStore` (it needs `put`,
-  `get`, `getRange`, `size`, `getToFile`, `has`, `delete`, `move`, `list`).
+- **Storage**: `LocalDirProjectStore` (a folder) in most tests; `SupabaseProjectStore` is the real one
+  (`REQ-TECH-90`), tested on a local stand-in of the Storage API (`tests/helpers/storage-standin.ts`, shaped as
+  measured on the real project) and on the real project.
+
+### Supabase Storage: what to know (measured on the project, 2026-12-05; `docs/handover/supabase-storage.md`)
+
+- **50 MB a file on the Free plan** (the project's global limit; a bucket limit above it is refused). The bucket is set to
+  50 MiB, so `VIDEO_MAX_BYTES` must not exceed 52428800 there; a final video over it is refused (`EntityTooLarge`, not
+  retried). Pro allows up to 500 GB.
+- Uploads are single requests streamed from disk (not resumable). fetch is not used for a file upload: it held the whole
+  60 MB body in memory; node:http holds about 1 MB.
+- A move onto an existing key is refused by Storage; `move` then copies over it and removes the source (a reader sees
+  the object at both keys for a moment, never at neither).
+- A signed link stops at its time. A link already fetched is cached by Supabase's CDN: after its object is deleted it
+  served the cached copy for up to about a minute (36 to 68 s measured); a link never fetched fails at once.
 - **Picture reducing and frame taking**: `FfmpegMedia` runs `ffmpeg` on the control plane's machine.
 - **Model charges** in tests are written by the fake through `lib/credits`' `charge`, as the gateway's
   Charger would.
@@ -203,15 +229,17 @@ so). A recorded video the worker moved meanwhile is left where it is.
 - A final rendered while the film was being written in parallel (two tool calls at once) is judged by the film as it
   was when the render tool reported it (after the render), not as it was when the render started; lib/runner's
   `finalWriteSeq` refuses it within the turn, but a restored one is judged by the code version only.
-- Supabase Storage; signed URLs for the creator to fetch the video (`latestVideo.storageKey` only).
-- Deleting a reference or a project; retention of the conversation record (it grows for ever).
+- Counting per creator what is stored and sent (`REQ-TECH-80` through `REQ-TECH-90`): the links carry `bytes`, but
+  nothing records a link signed; that needs a table (a migration).
+- Deleting a project's ROWS (the tables refuse deletes); `removeProjectFiles` removes its files only. Deleting a single
+  reference; retention of the conversation record (it grows for ever).
 - A sweep that reports a crashed turn when no worker claims anything: a crash is found when the next
   claim runs (any worker's `runOnce` claims a project whose lease ran out), so a project is reported as
   soon as any worker is running.
 - Content-addressed objects written before a refused (fenced) save are left in storage unrecorded (a kept
   final put before a refused save is removed).
-- `sweepStrays` and `purgeDeleted` are scheduled only where the scheduler is given the store (`PROJECT_STORE_DIR`, the
-  local-folder store): Supabase Storage is not built.
+- `sweepStrays` and `purgeDeleted` are scheduled only where the scheduler is given the store (`PROJECT_STORE`, or
+  `PROJECT_STORE_DIR` alone).
 - `claim` reads the record through a second pool connection while it holds the project's row: the pool needs
   at least two connections per concurrent claim.
 - Frames for marks beyond the video's end fail the turn's preparation (the turn fails, ours).
