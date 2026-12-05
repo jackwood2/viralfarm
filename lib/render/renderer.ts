@@ -20,7 +20,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { balance, chargeUpfront, formatCredits, refund } from '../credits';
 import type { JobContainer, WorkerHost } from '../host';
-import { DockerHost, hostConfig } from '../host';
+import { hostConfig, hostFromEnv } from '../host';
 import { probeFilm, type ProbeResult } from '../pipeline/probe';
 import { WORKSPACE } from '../projects/types';
 import type { CheckReport, RenderRequest, RenderResult, Renderer, TechnicalFault } from '../runner/tools';
@@ -341,12 +341,12 @@ export class RenderTool implements Renderer {
     const limits = hostConfig(this.env, 'render').limits;
     const maxSeconds = Math.min(limits.maxSeconds, Math.ceil((p.renderTimeoutMs + p.probeTimeoutMs) / 1000) + 600);
     if (cfg.mode === 'sandbox') {
-      this.host ??= new DockerHost();
+      this.host ??= hostFromEnv(this.env);
       // the render container's limits as the render's own settings give them (JOB_RENDER_*, then JOB_*: lib/host)
       return SandboxBox.start(this.host, { jobId: `render-${job.id.slice(0, 8)}`, namePrefix: p.containerPrefix, image: p.workerImage, limits: { ...limits, maxSeconds } });
     }
     if (cfg.mode === 'sandbox-gpu') {
-      this.host ??= new DockerHost();
+      this.host ??= hostFromEnv(this.env);
       // the same container with the card (lib/host's gpu option) and the GPU image; every command in it (the driver
       // and lib/pipeline's probe) draws in gpu mode and refuses a renderer that is not an accepted card
       const g = cfg.gpu!;

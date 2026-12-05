@@ -2,7 +2,7 @@
   "name": "viralfarm",
   "private": true,
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   },
   "scripts": {
     "check:rtm": "node tools/check-rtm.js",
@@ -20,6 +20,7 @@
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.3.336",
+    "modal": "0.12.0",
     "pg": "^8.23.1",
     "playwright-core": "^1.63.0",
     "three": "^0.186.1",

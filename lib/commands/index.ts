@@ -1,6 +1,6 @@
 // lib/commands: the agent's command tool's container, one per project turn (REQ-PROD-72, REQ-TECH-79). See ./README.md.
 import { balance, chargeUpfront, formatCredits } from '../credits';
-import { DockerHost, type WorkerHost } from '../host';
+import { hostFromEnv, type WorkerHost } from '../host';
 import type { BlockCharge, Clock } from '../render/blocks';
 import type { CommandSessionFactory, CommandTurn } from '../projects/types';
 import { commandsEnabled, readCommandConfig, type CommandConfig, type Env } from './config';
@@ -60,7 +60,7 @@ export interface CommandSessionsOptions {
 export function commandSessions(o: CommandSessionsOptions): CommandSessionFactory {
   const env = o.env ?? process.env;
   readCommandConfig(env); // every setting checked before any turn
-  const host = o.host ?? new DockerHost();
+  const host = o.host ?? hostFromEnv(env);
   return (turn: CommandTurn) => {
     const config = readCommandConfig(env);
     return new CommandSession({

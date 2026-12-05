@@ -39,6 +39,12 @@
 export * from './types';
 export { hostConfig, assertValidLimits, copyOutLimits, STAGE_NAME, type HostConfig } from './config';
 export { DockerHost, startArgs, checkImage, gpuArgs, checkGpuRuntime, sweepOrphans, ownerId, ownerGone, OWNER_LABEL } from './docker';
+export {
+  ModalHost, ModalJobContainer, modalSettings, realModalApi, transient, machineTag, modalOwner, modalOwnerGone, leaseCommand, hostCausedReason, setupScript,
+  LEASE_FILE, ROLE_TAG, MODAL_IMAGE_ID,
+  type ModalApi, type ModalHostOptions, type ModalSettings, type SandboxRef, type SandboxSpec, type SandboxState, type ExecRef, type ContainerUsage,
+} from './modal';
+export { hostFromEnv, hostKind, type HostKind } from './select';
 export { GpuWatch, gpuWatchConfig, cardsFreeMb, cardProcesses, parseCardProcesses, WATCH_RULES, type GpuWatchConfig, type GpuWatchOptions, type CardProcess, type Watched } from './gpuwatch';
 export { findSecret, assertNoSecrets, assertSafeEnv, controlPlaneSecrets, SECRET_NAME } from './secrets';
 export { packTar, unpackTarStrict, safeRelativeName, StrictTarStream, type CopyOutLimits, type EntrySink } from './tar';
