@@ -60,9 +60,14 @@ session; anyone may add a line. Last updated 2026-12-05.
   (Yesh, 2026-12-05).
 - `clipwell.art` has no record for RECEIVING mail yet (checked 2026-12-05), so nothing sent to an
   address on it arrives.
-- POSTPONED (decision 131: support messages live in the app instead). When wanted: ImprovMX's free
-  plan and three records in Netlify's DNS (`docs/evidence/email-receiving.md`).
-  `support@clipwell.art` forwarded to Yesh's inbox, then set as the business email in Stripe in
+- **Forwarding for `support@clipwell.art`** (postponed by Yesh, 2026-12-05; support messages live
+  in the app instead, decision 131). When wanted: ImprovMX's free plan; in Netlify's DNS two MX
+  records (`mx1.improvmx.com` priority 10, `mx2.improvmx.com` priority 20) and one TXT record
+  (`v=spf1 include:spf.improvmx.com ~all`), each with the name `@`; then check from outside that
+  all three are really published (Netlify sometimes publishes only one), and test from another
+  account. Replying AS that address needs ImprovMX's paid plan and a mail program; Gmail's "send
+  mail as" is being ended by Google. Full detail: `docs/evidence/email-receiving.md`. Then:
+  `support@clipwell.art` then set as the business email in Stripe in
   place of the personal address, and shown again on the Stripe profile.
 - Raise Supabase's emails-per-hour limit (Authentication, Rate Limits) after custom sending is on.
 - The wording of the confirmation and reset emails: short, the product's name, nothing that
