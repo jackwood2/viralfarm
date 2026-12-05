@@ -58,7 +58,11 @@ export interface StartOptions {
 }
 
 export interface GpuOptions {
-  /** Which card: `all` (the default) or one card's index, e.g. `0`. */
+  /**
+   * Which card: `all` (the default) or one card's index, e.g. `0`. On a machine with more than one card the local
+   * Docker host refuses `all` (`bad-input`): the watchdog judges a container by the card it was given, and two renders
+   * must never share one. Modal: ignored (one card per Sandbox).
+   */
   devices?: string;
 }
 
@@ -150,19 +154,29 @@ export interface JobContainer {
   copyOutTo(dest: string, opts?: CopyOutOptions): Promise<CopyOutToResult>;
   /** Stops the container and destroys it with everything in it. Safe to call twice. */
   destroy(): Promise<void>;
-  /** What the host did to the container on its own (the graphics card's watchdog), for the caller's messages. */
+  /** What the host did to the container on its own (the graphics card's watchdog, Modal ending it), for messages. */
   readonly notes?: readonly string[];
   /**
-   * True when the host (the graphics card's watchdog) ended or killed the container's work for a cause not provable
-   * against the job: another process held the card, the host's memory ran low, the card or its processes could not be
-   * read. The caller does not charge its customer for that work (lib/render returns what the render paid).
+   * True when the host (the graphics card's watchdog, or Modal ending the Sandbox) ended or killed the container's work
+   * for a cause not provable against the job: another process held the card, the card or its processes could not be
+   * read, Modal preempted the Sandbox, and so on. A RECORD OF THE CAUSE ONLY: what ran is charged like any running time
+   * (DECISIONS-PENDING 72, REQ-PROD-58); the caller raises an alert to the team, who may give credits back by hand
+   * (REQ-PROD-64). Nothing is returned automatically.
    */
   readonly hostCaused?: boolean;
+  /** The host's own id for the container (Docker's container id, Modal's Sandbox id), for its record (REQ-TECH-80). */
+  readonly hostId?: string;
 }
 
 export interface WorkerHost {
   /** e.g. `docker-local`. */
   readonly kind: string;
+  /**
+   * True when every container started with `gpu` gets a graphics card of its own that nothing else of ours uses (one
+   * Modal Sandbox, one card). False or absent: the machine's cards are shared by every container on it (local Docker),
+   * so the caller allows one render per card (lib/render's slots and card locks).
+   */
+  readonly cardPerContainer?: boolean;
   /** Starts a job's container from the worker image, empty work folder, hardened, with limits. */
   start(opts: StartOptions): Promise<JobContainer>;
 }

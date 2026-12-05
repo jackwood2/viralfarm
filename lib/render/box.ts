@@ -42,7 +42,7 @@ export interface RenderBox {
   destroy(): Promise<void>;
   /** What the host did to the box on its own (lib/host's graphics card watchdog), for the render's message. */
   readonly notes?: readonly string[];
-  /** The host stopped the box's work for a cause not provable against the film (lib/host's JobContainer.hostCaused). */
+  /** The host stopped the box's work for a cause not provable against the film (lib/host's JobContainer.hostCaused): a record of the cause, not a reason to give credits back. */
   readonly hostCaused?: boolean;
 }
 
@@ -66,6 +66,10 @@ export class SandboxBox implements RenderBox {
     try { return new SandboxBox(c); } catch (e) { await c.destroy(); throw e; }
   }
   get name(): string { return this.c.name; }
+  /** The host's own id for the container (its record's key at the provider); its name when the host gives none. */
+  get hostId(): string { return this.c.hostId || this.c.name; }
+  /** What the container was started with. */
+  get limits(): ContainerLimits { return this.c.limits; }
   get notes(): readonly string[] { return this.c.notes ?? []; }
   get hostCaused(): boolean { return this.c.hostCaused === true; }
   copyIn(files: Map<string, Buffer>) { return this.c.copyIn(files); }

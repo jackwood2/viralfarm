@@ -8,7 +8,9 @@ import { RenderTool, type RenderInfo, type RenderLogEntry, type RenderToolOption
 import { FfmpegFrameViewer } from './viewer';
 
 export { runInBlocks, monotonicClock, type Clock, type BlockCharge, type BlockOutcome, type BlockEvent, type RunningRender, type RunInBlocksOptions } from './blocks';
-export { readRenderConfig, renderMode, gpuRenderConfig, workerConfig, workerEnv, RenderConfigError, LOCAL_GPU_MODE_VALUE, SANDBOX_GPU_MODE_VALUE, type RenderConfig, type RenderMode, type GpuRenderConfig, type Env } from './config';
+export { readRenderConfig, renderMode, gpuRenderConfig, workerConfig, workerEnv, modalRenderPrice, RenderConfigError, LOCAL_GPU_MODE_VALUE, SANDBOX_GPU_MODE_VALUE, type RenderConfig, type RenderMode, type RenderPrice, type GpuRenderConfig, type Env } from './config';
+export { RenderSlots, renderSlots, SlotWaitError, type Cards } from './slots';
+export { SharedRenderSlots, type SharedAcquire, type SharedSlotsOptions } from './dbslots';
 export { RenderTool, type RenderInfo, type RenderJob, type Rendered, type RenderLogEntry, type RenderToolOptions } from './renderer';
 export { FfmpegFrameViewer, LOOK_FRAME } from './viewer';
 export { technicalFaults, videoReports, syncReports, draftCheckReports, draftAgainstFinal, draftLimits, sceneFromProbe, expected } from './checks';

@@ -175,10 +175,14 @@ describe('who is at fault (fault 2 of section 2.2: two jobs on one card)', () =>
     expect(b.w.notes).toEqual([]);
   }, 20_000);
 
+  // Changed in the render-charging fix round (B2 fault 2 of docs/verification/web-and-fixes-2026-12-05.md): when the
+  // top holder is another CONTAINER (another worker process's job), ours now wait for its own watchdog (tested in
+  // tests/host-fix-charging.spec.ts). A process outside any container (here: another form of control group, so not
+  // recognised as a container) still gets ours killed at once, as this test always said.
   it('a process that is not ours holds the most: every watched job on the card is killed, none at fault', async () => {
     const m = machine();
     m.set('free', '30\n');
-    m.card([[1001, A, 900], [2002, B, 256], [3003, C, 4000]]);
+    m.card([[1001, A, 900], [2002, B, 256], [3003, null, 4000]]);
     const g = m.watch();
     const a = watched(A), b = watched(B);
     g.add(a.entry); g.add(b.entry);

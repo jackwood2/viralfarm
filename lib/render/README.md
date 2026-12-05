@@ -21,16 +21,25 @@ No product value has a default; a missing or malformed one throws, naming it, wh
 | `RENDER_GPU_DEVICES` | `sandbox-gpu` only: `all` (default) or one card's index. |
 | `RENDER_GPU_RENDERER` | `sandbox-gpu` only: comma-separated substrings, one of which the WebGL renderer must contain (default `NVIDIA`). Software is refused whatever it says. |
 | `RENDER_BLOCK_SECONDS` | Whole seconds of running time in one block. Open (REQ-PROD-61). |
-| `RENDER_USD_MICROS_PER_SECOND` | What a second of the renderer costs ViralFarm, millionths of a dollar. A block's price is this × the block. |
+| `RENDER_USD_MICROS_PER_SECOND` | Local Docker host only (a placeholder: our own machine has no bill per second): what a second costs, millionths of a dollar; a block is this × the block. Not needed and not used on Modal. |
+| Modal's rates (`MODAL_CPU_USD_PER_CORE_SECOND`, `MODAL_MEMORY_USD_PER_GIB_SECOND`, `MODAL_GPU_USD_PER_SECOND`, `MODAL_SANDBOX_CPU_MEMORY_MULTIPLIER`) | When the host is Modal (`JOB_HOST=modal`, or a Modal host passed in): a second costs what the render container asks for (`JOB_RENDER_CPUS`, `JOB_RENDER_MEMORY_MB`, the card `MODAL_GPU`) at these rates (lib/host/price.ts: no defaults; where each rate is quoted from is written there), and a block is that × the block, rounded up to a whole micro-dollar (REQ-TECH-80). |
 | `LOOK_MAX_FRAMES` | The most frames one `look_at_frames` returns (1 to 20). lib/runner's tool schema uses it. |
-| `RENDER_MAX_CONCURRENT` | Optional, a whole number from 1: the most renders this process runs at once (REQ-TECH-89). Unset: no limit but the card's. |
+| `RENDER_MAX_CONCURRENT` | Optional, a whole number from 1: the most render containers running at once, counted across every worker process and machine through Postgres (REQ-TECH-89). Unset: no limit but the card's. |
+| `RENDER_SLOTS` | `database` (also unset) or `process`: where `RENDER_MAX_CONCURRENT` is counted. |
+| `RENDER_SLOT_LEASE_SECONDS`, `RENDER_SLOT_POLL_MS` | The shared count's lease (a crashed holder's slot comes back after it; placeholder 150) and how often a waiter asks again (placeholder 1000). |
+| `RENDER_CARD_LOCK_DIR` | The folder of the per-card lock files (lib/host/cardlock.ts); every worker process on the machine must use the same. |
 
-**Render slots** (`./slots.ts`, REQ-TECH-89): at most `RENDER_MAX_CONCURRENT` renders run at once in this process, and
-whatever it says, at most ONE on each graphics card (`sandbox-gpu`: the card `RENDER_GPU_DEVICES` names, `all` taking
-every card; `local-gpu-test-only`: every card). Further renders wait in the order they asked, at most
-`RENDER_TIMEOUT_MS` and until the turn stops; a render gets its slot BEFORE its block clock starts, so waiting costs
-nothing, and one that never gets a slot is refused with nothing charged. Slots are per process: run one worker process
-per card (renders in another process are not seen).
+**How many renders at once** (REQ-TECH-89). A render waits, unpaid (before its block clock starts), in this order, for:
+(1) this process's slot (`./slots.ts`): one render per shared graphics card (`sandbox-gpu` on a host whose containers
+share the machine's cards: the card `RENDER_GPU_DEVICES` names; `local-gpu-test-only`: every card), in the order asked;
+(2) the shared count (`./dbslots.ts`, table `render_slot_claims`): at most `RENDER_MAX_CONCURRENT` across every
+process and machine, in the order asked; a crashed holder's slot comes back within its lease; a waiter leaves the line
+when its turn stops, its time runs out (`RENDER_TIMEOUT_MS`), or its creator can no longer pay the first block (then the
+render is refused `credits`, nothing charged); (3) the card's lock (lib/host/cardlock.ts): a kernel lock per card held
+by a child process, so a render in ANOTHER worker process on the same machine waits too, and a crashed holder frees it
+at once. On a host that gives each container a card of its own (`WorkerHost.cardPerContainer`, Modal) there is no card
+to share: only the count limits renders. `RENDER_GPU_DEVICES=all` on a machine with more than one card is refused
+(nothing charged): set one card's index (B2 fault 1 of docs/verification/web-and-fixes-2026-12-05.md).
 
 The render's own sizes and limits are lib/pipeline's (`FINAL_SCALE`, `DRAFT_CHUNK_FRAMES`, `FINAL_CHUNK_FRAMES`,
 `RENDER_CONCURRENCY`, `RENDER_TIMEOUT_MS`, `PROBE_*`, `TIME_CHECK_*`, `MAX_STILL_SECONDS`, `MIN_VIDEO_SECONDS`,
@@ -47,7 +56,7 @@ the check limits) and lib/host's (`JOB_RENDER_CPUS`, `JOB_RENDER_MEMORY_MB`, ...
    F4). Block 1 is then charged before anything of the film's goes in (refused: the box is removed, nothing ran,
    nothing is charged). Block k + 1 when the running time reaches k × `RENDER_BLOCK_SECONDS`, while the render keeps
    running. Each block is one lib/credits `chargeUpfront`, kind `renderer`, naming the project, priced
-   `RENDER_USD_MICROS_PER_SECOND × RENDER_BLOCK_SECONDS`, key `renderer:<render id>:<block>`. No estimate is made
+   the block's price (above), key `renderer:<render id>:<block>`. No estimate is made
    before a render; unused time in the last block is not returned. A render that finishes is charged exactly
    ceil(running time / block) blocks: blocks missed while a charge was slow or the process was held up are charged
    when the clock next wakes, and the rest when the render ends; a render that ends at the very instant a block
@@ -107,19 +116,28 @@ before the card fills (`JOB_GPU_CARD_RESERVE_MB`), and the container destroyed i
 (`JOB_GPU_HOST_RESERVE_MB`). A render stopped that way fails with the watchdog's note in its message. Measurements:
 `docs/research/render-gpu-memory-2026-12-05.md`.
 
-**Who pays when the watchdog stops a render.** The watchdog says whether what it did is provable against the job: the
-job's own processes held the most card memory (at fault), or not (another process held the most, the memory per
-process could not be read, the host's memory ran low, the card or its processes could not be read). A render the host
-stopped through no fault of the film (`hostCaused`) costs its customer nothing: what it paid is given back at once
-through lib/credits' `refund` (written by ViralFarm automatically, keyed `render_host_return:<render id>`, so once), the
-reply says so and its cost is 0. If the return cannot be written, the reply says it is owed (nothing retries it yet).
+**Who pays when the host stops a render: the creator, always; the team is told.** Whatever a provider was paid is
+charged, whether or not our side was at fault (DECISIONS-PENDING 72, REQ-PROD-58). A render the host stopped on its own
+(lib/host's card watchdog, the host's memory under its reserve, Modal preempting or failing the Sandbox) is charged for
+the blocks it ran like any other render; NOTHING is given back automatically (the earlier automatic return, keyed
+`render_host_return:`, is gone). Instead: the reply names what the host did and says what ran was charged and the team
+told; the container's record (`container_runs`, lib/host/records.ts) carries the cause and whether it is provable
+against the film (`at_fault`: its own processes held the most of its card, or its own control group held the most of
+the host's memory); and ONE alert `render_stopped_by_host` names the creator, the project, the render, the cause,
+`atFault` and the credits it cost (`microCredits`, `credits`, `providerCostUsdMicros`, `blocks`), so a person can give
+credits back by hand (lib/credits' `refund`, REQ-PROD-64). A container that never started costs nothing (nothing was
+paid for) and raises `container_not_started`.
 
-**The film's page bounds its own WebGL** (`engine/tools/page.mjs` `gpuGuard`, before any film code): each page counts,
-conservatively, what its WebGL calls allocate (textures, buffers, renderbuffers, drawing buffers) and refuses a call
-that would take it past `ENGINE_GPU_MAX_MB` (default 1024 MiB, a placeholder; the sample film is counted at about 510
-MiB at full size) or a side past 8192 pixels: the film fails readably before the driver is asked. Frames' windows are
-refused (another realm's functions are not wrapped). Defence in depth only: native code, or a way around the wrappers,
-is not stopped by it; the watchdog is what bounds the card. It reaches a container only in an image built after it.
+**The in-page WebGL cap is NOT a bound** (B2 fault 4 of docs/verification/web-and-fixes-2026-12-05.md).
+`engine/tools/page.mjs` `gpuGuard` counts what a page's WebGL calls allocate and refuses one past `ENGINE_GPU_MAX_MB`.
+It cannot be made a bound: it runs in the same JavaScript realm as the film's code, so any film can get round it (the
+Verifier did with one line, five ways: replacing `getParameter`, poisoning `Map.prototype.get` or
+`Function.prototype.call`, an unwrapped `copyTexImage2D`, deleting textures still attached to framebuffers), and no
+browser setting bounds a page's card memory (measured: `--force-gpu-mem-available-mb` has no effect,
+docs/research/render-gpu-memory-2026-12-05.md). It is kept only to make an ACCIDENTAL over-allocation by our agent's film
+fail readably before the driver is asked (decision 65: the checks exist for accidents, not for a film written to
+cheat). Nothing relies on it: the card is bounded by lib/host's watchdog alone, and no limit, price or check of ours
+assumes the cap holds.
 
 ## TEST-ONLY: `RENDER_MODE=local-gpu-test-only`
 
@@ -152,4 +170,9 @@ no resource limits. It exists to render fast on a developer's machine with a gra
   into a block nobody paid for. While a charge waits on a lock and the balance covers it, the render runs on (up to
   15 s): a concurrent spend in that window can leave that much unpaid.
 - Measured token cost of one 360 × 640 frame (no evidence file yet; measure before tuning the size).
-- The graphics-card path on a hosted service (Modal): not tried; see the research file's notes.
+- Network egress and stored files are not in a render's price (REQ-TECH-80: how they enter it is the owner's open
+  decision): render containers have no network; what our side copies out of a Sandbox is not stated by Modal to be
+  metered as egress (docs/evidence/provider-costs.md section 3.1).
+- The record of a Modal Sandbox that started but whose set-up failed (lib/host throws from `start`): Modal billed its
+  few seconds; it has no `container_runs` row (it never reached the render) and nothing is charged for it; it is in
+  `MODAL_USAGE_LOG` and Modal's own figures only.

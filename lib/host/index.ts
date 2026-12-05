@@ -38,14 +38,23 @@
 //      memory that the container's memory limit does not count (./gpuwatch.ts).
 export * from './types';
 export { hostConfig, assertValidLimits, copyOutLimits, STAGE_NAME, type HostConfig } from './config';
-export { DockerHost, startArgs, checkImage, gpuArgs, checkGpuRuntime, sweepOrphans, ownerId, ownerGone, OWNER_LABEL } from './docker';
+export { DockerHost, startArgs, checkImage, gpuArgs, checkGpuRuntime, sweepOrphans, ownerId, ownerGone, OWNER_LABEL, gpuCard } from './docker';
+export { lockCards, cardLockDir, CardLockError } from './cardlock';
+export { modalRates, modalPricePerSecond, costUsdMicros, picosPerSecond, PriceConfigError, type ModalRates, type Resources, type PricePerSecond } from './price';
+export {
+  postgresContainerLedger, CONTAINER_ALERTS,
+  type ContainerLedger, type ContainerStart, type ContainerEnd, type NotStarted, type ContainerKind, type Queryable,
+} from './records';
 export {
   ModalHost, ModalJobContainer, modalSettings, realModalApi, transient, machineTag, modalOwner, modalOwnerGone, leaseCommand, hostCausedReason, setupScript,
   LEASE_FILE, ROLE_TAG, MODAL_IMAGE_ID,
   type ModalApi, type ModalHostOptions, type ModalSettings, type SandboxRef, type SandboxSpec, type SandboxState, type ExecRef, type ContainerUsage,
 } from './modal';
 export { hostFromEnv, hostKind, type HostKind } from './select';
-export { GpuWatch, gpuWatchConfig, cardsFreeMb, cardProcesses, parseCardProcesses, WATCH_RULES, type GpuWatchConfig, type GpuWatchOptions, type CardProcess, type Watched } from './gpuwatch';
+export {
+  GpuWatch, gpuWatchConfig, cardsFreeMb, cardProcesses, parseCardProcesses, parseCardProcessesByCard, cardProcessesByCard, containerMemoryMb, WatchVerdict, WATCH_RULES,
+  type GpuWatchConfig, type GpuWatchOptions, type CardProcess, type CardProcessOn, type Watched,
+} from './gpuwatch';
 export { findSecret, assertNoSecrets, assertSafeEnv, controlPlaneSecrets, SECRET_NAME } from './secrets';
 export { packTar, unpackTarStrict, safeRelativeName, StrictTarStream, type CopyOutLimits, type EntrySink } from './tar';
 export { readFolder, saveFiles, openSafeFile } from './files';

@@ -65,7 +65,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { assertValidLimits, copyOutLimits, hostConfig, STAGE_NAME, type HostConfig } from './config';
 import { openSafeFile, realDestination } from './files';
-import { cardsFreeMb, GpuWatch, gpuWatchConfig } from './gpuwatch';
+import { cardsFreeMb, GpuWatch, gpuWatchConfig, WatchVerdict } from './gpuwatch';
 import { assertNoSecrets, assertSafeEnv, SECRET_NAME } from './secrets';
 import { packTar, StrictTarStream, type EntrySink } from './tar';
 import {
@@ -288,13 +288,14 @@ class DockerJobContainer implements JobContainer {
   /** sha256 of every file copied in, by name: what "changed" is measured against. */
   private manifest = new Map<string, string>();
   private destroyed = false;
+  /** What the card's watchdog said about it: its notes, and whether any act was for what the job did (./gpuwatch.ts). */
+  readonly verdict = new WatchVerdict();
   /** What the host did to the container on its own (the card's watchdog), for the caller's messages. */
-  readonly notes: string[] = [];
-  /** The watchdog acted on it; and whether any of its actions was for what the job itself did (./gpuwatch.ts). */
-  watchdogActed = false;
-  jobAtFault = false;
-  /** The watchdog ended or killed this container's work for a cause not provable against the job. */
-  get hostCaused(): boolean { return this.watchdogActed && !this.jobAtFault; }
+  get notes(): readonly string[] { return this.verdict.notes; }
+  /** The watchdog ended or killed this container's work for a cause not provable against the job (a record only). */
+  get hostCaused(): boolean { return this.verdict.hostCaused; }
+  /** Docker's container id. */
+  get hostId(): string { return this.id; }
   lease: ChildProcess | null = null;
 
   constructor(readonly jobId: string, readonly name: string, readonly limits: ContainerLimits, private cfg: HostConfig, private env: [string, string][], readonly id: string = '') {
@@ -521,8 +522,28 @@ export async function checkGpuRuntime(): Promise<void> {
   if (!/"nvidia"/.test(r.stdout.toString())) throw new HostError('gpu-unavailable', 'this Docker daemon has no NVIDIA container runtime (NVIDIA Container Toolkit), so no container can be given the graphics card; a container with the card is never started without it');
 }
 
+/**
+ * The index of the card a container with `gpu` gets, on a machine with `cards` cards: the one named, or with `all` (the
+ * default) the only one. `all` on a machine with several cards is refused (`bad-input`): the watchdog judges each
+ * container on the card it was given, and lib/render allows one render per card (B2 fault 1 and mutant L2 of
+ * docs/verification/web-and-fixes-2026-12-05.md). An index the machine does not have: `gpu-unavailable`.
+ */
+export function gpuCard(devices: string | undefined, cards: number): number {
+  const d = (devices ?? 'all').trim() || 'all';
+  if (d === 'all') {
+    if (cards > 1) throw new HostError('bad-input', `gpu devices "all" (RENDER_GPU_DEVICES) on a machine with ${cards} graphics cards: name one card's index, so each render has a card of its own and the watchdog judges it on that card`);
+    return 0;
+  }
+  if (!/^\d{1,2}$/.test(d)) throw new HostError('bad-input', `gpu devices must be "all" or one card's index, not ${JSON.stringify(d)}`);
+  const i = Number(d);
+  if (i >= cards) throw new HostError('gpu-unavailable', `graphics card ${i} is not available on this machine (it has ${cards}); a container with the card is never started without it`);
+  return i;
+}
+
 export class DockerHost implements WorkerHost {
   readonly kind = 'docker-local';
+  /** Every container on the machine shares its cards: one render per card is lib/render's (slots and card locks). */
+  readonly cardPerContainer = false;
 
   async start(opts: StartOptions): Promise<JobContainer> {
     if (opts?.stage !== undefined && (typeof opts.stage !== 'string' || !STAGE_NAME.test(opts.stage))) throw new HostError('bad-input', `a stage name is lower-case letters and _, not ${JSON.stringify(opts.stage)}`);
@@ -550,10 +571,14 @@ export class DockerHost implements WorkerHost {
     if (v.code !== 0 || !v.stdout.toString().trim()) throw new HostError('host-unavailable', `the Docker daemon does not answer: ${v.stderr.toString().trim().slice(0, 300)}`);
     swept ??= sweepOrphans().catch(() => []);
     await swept;
+    let card: number | undefined;
     if (opts.gpu) {
       await checkGpuRuntime();
       // the card's memory must be readable, or it cannot be bounded (./gpuwatch.ts): no container with the card without it
-      if (!(await cardsFreeMb(clientEnv()))) throw new HostError('gpu-unavailable', 'the graphics card\'s memory cannot be read on this machine (nvidia-smi), so a container\'s use of it could not be bounded; a container with the card is never started without that');
+      const free = await cardsFreeMb(clientEnv());
+      if (!free) throw new HostError('gpu-unavailable', 'the graphics card\'s memory cannot be read on this machine (nvidia-smi), so a container\'s use of it could not be bounded; a container with the card is never started without that');
+      // the watchdog judges a container on the card it was given: `all` is refused on a machine with several (B2 fault 1)
+      card = gpuCard(opts.gpu.devices, free.length);
     }
     await checkImage(image);
     const r = await docker(args, { timeoutMs: 120_000 });
@@ -572,7 +597,7 @@ export class DockerHost implements WorkerHost {
     }
     if (watchCfg) {
       gpuWatch ??= new GpuWatch(clientEnv());
-      gpuWatch.add({ id: c.id, name, user: cfg.user, cfg: watchCfg, note: (t, atFault) => { c.notes.push(t); c.watchdogActed = true; if (atFault) c.jobAtFault = true; }, destroy: () => c.destroy() });
+      gpuWatch.add({ id: c.id, name, user: cfg.user, cfg: watchCfg, card, note: (t, atFault) => c.verdict.note(t, atFault), destroy: () => c.destroy() });
     }
     return c;
   }

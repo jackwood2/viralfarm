@@ -17,8 +17,8 @@
 //       the one at fault: only its processes are killed (another watched job on the card is left alone), and for a
 //       second after a kill nothing new is judged (the killed process leaves NVML's list before its memory is freed);
 //     - otherwise (a process that is not ours holds the most, or the memory per process cannot be read) every watched
-//       container holding the card has its processes killed, and the job is NOT at fault (the caller does not charge
-//       its customer for it: lib/render returns what the render paid).
+//       container holding the card has its processes killed, and the job is NOT at fault (recorded as the cause and told
+//       to the team; what ran is still charged).
 //   The kill goes through a shell kept open in each watched container as the job's user (`docker exec -i`, started
 //   with the watch), so it takes a few milliseconds; a `docker exec` per kill if that shell is gone. Killing Chrome's
 //   GPU process frees its card memory and loses the page's WebGL context, which the engine refuses to draw after: the
@@ -28,8 +28,24 @@
 //   reserve: the watched containers concerned are destroyed (not at fault); the card under the reserve for 3 s with no
 //   process of a watched container found on it (the card filled by others, or our processes not recognised): destroyed
 //   (not at fault).
-//   Every look also reads the host's MemAvailable: under JOB_GPU_HOST_RESERVE_MB every watched container is destroyed
-//   (not at fault: the host's memory is not attributable).
+//   Every look also reads the host's MemAvailable: under JOB_GPU_HOST_RESERVE_MB, the watched container whose OWN memory
+//   (its control group's memory.current) is the largest is destroyed, at fault (B2 fault 3 of
+//   docs/verification/web-and-fixes-2026-12-05.md: each container's control group counts its own memory, so the host's
+//   memory IS attributable); a second after, the host is looked at again. Only when a container's memory cannot be read
+//   is every watched container under the reserve destroyed, not at fault (it fails closed).
+//
+// PER CARD (B2 fault 1): each card is judged on its own. A card's free memory is compared with the reserve, and only
+// the processes NVML lists under THAT card (the `GPU <bus id>` headings of `nvidia-smi -q -d PIDS`, in index order) are
+// weighed; a container is watched on the card it was given (`Watched.card`; absent: any card). A job on another card is
+// never killed or blamed for this one.
+// ANOTHER CONTAINER holding the most of a card (B2 fault 2: a second worker process's job, or a container not ours):
+// its own watchdog acts on it, so ours are left for WATCH_RULES.underMsBeforeDestroy and destroyed (not at fault) only
+// if the card is still under the reserve then. A process outside any container holding the most (the desktop): ours on
+// the card are killed at once, not at fault, as nothing else will stop it. lib/host's card locks (./cardlock.ts) keep a
+// second render of ours off a card in any process, so the first case is a fault of set-up, not normal running.
+//
+// What the verdict changes: NOTHING about money. Whatever ran is charged (DECISIONS-PENDING 72, REQ-PROD-58); the
+// verdict is the cause recorded and told to the team (lib/render's alert), who may give credits back by hand.
 //
 // Residual (measured, docs/research/render-gpu-memory-2026-12-05.md): a film that asks for the card's memory in one
 // burst fills it within one look; the driver then spills to the host at about 6.5 GB/s until the kill takes effect, so
@@ -90,11 +106,35 @@ export interface Watched {
    */
   note(text: string, jobAtFault?: boolean): void;
   destroy(): Promise<void>;
+  /** The index of the card the container was given. Absent: it is watched on every card. */
+  card?: number;
+  /** The container's own memory now, in MiB (its control group's count), or null. Absent: read by id (cgroupRoot). */
+  memoryMb?(): number | null;
+}
+
+/**
+ * What the watchdog said about one container, kept for the caller (lib/host/docker.ts): its notes, whether it acted, and
+ * whether ANY of its acts was for what the job itself did. Once at fault, always at fault: a later act that is not the
+ * job's (the host's memory, an unreadable card) does not clear it (mutant G17 of the B2 pass).
+ */
+export class WatchVerdict {
+  readonly notes: string[] = [];
+  acted = false;
+  atFault = false;
+  note(text: string, jobAtFault?: boolean): void {
+    this.notes.push(text);
+    this.acted = true;
+    if (jobAtFault === true) this.atFault = true;
+  }
+  /** The watchdog ended or killed the work for a cause not provable against the job. A record of the cause only. */
+  get hostCaused(): boolean { return this.acted && !this.atFault; }
 }
 
 export interface GpuWatchOptions {
   /** Where /proc is read (the host's processes, meminfo). Tests give a folder of their own. Default `/proc`. */
   procRoot?: string;
+  /** Where the control groups are read (a container's own memory). Default `/sys/fs/cgroup`. */
+  cgroupRoot?: string;
   /** Read the cards through one long-running `nvidia-smi -lms` (default true); false: a one-shot read per interval. */
   stream?: boolean;
   /** Keep a shell open in each watched container for the kills (default true). */
@@ -147,6 +187,57 @@ export async function cardProcesses(env: NodeJS.ProcessEnv): Promise<CardProcess
   return parseCardProcesses(r.out);
 }
 
+/** A process on a card, with the card's index (null when the listing names no card: then it counts on every card). */
+export interface CardProcessOn extends CardProcess { card: number | null }
+
+/** A card's heading in `nvidia-smi -q`: `GPU 00000000:08:00.0` (its PCI bus id). */
+const GPU_HEADING = /^GPU [0-9A-Fa-f]{4,8}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}\.[0-9A-Fa-f]$/;
+
+/**
+ * Parses `nvidia-smi -q -d PIDS` per card: nvidia-smi lists the cards in index order (both are the PCI bus order), each
+ * under its `GPU <bus id>` heading, with its processes below it. Output without any heading: every process's card is
+ * null (counted on every card).
+ */
+export function parseCardProcessesByCard(out: string): CardProcessOn[] {
+  const procs: CardProcessOn[] = [];
+  let card = -1;
+  let cur: CardProcessOn | null = null;
+  for (const raw of out.split('\n')) {
+    const line = raw.trim();
+    if (GPU_HEADING.test(line)) { cur = null; card += 1; continue; }
+    const id = /^Process ID\s*:\s*(\d+)/.exec(line);
+    if (id) { cur = { pid: Number(id[1]), usedMb: null, card: card >= 0 ? card : null }; procs.push(cur); continue; }
+    const used = /^Used GPU Memory\s*:\s*(\d+)\s*MiB/.exec(line);
+    if (used && cur) cur.usedMb = Number(used[1]);
+  }
+  return procs;
+}
+
+/** The processes on each card; null if the list cannot be read. */
+export async function cardProcessesByCard(env: NodeJS.ProcessEnv): Promise<CardProcessOn[] | null> {
+  const r = await run('nvidia-smi', ['-q', '-d', 'PIDS'], 5000, env);
+  if (r.code !== 0) return null;
+  return parseCardProcessesByCard(r.out);
+}
+
+/**
+ * A Docker container's own memory, MiB, as its control group counts it (cgroup v2 with the systemd or the cgroupfs
+ * driver, or cgroup v1's memory controller); null when none of these can be read.
+ */
+export function containerMemoryMb(cgroupRoot: string, id: string): number | null {
+  if (!/^[0-9a-f]{64}$/.test(id)) return null;
+  const tries = [
+    path.join(cgroupRoot, 'system.slice', `docker-${id}.scope`, 'memory.current'),
+    path.join(cgroupRoot, 'docker', id, 'memory.current'),
+    path.join(cgroupRoot, 'memory', 'system.slice', `docker-${id}.scope`, 'memory.usage_in_bytes'),
+    path.join(cgroupRoot, 'memory', 'docker', id, 'memory.usage_in_bytes'),
+  ];
+  for (const f of tries) {
+    try { const n = Number(fs.readFileSync(f, 'utf8').trim()); if (Number.isFinite(n) && n >= 0) return Math.round(n / 1048576); } catch { /* the next layout */ }
+  }
+  return null;
+}
+
 /** The container id a host process belongs to (its control group names it), or null. */
 function containerOf(proc: string, pid: number): string | null {
   try { const m = /(?:docker-|\/docker\/)([0-9a-f]{64})/.exec(fs.readFileSync(path.join(proc, String(pid), 'cgroup'), 'utf8')); return m ? m[1] : null; } catch { return null; }
@@ -166,7 +257,7 @@ interface Entry extends Watched {
 }
 
 /** One group of processes on the card: a container's (watched or not), or one process outside any container. */
-interface Group { entry: Entry | null; inner: number[]; usedMb: number | null }
+interface Group { entry: Entry | null; inner: number[]; usedMb: number | null; /** The group is a container (another of ours, or not ours), not a process outside any. */ container: boolean }
 
 export class GpuWatch {
   private readonly watched = new Map<string, Entry>();
@@ -178,12 +269,21 @@ export class GpuWatch {
   private streamAt = 0;
   private streamFree: number[] = [];
   private streamRestartAt = 0;
-  /** When the watchdog last killed anything: for a second after, the card's memory is still being freed (below). */
-  private lastKillAt = 0;
-  private lastKilled: Entry | null = null;
+  /** When the watchdog last killed anything on each card: for a second after, that card's memory is still being freed. */
+  private readonly lastKillAt = new Map<number, number>();
+  private readonly lastKilled = new Map<number, Entry>();
+  /** After a destroy for the host's memory, the host is not judged again until the memory has been given back. */
+  private hostHoldUntil = 0;
+  private readonly cgroup: string;
 
   constructor(private readonly env: NodeJS.ProcessEnv, private readonly opts: GpuWatchOptions = {}) {
     this.proc = opts.procRoot ?? '/proc';
+    this.cgroup = opts.cgroupRoot ?? '/sys/fs/cgroup';
+  }
+
+  /** A watched container's own memory, MiB, or null. */
+  private memoryOf(w: Entry): number | null {
+    try { return w.memoryMb ? w.memoryMb() : containerMemoryMb(this.cgroup, w.id); } catch { return null; }
   }
 
   get size() { return this.watched.size; }
@@ -325,93 +425,129 @@ export class GpuWatch {
     if (this.busy || !this.watched.size) return;
     this.busy = true;
     try {
+      // the host's memory: attributed to the watched container whose own memory (its control group) is the largest
       const avail = memAvailableMb(this.proc);
-      if (avail !== null) {
+      if (avail !== null && Date.now() >= this.hostHoldUntil) {
         const over = [...this.watched.values()].filter((w) => avail < w.cfg.hostReserveMb);
-        if (over.length) await this.destroyEach(over, (w) => `the host's available memory fell to ${avail} MiB, under JOB_GPU_HOST_RESERVE_MB (${w.cfg.hostReserveMb}): the container with the graphics card was destroyed`);
-        if (!this.watched.size) return;
+        if (over.length) {
+          const held = over.map((w) => ({ w, mb: this.memoryOf(w) }));
+          const why = (w: Entry) => `the host's available memory fell to ${avail} MiB, under JOB_GPU_HOST_RESERVE_MB (${w.cfg.hostReserveMb})`;
+          if (held.every((h) => h.mb !== null)) {
+            const top = held.reduce((a, b) => (b.mb! > a.mb! ? b : a));
+            const others = held.filter((h) => h !== top).map((h) => `${h.w.name} ${h.mb} MiB`).join(', ');
+            this.hostHoldUntil = Date.now() + WATCH_RULES.msBetweenKills;
+            await this.destroyEach([top.w], (w) => `${why(w)}; this container held ${top.mb} MiB of its own (its control group), the most of the containers with a graphics card${others ? ` (${others})` : ''}: it was destroyed`, true);
+          } else {
+            // a container's own memory cannot be read: what cannot be attributed cannot be bounded (it fails closed)
+            await this.destroyEach(over, (w) => `${why(w)}, and the memory each container with a graphics card holds could not be read: the container was destroyed`);
+          }
+          if (!this.watched.size) return;
+        }
       }
       if (!free || !free.length) { await this.destroyEach([...this.watched.values()], () => 'the graphics card\'s memory could not be read (nvidia-smi), so it could not be bounded: the container was destroyed'); return; }
-      const low = Math.min(...free);
-      const under = [...this.watched.values()].filter((w) => low < w.cfg.cardReserveMb);
-      for (const w of this.watched.values()) if (!under.includes(w)) w.underSince = null;
-      if (!under.length) return;
-      // a kill made less than a second ago is still taking effect: the killed process is no longer listed while the
-      // memory it held is still being freed, so another job would look like the one holding the most. Wait for it.
-      // Only the job killed last may be acted on meanwhile: destroyed if it has had its three kills or 3 s.
-      const reserveWhy = (w: Entry) => `the graphics card's free memory fell to ${low} MiB, under JOB_GPU_CARD_RESERVE_MB (${w.cfg.cardReserveMb}); past it the driver would take the host's memory, outside the container's limit`;
-
-      if (Date.now() - this.lastKillAt < WATCH_RULES.msBetweenKills) {
-        const w = this.lastKilled && this.watched.get(this.lastKilled.id) === this.lastKilled ? this.lastKilled : null;
-        if (w && under.includes(w) && (w.kills >= WATCH_RULES.killsBeforeDestroy || (w.underSince !== null && Date.now() - w.underSince > WATCH_RULES.underMsBeforeDestroy))) {
-          w.note(`${reserveWhy(w)}: the container kept holding the card and was destroyed`, w.lastAtFault);
-          this.remove(w.id);
-          await w.destroy().catch(() => undefined);
-        }
-        return;
-      }
-      // the card is nearly full: who holds it?
-      const procs = await cardProcesses(this.env);
+      // which cards are under the reserve, for which watched containers (a container is watched on its own card)
+      const underOn = new Map<number, Entry[]>();
+      const anyUnder = new Set<Entry>();
+      free.forEach((mb, c) => {
+        if (mb === undefined) return;
+        const list = [...this.watched.values()].filter((w) => (w.card === undefined || w.card === c) && mb < w.cfg.cardReserveMb);
+        if (list.length) { underOn.set(c, list); for (const w of list) anyUnder.add(w); }
+      });
+      for (const w of this.watched.values()) if (!anyUnder.has(w)) w.underSince = null;
+      if (!underOn.size) return;
+      // a card is nearly full: who holds it? (one listing for every card)
+      const procs = await cardProcessesByCard(this.env);
       if (!procs) {
         // it fails closed: what cannot be listed cannot be bounded
-        await this.destroyEach(under, (w) => `${reserveWhy(w)}, and the processes on the card could not be listed (nvidia-smi), so it could not be bounded: the container was destroyed`);
+        await this.destroyEach([...anyUnder], (w) => `the graphics card's free memory fell under JOB_GPU_CARD_RESERVE_MB (${w.cfg.cardReserveMb}), and the processes on the card could not be listed (nvidia-smi), so it could not be bounded: the container was destroyed`);
         return;
       }
-      const groups = new Map<string, Group>();
-      for (const p of procs) {
-        const id = containerOf(this.proc, p.pid);
-        const key = id ?? `pid:${p.pid}`;
-        let g = groups.get(key);
-        if (!g) { g = { entry: id ? this.watched.get(id) ?? null : null, inner: [], usedMb: 0 }; groups.set(key, g); }
-        if (g.entry) { const inner = innerPid(this.proc, p.pid); if (inner !== null) g.inner.push(inner); }
-        g.usedMb = g.usedMb === null || p.usedMb === null ? null : g.usedMb + p.usedMb;
+      for (const [c, under] of [...underOn].sort((a, b) => a[0] - b[0])) {
+        const live = under.filter((w) => this.watched.get(w.id) === w);
+        if (live.length) await this.actOnCard(c, free[c], live, procs.filter((p) => p.card === null || p.card === c));
       }
-      const ours = [...groups.values()].filter((g) => g.entry && under.includes(g.entry) && g.inner.length);
-      const now = Date.now();
-      if (!ours.length) {
-        // nothing of ours holds the card: it was filled by others, or our processes were not recognised. Watched
-        // containers on it cannot be bounded: after the same 3 s, they are destroyed (it fails closed)
-        const gone = under.filter((w) => { w.underSince ??= now; return now - w.underSince > WATCH_RULES.underMsBeforeDestroy; });
-        if (gone.length) await this.destroyEach(gone, (w) => `${reserveWhy(w)} for ${WATCH_RULES.underMsBeforeDestroy / 1000} s, and no process of this container could be found on the card (filled by processes that are not ours, or ours not recognised), so it could not be bounded: the container was destroyed`);
-        return;
-      }
-      // the one at fault: the group holding the most card memory, if that is one of ours (and NVML says every use)
-      const all = [...groups.values()];
-      const top = all.every((g) => g.usedMb !== null) ? all.reduce((a, b) => (b.usedMb! > a.usedMb! ? b : a)) : null;
-      const culprit = top && ours.includes(top) ? top : null;
-      const targets = culprit ? [culprit] : ours;
-      for (const w of under) if (!targets.some((g) => g.entry === w)) w.underSince = null;
-      const atFault = culprit !== null;
-      const whose = culprit
-        ? `; its processes held the most of the card (${culprit.usedMb} MiB)`
-        : top ? `; the most of the card (${top.usedMb} MiB) was held by processes that are not this job's` : '; the card memory each process holds could not be read';
-
-      await Promise.all(targets.map(async (g) => {
-        const w = g.entry!;
-        if (!this.watched.has(w.id)) return;
-        const why = `${reserveWhy(w)}${whose}`;
-        if (w.kills >= WATCH_RULES.killsBeforeDestroy || (w.underSince !== null && now - w.underSince > WATCH_RULES.underMsBeforeDestroy)) {
-          w.note(`${why}: the container kept holding the card and was destroyed`, atFault);
-          this.remove(w.id);
-          await w.destroy().catch(() => undefined);
-          return;
-        }
-        if (now - w.lastKill < WATCH_RULES.msBetweenKills) return;   // the last kill is still taking effect
-        w.kills += 1;
-        w.lastKill = now;
-        w.lastAtFault = atFault;
-        this.lastKillAt = Date.now();
-        this.lastKilled = w;
-        w.underSince ??= now;
-        w.note(`${why}: its processes on the card were killed (${g.inner.length})`, atFault);
-        if (!(await this.kill(w, g.inner))) {
-          w.note('the kill failed: the container was destroyed', atFault);
-          this.remove(w.id);
-          await w.destroy().catch(() => undefined);
-        }
-      }));
     } finally {
       this.busy = false;
     }
+  }
+
+  /** One card under the reserve: who holds it, and what is done to the watched containers on it. */
+  private async actOnCard(card: number, low: number, under: Entry[], procs: CardProcessOn[]): Promise<void> {
+    const reserveWhy = (w: Entry) => `the graphics card ${card}'s free memory fell to ${low} MiB, under JOB_GPU_CARD_RESERVE_MB (${w.cfg.cardReserveMb}); past it the driver would take the host's memory, outside the container's limit`;
+    // a kill made less than a second ago on this card is still taking effect: the killed process is no longer listed
+    // while the memory it held is still being freed, so another job would look like the one holding the most. Wait for
+    // it. Only the job killed last may be acted on meanwhile: destroyed if it has had its three kills or 3 s.
+    if (Date.now() - (this.lastKillAt.get(card) ?? 0) < WATCH_RULES.msBetweenKills) {
+      const k = this.lastKilled.get(card);
+      const w = k && this.watched.get(k.id) === k ? k : null;
+      if (w && under.includes(w) && (w.kills >= WATCH_RULES.killsBeforeDestroy || (w.underSince !== null && Date.now() - w.underSince > WATCH_RULES.underMsBeforeDestroy))) {
+        w.note(`${reserveWhy(w)}: the container kept holding the card and was destroyed`, w.lastAtFault);
+        this.remove(w.id);
+        await w.destroy().catch(() => undefined);
+      }
+      return;
+    }
+    const groups = new Map<string, Group>();
+    for (const p of procs) {
+      const id = containerOf(this.proc, p.pid);
+      const key = id ?? `pid:${p.pid}`;
+      let g = groups.get(key);
+      if (!g) { g = { entry: id ? this.watched.get(id) ?? null : null, inner: [], usedMb: 0, container: id !== null }; groups.set(key, g); }
+      if (g.entry) { const inner = innerPid(this.proc, p.pid); if (inner !== null) g.inner.push(inner); }
+      g.usedMb = g.usedMb === null || p.usedMb === null ? null : g.usedMb + p.usedMb;
+    }
+    const ours = [...groups.values()].filter((g) => g.entry && under.includes(g.entry) && g.inner.length);
+    const now = Date.now();
+    if (!ours.length) {
+      // nothing of ours holds the card: it was filled by others, or our processes were not recognised. Watched
+      // containers on it cannot be bounded: after the same 3 s, they are destroyed (it fails closed)
+      const gone = under.filter((w) => { w.underSince ??= now; return now - w.underSince > WATCH_RULES.underMsBeforeDestroy; });
+      if (gone.length) await this.destroyEach(gone, (w) => `${reserveWhy(w)} for ${WATCH_RULES.underMsBeforeDestroy / 1000} s, and no process of this container could be found on the card (filled by processes that are not ours, or ours not recognised), so it could not be bounded: the container was destroyed`);
+      return;
+    }
+    // the one at fault: the group holding the most of THIS card's memory, if that is one of ours (and NVML says every use)
+    const all = [...groups.values()];
+    const top = all.every((g) => g.usedMb !== null) ? all.reduce((a, b) => (b.usedMb! > a.usedMb! ? b : a)) : null;
+    const culprit = top && ours.includes(top) ? top : null;
+    if (!culprit && top && top.container) {
+      // another container holds the most (another worker process's job, or a container not ours): its own watchdog acts
+      // on it. Ours are left alone; if the card is still under the reserve 3 s on, they are destroyed, not at fault.
+      const waiting = ours.map((g) => g.entry!);
+      for (const w of under) if (!waiting.includes(w)) w.underSince = null;
+      const gone = waiting.filter((w) => { w.underSince ??= now; return now - w.underSince > WATCH_RULES.underMsBeforeDestroy; });
+      if (gone.length) await this.destroyEach(gone, (w) => `${reserveWhy(w)} for ${WATCH_RULES.underMsBeforeDestroy / 1000} s; the most of the card (${top.usedMb} MiB) was held by another container, not this job: the container was destroyed`);
+      return;
+    }
+    const targets = culprit ? [culprit] : ours;
+    for (const w of under) if (!targets.some((g) => g.entry === w)) w.underSince = null;
+    const atFault = culprit !== null;
+    const whose = culprit
+      ? `; its processes held the most of the card (${culprit.usedMb} MiB)`
+      : top ? `; the most of the card (${top.usedMb} MiB) was held by processes that are not this job's` : '; the card memory each process holds could not be read';
+
+    await Promise.all(targets.map(async (g) => {
+      const w = g.entry!;
+      if (!this.watched.has(w.id)) return;
+      const why = `${reserveWhy(w)}${whose}`;
+      if (w.kills >= WATCH_RULES.killsBeforeDestroy || (w.underSince !== null && now - w.underSince > WATCH_RULES.underMsBeforeDestroy)) {
+        w.note(`${why}: the container kept holding the card and was destroyed`, atFault);
+        this.remove(w.id);
+        await w.destroy().catch(() => undefined);
+        return;
+      }
+      if (now - w.lastKill < WATCH_RULES.msBetweenKills) return;   // the last kill is still taking effect
+      w.kills += 1;
+      w.lastKill = now;
+      w.lastAtFault = atFault;
+      this.lastKillAt.set(card, Date.now());
+      this.lastKilled.set(card, w);
+      w.underSince ??= now;
+      w.note(`${why}: its processes on the card were killed (${g.inner.length})`, atFault);
+      if (!(await this.kill(w, g.inner))) {
+        w.note('the kill failed: the container was destroyed', atFault);
+        this.remove(w.id);
+        await w.destroy().catch(() => undefined);
+      }
+    }));
   }
 }

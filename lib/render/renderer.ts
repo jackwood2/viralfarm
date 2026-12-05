@@ -4,9 +4,14 @@
 // One render (draft or final):
 //   1. The request is checked on the control plane (paths inside the workspace, the film under film/, no link, the
 //      voice's word timings, the beats against them). A bad one is refused ('error') with nothing charged.
-//   2. Block 1 is charged (lib/credits' chargeUpfront, kind renderer, naming the project); refused: 'credits', nothing
-//      started. The render starts and the block clock runs (./blocks.ts): a further block is charged each time one
+//   2. The render waits, unpaid, for its slot (./slots.ts, ./dbslots.ts) and its card's lock (lib/host/cardlock.ts).
+//      The box starts; its record is written (lib/host/records.ts, REQ-TECH-80); block 1 is charged (lib/credits'
+//      chargeUpfront, kind renderer, naming the project, priced from Modal's rates on Modal); refused: 'credits',
+//      nothing of the film's started. The block clock runs (./blocks.ts): a further block is charged each time one
 //      begins; a refusal stops the render at once ('credits'; what was paid stays paid; nothing is kept).
+//      A render the HOST stopped (the card's watchdog, Modal ending the Sandbox) is charged like any other: nothing is
+//      given back automatically (DECISIONS-PENDING 72, REQ-PROD-58); its record carries the cause and the team gets an
+//      alert naming the creator, the project, the cause and the credits it cost (REQ-PROD-64: a person may refund).
 //   3. In the box (./box.ts: the job container, or TEST-ONLY this machine): the film's files, the voice's word timings
 //      as the film's words.json, the voice's audio; the driver (./driver.ts: the sync and cut measurements, then the
 //      worker's renderFilm); lib/pipeline's page probe (things, lettering, where the picture is); the video copied out;
@@ -18,19 +23,20 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { balance, chargeUpfront, formatCredits, refund } from '../credits';
-import type { JobContainer, WorkerHost } from '../host';
-import { hostConfig, hostFromEnv } from '../host';
+import { balance, chargeUpfront, creditsForCost, formatCredits, readSetting } from '../credits';
+import type { ContainerLedger, ContainerStart, JobContainer, WorkerHost } from '../host';
+import { CardLockError, cardsFreeMb, hostConfig, hostFromEnv, lockCards, postgresContainerLedger } from '../host';
 import { probeFilm, type ProbeResult } from '../pipeline/probe';
 import { WORKSPACE } from '../projects/types';
 import type { CheckReport, RenderRequest, RenderResult, Renderer, TechnicalFault } from '../runner/tools';
 import { resolveInside, WorkspaceError } from '../runner/workspace';
 import { gpuRendererProblem, isRenderOutput } from '../../worker/page.mjs';
-import { runInBlocks, type BlockEvent, type Clock, type RunningRender } from './blocks';
+import { runInBlocks, type BlockEvent, type BlockOutcome, type Clock, type RunningRender } from './blocks';
 import { IMAGE_ROOT, LocalBox, SandboxBox, type RenderBox } from './box';
 import { expected, technicalFaults, videoReports, type Word } from './checks';
-import { readRenderConfig, workerEnv, type Env, type RenderConfig, type RenderMode } from './config';
-import { renderSlots, type Cards } from './slots';
+import { modalRenderPrice, readRenderConfig, RenderConfigError, workerEnv, type Env, type RenderConfig, type RenderMode, type RenderPrice } from './config';
+import { SharedRenderSlots } from './dbslots';
+import { renderSlots, SlotWaitError, type Cards } from './slots';
 import { DRIVER_SCRIPT, parseDriverOutput, type DriverResult, type DriverSpec } from './driver';
 
 type Db = Parameters<typeof chargeUpfront>[0];
@@ -44,10 +50,21 @@ export interface RenderInfo {
   outcome: 'video' | 'technical' | 'credits' | 'error';
   blocks: number; costMicroCredits: number; runningMs: number; blockEvents: BlockEvent[];
   renderer: string | null; frames: number | null; filmSeconds: number | null;
-  /** How long the render waited for its slot (./slots.ts), unpaid. */
+  /** How long the render waited for its slot (./slots.ts, ./dbslots.ts, the card lock), unpaid. */
   waitedMs: number;
-  /** What was given back because the host stopped the render through no fault of the film. */
-  returnedMicroCredits: number;
+  /**
+   * The host stopped the render's container on its own (the card's watchdog, the host's memory, Modal ending the
+   * Sandbox). What ran is charged all the same (DECISIONS-PENDING 72); the team is told (lib/host/records.ts).
+   */
+  stoppedByHost: boolean;
+  /** Whether that cause is provable against the film; null when the host did not stop it. */
+  atFault: boolean | null;
+  /** What the host said it did; null when it did nothing. */
+  cause: string | null;
+  /** One block's provider cost, micro-dollars (Modal's rates on Modal; RENDER_USD_MICROS_PER_SECOND otherwise). */
+  blockUsdMicros: number;
+  /** The host's id for the render's container (its record's key at the provider), when there was one. */
+  hostId: string | null;
 }
 
 /** A job as the render process gets it (the seam tests replace). */
@@ -79,8 +96,10 @@ export interface RenderToolOptions {
   db: Db;
   /** The render settings and lib/credits' settings (./config.ts). process.env by default. */
   env?: Env;
-  /** The worker host for the sandbox mode. Default: the local Docker host. */
+  /** The worker host for the sandbox mode. Default: the one JOB_HOST names (lib/host's hostFromEnv). */
   host?: WorkerHost;
+  /** Where each container's record and the team's alerts are written. Default: Postgres, the same `db`. */
+  ledger?: ContainerLedger;
   clock?: Clock;
   log?: (e: RenderLogEntry) => void;
   onRendered?: (info: RenderInfo) => void;
@@ -108,6 +127,8 @@ export class RenderTool implements Renderer {
   private readonly env: Env;
   private readonly log: (e: RenderLogEntry) => void;
   private host: WorkerHost | null;
+  private readonly ledger: ContainerLedger;
+  private shared: SharedRenderSlots | null = null;
   readonly mode: RenderMode;
 
   constructor(private readonly o: RenderToolOptions) {
@@ -116,6 +137,7 @@ export class RenderTool implements Renderer {
     const cfg = readRenderConfig(this.env); // every setting checked when the tool is made
     this.mode = cfg.mode;
     this.host = o.host ?? null;
+    this.ledger = o.ledger ?? postgresContainerLedger(o.db as unknown as Parameters<typeof postgresContainerLedger>[0]);
     if (cfg.mode === 'local-gpu') this.warnUnsandboxed('the render tool was made');
   }
 
@@ -134,19 +156,21 @@ export class RenderTool implements Renderer {
     if (cfg.mode === 'local-gpu') this.warnUnsandboxed(`a ${r.kind} render starts`);
     const tag = cfg.mode === 'local-gpu' ? 'TEST-ONLY, unsandboxed render: ' : '';
     const id = randomUUID();
-    const info: RenderInfo = { renderId: id, kind: r.kind, mode: cfg.mode, unsandboxed: cfg.mode === 'local-gpu', outcome: 'error', blocks: 0, costMicroCredits: 0, runningMs: 0, blockEvents: [], renderer: null, frames: null, filmSeconds: null, waitedMs: 0, returnedMicroCredits: 0 };
+    const info: RenderInfo = {
+      renderId: id, kind: r.kind, mode: cfg.mode, unsandboxed: cfg.mode === 'local-gpu', outcome: 'error', blocks: 0, costMicroCredits: 0, runningMs: 0, blockEvents: [],
+      renderer: null, frames: null, filmSeconds: null, waitedMs: 0, stoppedByHost: false, atFault: null, cause: null, blockUsdMicros: 0, hostId: null,
+    };
     let box: RenderBox | null = null;
     const done = async (res: RenderResult): Promise<RenderResult> => {
-      // what the host did to the box on its own (the graphics card's watchdog) is part of why a render failed
+      // what the host did to the box on its own (the graphics card's watchdog, Modal ending the Sandbox) is part of why
+      // a render failed. It is CHARGED like any running time (DECISIONS-PENDING 72, REQ-PROD-58): the cause is recorded,
+      // and the team is told (the container's record and the alert, lib/host/records.ts) so a person can refund it.
       const notes = box?.notes ?? [];
       if (!res.ok && res.refused === 'technical' && notes.length) res = { ok: false, refused: 'error', message: `${tag}the ${r.kind} failed: ${res.faults.map((f) => f.message).join('; ')}`, costMicroCredits: res.costMicroCredits };
-      if (!res.ok && res.refused === 'error' && notes.length) res = { ...res, message: `${res.message} The host: ${notes.join('; ')}.` };
-      // the host stopped it through no fault provable against the film (another process on the card, the host's
-      // memory, the card unreadable): its customer pays nothing for it (fault 2 of day2-2026-12-05 section 2.2)
-      if (!res.ok && res.costMicroCredits > 0 && box?.hostCaused) res = await this.giveBack(r, id, res, notes, info);
+      if (!res.ok && res.refused === 'error' && notes.length) res = { ...res, message: `${res.message} The host: ${notes.join('; ')}. What ran was charged; ViralFarm's team has been told.` };
       info.outcome = res.ok ? 'video' : res.refused;
       try { this.o.onRendered?.(info); } catch { /* a listener's fault is not the render's */ }
-      this.log({ level: res.ok ? 'info' : 'warn', event: `render.${info.outcome}`, detail: { renderId: id, kind: r.kind, blocks: info.blocks, runningMs: Math.round(info.runningMs), costMicroCredits: info.costMicroCredits } });
+      this.log({ level: res.ok ? 'info' : 'warn', event: `render.${info.outcome}`, detail: { renderId: id, kind: r.kind, blocks: info.blocks, runningMs: Math.round(info.runningMs), costMicroCredits: info.costMicroCredits, stoppedByHost: info.stoppedByHost } });
       return res;
     };
 
@@ -157,39 +181,62 @@ export class RenderTool implements Renderer {
         if (e instanceof Refusal || e instanceof WorkspaceError) return done({ ok: false, refused: 'error', message: `${tag}nothing was rendered or charged: ${(e as Error).message}`, costMicroCredits: 0 });
         throw e;
       }
-      // at most one render on a graphics card, and RENDER_MAX_CONCURRENT in all; the wait comes BEFORE the block clock
-      // starts, so it costs nothing (./slots.ts)
-      const cards: Cards = cfg.mode === 'sandbox-gpu' ? [cfg.gpu!.devices === 'all' ? '*' : cfg.gpu!.devices] : cfg.mode === 'local-gpu' ? ['*'] : [];
       // a final is made with the renderer its draft was made with (F5): a draft drawn in another mode (software against
       // the graphics card) is not what this final will look like, so the final is refused before anything is charged
       if (r.kind === 'final') {
         const why = draftModeMismatch(r.workspaceDir, cfg.mode);
         if (why) return done({ ok: false, refused: 'error', message: `${tag}nothing was rendered or charged: ${why}`, costMicroCredits: 0 });
       }
+      // the host (sandbox modes) and what a block costs on it: on Modal, what the container asks for at Modal's rates
+      const host = cfg.mode === 'local-gpu' || this.o.startProcess ? this.host : (this.host ??= hostFromEnv(this.env));
+      let price: RenderPrice;
+      try { price = this.priceOn(host, cfg); } catch (e) {
+        return done({ ok: false, refused: 'error', message: `the render tool is not configured (ViralFarm's fault, nothing was charged): ${(e as Error).message}`, costMicroCredits: 0 });
+      }
+      info.blockUsdMicros = price.blockUsdMicros;
+      // the wait comes BEFORE the block clock starts, so it costs nothing (./slots.ts, ./dbslots.ts, lib/host's card lock)
       const askedAt = Date.now();
-      let releaseSlot: () => void;
-      try {
-        releaseSlot = await renderSlots.acquire({ cards, max: cfg.maxConcurrent ?? Number.POSITIVE_INFINITY, maxWaitMs: cfg.pipeline.renderTimeoutMs, signal: r.signal });
-      } catch (e) {
-        return done({ ok: false, refused: 'error', message: `${tag}nothing was rendered or charged: ${(e as Error).message}`, costMicroCredits: 0 });
+      let release: () => Promise<void>;
+      try { release = await this.waitForSlots(r, cfg, host, price); } catch (e) {
+        const credits = e instanceof SlotWaitError && e.reason === 'credits';
+        return done({ ok: false, refused: credits ? 'credits' : 'error', message: `${tag}nothing was rendered or charged: ${(e as Error).message}`, costMicroCredits: 0 });
       }
       info.waitedMs = Date.now() - askedAt;
       if (info.waitedMs >= 1000) this.log({ level: 'info', event: 'render.waited', detail: { renderId: id, waitedMs: info.waitedMs } });
-      this.log({ level: 'info', event: 'render.start', detail: { renderId: id, kind: r.kind, mode: cfg.mode, projectId: r.projectId, blockSeconds: cfg.blockSeconds } });
+      this.log({ level: 'info', event: 'render.start', detail: { renderId: id, kind: r.kind, mode: cfg.mode, projectId: r.projectId, blockSeconds: cfg.blockSeconds, blockUsdMicros: price.blockUsdMicros } });
       let blockPrice: number | null = null;
+      // the container's record (REQ-TECH-80): opened once the container runs, before block 1 is charged; closed below
+      let record: ContainerStart | null = null;
+      let openError: unknown = null;
       const outcome = await runInBlocks<Rendered>({
         blockMs: cfg.blockSeconds * 1000,
         clock: this.o.clock,
         signal: r.signal,
         onBlock: (e) => { info.blockEvents.push(e); this.log({ level: e.ok ? 'info' : 'warn', event: e.ok ? 'render.block_charged' : 'render.block_refused', detail: { renderId: id, block: e.block, atMs: Math.round(e.atMs) } }); },
         charge: async (n) => {
-          const c = await chargeUpfront(this.o.db, { creatorId: r.creatorId, projectId: r.projectId, kind: 'renderer', providerCostUsdMicros: cfg.blockUsdMicros, idempotencyKey: `renderer:${id}:${n}` }, { env: this.env });
+          const c = await chargeUpfront(this.o.db, { creatorId: r.creatorId, projectId: r.projectId, kind: 'renderer', providerCostUsdMicros: price.blockUsdMicros, idempotencyKey: `renderer:${id}:${n}` }, { env: this.env });
           if (c.ok) { blockPrice ??= Math.abs(c.entry.microCredits); return { ok: true, microCredits: Math.abs(c.entry.microCredits) }; }
           return { ok: false, message: `the balance (${formatCredits(c.balanceMicroCredits, 2)} credits) does not cover block ${n} of rendering (${formatCredits(c.priceMicroCredits, 2)} credits for ${cfg.blockSeconds} s)` };
         },
         // the box is started before block 1 is charged: a box that cannot start (ViralFarm's machine) costs nothing (F4)
         ...(this.o.startProcess ? {} : {
-          open: async () => { box = await this.openBox(job, cfg); },
+          open: async () => {
+            const requestedAt = new Date();
+            try { box = await this.openBox(job, cfg, host); } catch (e) { openError = e; throw e; }
+            if (box instanceof SandboxBox) {
+              const b = box;
+              const start: ContainerStart = {
+                id, creatorId: r.creatorId, projectId: r.projectId, turnId: r.turnId ?? null, kind: 'render', host: host?.kind ?? 'unknown', hostId: b.hostId,
+                chargeKeyPrefix: `renderer:${id}:`, requestedAt, startedAt: new Date(), cpus: b.limits.cpus, memoryMb: b.limits.memoryMb,
+                gpu: cfg.mode === 'sandbox-gpu' ? (price.kind === 'modal' ? price.gpu : 'local') : null, lifetimeSeconds: b.limits.maxSeconds,
+                usdPicosPerSecond: price.kind === 'modal' ? price.usdPicosPerSecond : null, blockSeconds: cfg.blockSeconds, blockUsdMicros: price.blockUsdMicros,
+              };
+              info.hostId = b.hostId;
+              // no container runs unrecorded: a record that cannot be written stops it before anything is charged
+              await this.ledger.opened(start);
+              record = start;
+            }
+          },
           release: async () => { await box?.destroy(); },
         }),
         start: () => (this.o.startProcess ? this.o.startProcess(job, cfg) : this.startProcess(job, cfg, box!)),
@@ -206,8 +253,18 @@ export class RenderTool implements Renderer {
         },
         graceMs: CHARGE_GRACE_MS,
         maxUnpaidMs: Math.max(MAX_UNPAID_MS, cfg.blockSeconds * 1000),
-      }).finally(() => releaseSlot());   // the box is gone by now (the render's own end, its stop, or `release`)
+      }).finally(() => release());   // the box is gone by now (the render's own end, its stop, or `release`)
       Object.assign(info, { blocks: outcome.blocks, costMicroCredits: outcome.costMicroCredits, runningMs: outcome.runningMs });
+      const b = box as RenderBox | null;
+      info.stoppedByHost = (b?.notes?.length ?? 0) > 0;
+      info.atFault = info.stoppedByHost ? !b?.hostCaused : null;
+      info.cause = info.stoppedByHost ? b!.notes!.join('; ') : null;
+      if (record) await this.closeRecord(record, outcome, info);
+      else if (openError !== null && !r.signal.aborted) {
+        // the container never started: nothing ran, nothing is charged; the team is told (our machine's fault)
+        await this.ledger.notStarted({ creatorId: r.creatorId, projectId: r.projectId, turnId: r.turnId ?? null, kind: 'render', host: host?.kind ?? 'unknown', error: String((openError as Error)?.message ?? openError) })
+          .catch((e) => this.log({ level: 'error', event: 'render.alert_failed', detail: { renderId: id, error: String((e as Error)?.message ?? e).slice(0, 300) } }));
+      }
       const cost = outcome.costMicroCredits;
       const paid = `${outcome.blocks} block(s) of ${cfg.blockSeconds} s were paid (${formatCredits(cost, 2)} credits)`;
       if (outcome.kind === 'credits') {
@@ -225,23 +282,86 @@ export class RenderTool implements Renderer {
     }
   }
 
+  /** The price of a block on `host`: Modal's rates when the host is Modal, whatever JOB_HOST says; else the setting. */
+  private priceOn(host: WorkerHost | null, cfg: RenderConfig): RenderPrice {
+    if (host?.kind === 'modal') return cfg.price.kind === 'modal' ? cfg.price : modalRenderPrice(this.env, cfg.mode, cfg.blockSeconds);
+    if (cfg.price.kind === 'modal' && host && host.kind !== 'modal') {
+      if (cfg.usdMicrosPerSecond === null) throw new RenderConfigError('RENDER_USD_MICROS_PER_SECOND is not set and the host is not Modal');
+      return { kind: 'flat', usdMicrosPerSecond: cfg.usdMicrosPerSecond, blockUsdMicros: cfg.usdMicrosPerSecond * cfg.blockSeconds };
+    }
+    return cfg.price;
+  }
+
   /**
-   * Gives back what a render paid when the host stopped it through no fault provable against the film (lib/host's
-   * watchdog: `hostCaused`). Through lib/credits' `refund` (the team's credit-back entry, here written automatically,
-   * once per render: its key is the render's id). If it cannot be written the render says so; nothing is retried here.
+   * Waits, in order and unpaid, for everything a render must hold before its clock starts: this process's slot (one
+   * render per shared card; RENDER_MAX_CONCURRENT here when it is not shared), the shared count (RENDER_MAX_CONCURRENT
+   * across processes and machines, ./dbslots.ts), and the card's lock across processes on this machine (lib/host's
+   * cardlock, when the host's containers share the machine's cards). The same order everywhere, so no two renders wait
+   * on each other. At most RENDER_TIMEOUT_MS in all; the turn's stop ends the wait. Resolves to the release of all.
    */
-  private async giveBack(r: RenderRequest, id: string, res: RenderResult & { ok: false }, notes: readonly string[], info: RenderInfo): Promise<RenderResult> {
-    const paid = res.costMicroCredits;
-    const why = `render ${id} (${r.kind}) was stopped by the host's graphics card watchdog through no fault of the film: ${notes.join('; ')}`.slice(0, 1900);
+  private async waitForSlots(r: RenderRequest, cfg: RenderConfig, host: WorkerHost | null, price: RenderPrice): Promise<() => Promise<void>> {
+    const ownCard = host?.cardPerContainer === true;
+    const shared = cfg.maxConcurrent !== null && cfg.slots.shared;
+    // the cards the render uses, when the machine's cards are shared: [] none, ['*'] every card, else the card's index
+    let cards: Cards = [];
+    let lock: string[] = [];
+    if (cfg.mode === 'sandbox-gpu' && !ownCard) {
+      const d = cfg.gpu!.devices;
+      cards = [d === 'all' ? '*' : d];
+      if (d === 'all') {
+        const n = (await cardsFreeMb(process.env))?.length ?? 1;
+        // the watchdog judges a container on the card it was given, and two renders must never share one (B2 fault 1)
+        if (n > 1) throw new Error(`RENDER_GPU_DEVICES=all on a machine with ${n} graphics cards: set it to one card's index (one worker process per card)`);
+        lock = ['0'];
+      } else lock = [d];
+    } else if (cfg.mode === 'local-gpu') {
+      cards = ['*'];
+      const n = (await cardsFreeMb(process.env))?.length ?? 1;
+      lock = Array.from({ length: Math.max(1, n) }, (_, i) => String(i));
+    }
+    const deadline = Date.now() + cfg.pipeline.renderTimeoutMs;
+    const left = () => Math.max(0, deadline - Date.now());
+    const held: (() => unknown)[] = [];
+    const releaseAll = async () => { for (const f of held.splice(0).reverse()) { try { await f(); } catch { /* best effort */ } } };
     try {
-      await refund(this.o.db, { creatorId: r.creatorId, projectId: r.projectId, microCredits: paid, givenBy: 'ViralFarm, automatically (render host)', reason: why, idempotencyKey: `render_host_return:${id}` });
-      info.returnedMicroCredits = paid;
-      this.log({ level: 'warn', event: 'render.returned', detail: { renderId: id, microCredits: paid } });
-      const text = `The ${formatCredits(paid, 2)} credits it paid were given back: the host stopped it through no fault of the film.`;
-      return res.refused === 'technical' ? res : { ...res, message: `${res.message} ${text}`, costMicroCredits: 0 };
+      held.push(await renderSlots.acquire({ cards, max: shared ? Number.POSITIVE_INFINITY : cfg.maxConcurrent ?? Number.POSITIVE_INFINITY, maxWaitMs: left(), signal: r.signal }));
+      if (shared) {
+        this.shared ??= new SharedRenderSlots(this.o.db, { leaseSeconds: cfg.slots.leaseSeconds, pollMs: cfg.slots.pollMs });
+        const covers = readSetting('CREDIT_COVERS_USD_MICROS', this.env);
+        const need = creditsForCost(price.blockUsdMicros, covers);
+        held.push(await this.shared.acquire({
+          max: cfg.maxConcurrent!, maxWaitMs: left(), signal: r.signal, creatorId: r.creatorId, projectId: r.projectId,
+          // a creator who can no longer pay the first block leaves the line (and holds no one back)
+          stillWanted: async () => {
+            const bal = await balance(this.o.db, r.creatorId, { env: this.env });
+            return bal >= need ? null : `the balance (${formatCredits(bal, 2)} credits) no longer covers the first block of rendering (${formatCredits(need, 2)} credits for ${cfg.blockSeconds} s); the render left the line for a render slot`;
+          },
+        }));
+      }
+      if (lock.length) {
+        try { held.push(await lockCards(lock, { maxWaitMs: left(), signal: r.signal, env: this.env })); } catch (e) {
+          if (e instanceof CardLockError) throw new SlotWaitError(e.reason === 'aborted' ? 'aborted' : 'timeout', e.message);
+          throw e;
+        }
+      }
     } catch (e) {
-      this.log({ level: 'error', event: 'render.return_failed', detail: { renderId: id, microCredits: paid, error: String((e as Error)?.message ?? e).slice(0, 300) } });
-      return res.refused === 'technical' ? res : { ...res, message: `${res.message} What it paid (${formatCredits(paid, 2)} credits) is owed back to the creator: the host stopped it through no fault of the film, and the return could not be written now.` };
+      await releaseAll();
+      throw e;
+    }
+    return releaseAll;
+  }
+
+  /** The container's end, written once, and the team's alert when the host stopped it (lib/host/records.ts). */
+  private async closeRecord(record: ContainerStart, outcome: BlockOutcome<Rendered>, info: RenderInfo): Promise<void> {
+    try {
+      await this.ledger.closed(record, {
+        endedAt: new Date(), ended: info.stoppedByHost ? (info.atFault ? 'stopped by the host for what the job did' : 'stopped by the host, not provable against the job') : outcome.kind === 'credits' ? 'stopped: credits' : outcome.kind === 'failed' && outcome.aborted ? 'stopped: the turn' : 'destroyed',
+        stoppedByHost: info.stoppedByHost, atFault: info.atFault, notes: info.cause ? [info.cause] : [],
+        blocks: outcome.blocks, chargedMicroCredits: outcome.costMicroCredits, chargedUsdMicros: outcome.blocks * record.blockUsdMicros,
+      });
+    } catch (e) {
+      // the end is what a crash may lose (the row and the charges stand); said in the log
+      this.log({ level: 'error', event: 'render.record_close_failed', detail: { renderId: record.id, error: String((e as Error)?.message ?? e).slice(0, 300) } });
     }
   }
 
@@ -334,23 +454,21 @@ export class RenderTool implements Renderer {
    * Starts the box a render runs in, before block 1 is charged (./blocks.ts `open`). Nothing of the film's is in it
    * yet. A box that cannot start throws here and the render costs nothing (F4).
    */
-  private async openBox(job: RenderJob, cfg: RenderConfig): Promise<RenderBox> {
+  private async openBox(job: RenderJob, cfg: RenderConfig, host: WorkerHost | null): Promise<RenderBox> {
     const p = cfg.pipeline;
     // the container's own lifetime (lib/host's `sleep <maxSeconds>`) is no longer than this render can need: the
     // driver's limit, the probe's, and ten minutes for the copies, so a container this process lost cannot outlive it
     const limits = hostConfig(this.env, 'render').limits;
     const maxSeconds = Math.min(limits.maxSeconds, Math.ceil((p.renderTimeoutMs + p.probeTimeoutMs) / 1000) + 600);
     if (cfg.mode === 'sandbox') {
-      this.host ??= hostFromEnv(this.env);
       // the render container's limits as the render's own settings give them (JOB_RENDER_*, then JOB_*: lib/host)
-      return SandboxBox.start(this.host, { jobId: `render-${job.id.slice(0, 8)}`, namePrefix: p.containerPrefix, image: p.workerImage, limits: { ...limits, maxSeconds } });
+      return SandboxBox.start(host ?? (this.host ??= hostFromEnv(this.env)), { jobId: `render-${job.id.slice(0, 8)}`, namePrefix: p.containerPrefix, image: p.workerImage, limits: { ...limits, maxSeconds } });
     }
     if (cfg.mode === 'sandbox-gpu') {
-      this.host ??= hostFromEnv(this.env);
       // the same container with the card (lib/host's gpu option) and the GPU image; every command in it (the driver
       // and lib/pipeline's probe) draws in gpu mode and refuses a renderer that is not an accepted card
       const g = cfg.gpu!;
-      return SandboxBox.start(this.host, {
+      return SandboxBox.start(host ?? (this.host ??= hostFromEnv(this.env)), {
         jobId: `render-${job.id.slice(0, 8)}`, namePrefix: p.containerPrefix, image: g.image, limits: { ...limits, maxSeconds },
         gpu: { devices: g.devices }, env: { ENGINE_BROWSER: 'gpu', ENGINE_GPU_RENDERER: g.renderers.join(',') },
       });

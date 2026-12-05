@@ -4,9 +4,9 @@
 //   1. lib/render/slots.ts: at most one render per graphics card and RENDER_MAX_CONCURRENT in all (REQ-TECH-89); the
 //      others wait in the order they asked, bounded by a time limit and the turn's signal;
 //   2. the render tool takes its slot BEFORE its block clock starts: a render that waits is not charged for the wait;
-//   3. a render the host stopped through no fault provable against the film (lib/host's `hostCaused`) costs its
-//      customer nothing: what it paid is given back (lib/credits' `refund`, keyed by the render); one stopped for what
-//      the film did is not.
+//   3. CHANGED in the render-charging fix round (docs/handover/fix-render-charging.md): the automatic refund is gone
+//      (DECISIONS-PENDING 72, REQ-PROD-58). A render the host stopped is charged whether or not the cause is provable
+//      against the film; the team is told (tests/render-fix-charging.spec.ts has the alert and the record).
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -168,20 +168,19 @@ describe('the render tool with its slots and the host\'s verdict', () => {
     return h;
   }
 
-  it('the host stopped the render through no fault of the film: what it paid is given back, the reply says so and costs 0', async () => {
+  // Was: "what it paid is given back, the reply says so and costs 0" (the automatic refund, removed: decision 72).
+  it('the host stopped the render through no fault of the film: it is charged all the same, nothing given back; the cause is recorded as not the film\'s', async () => {
     const { creatorId, ws } = await setup();
     const before = await balance(t.pool, creatorId, { env: ENV });
-    const infos: { returnedMicroCredits: number }[] = [];
+    const infos: { stoppedByHost: boolean; atFault: boolean | null }[] = [];
     const tool = new RenderTool({ db: t.pool, env: { ...ENV, RENDER_MODE: 'sandbox' }, host: hostThatStops(false), onRendered: (i) => infos.push(i) });
     const r = await tool.render(request(ws, creatorId));
-    expect(r).toMatchObject({ ok: false, refused: 'error', costMicroCredits: 0 });
-    expect((r as { message: string }).message).toMatch(/not this job's.*given back: the host stopped it through no fault of the film/);
-    expect(await balance(t.pool, creatorId, { env: ENV })).toBe(before);
-    const rows = await rendererEntries(creatorId);
-    expect(rows.map((x) => x.kind)).toEqual(['renderer', 'refund']);
-    expect(Number(rows[1].m)).toBe(-Number(rows[0].m));
-    expect(rows[1].k).toMatch(/^render_host_return:/);
-    expect(infos[0].returnedMicroCredits).toBe(-Number(rows[0].m));
+    expect(r.ok).toBe(false);
+    expect(r.costMicroCredits).toBeGreaterThan(0);
+    expect((r as { message: string }).message).toMatch(/not this job's.*What ran was charged; ViralFarm's team has been told/);
+    expect(await balance(t.pool, creatorId, { env: ENV })).toBe(before - r.costMicroCredits);
+    expect((await rendererEntries(creatorId)).map((x) => x.kind)).toEqual(['renderer']);
+    expect(infos[0]).toMatchObject({ stoppedByHost: true, atFault: false });
   });
 
   it('the host stopped the render for what the film did (its processes held the card): it is paid, nothing given back', async () => {
@@ -192,6 +191,7 @@ describe('the render tool with its slots and the host\'s verdict', () => {
     expect(r.ok).toBe(false);
     expect(r.costMicroCredits).toBeGreaterThan(0);
     expect((r as { message: string }).message).not.toMatch(/given back/);
+    expect((r as { message: string }).message).toMatch(/What ran was charged/);
     expect(await balance(t.pool, creatorId, { env: ENV })).toBe(before - r.costMicroCredits);
     expect((await rendererEntries(creatorId)).map((x) => x.kind)).toEqual(['renderer']);
   });

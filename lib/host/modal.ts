@@ -29,8 +29,9 @@
 //     has ended. Every Sandbox is tagged with its role, owner, job, stage and name (no hostname: a hash of it).
 //   - A Sandbox that ends on its own is asked why (Modal's termination reason). Preempted, a platform fault, memory
 //     contention on Modal's side, our app stopped, the lease expired (our control plane lost it), or a reason that cannot
-//     be read: `hostCaused` (not provable against the job), so lib/render gives back what the render paid. The job's own
-//     memory limit or its lifetime: not host-caused.
+//     be read: `hostCaused` (not provable against the job). The job's own memory limit or its lifetime: not host-caused.
+//     Either way what ran is charged (DECISIONS-PENDING 72): the cause is recorded and lib/render or lib/commands raises
+//     an alert to the team, who may give credits back by hand (REQ-PROD-64).
 //   - For REQ-TECH-80 each container reports what it was asked for and when it started and ended (`usage`), and its
 //     tags let Modal's own per-Sandbox and per-tag cost be set beside what was charged (tools/modal/costs.mjs).
 //
@@ -385,6 +386,8 @@ export class ModalJobContainer implements JobContainer {
   }
 
   get sandboxId(): string { return this.sb.id; }
+  /** Modal's Sandbox id, for the container's record (REQ-TECH-80). */
+  get hostId(): string { return this.sb.id; }
 
   // ---- the lease ---------------------------------------------------------------------------------------------------
 

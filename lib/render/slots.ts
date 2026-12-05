@@ -4,15 +4,16 @@
 // asked, up to a time limit and the turn's signal. A render is given its slot BEFORE its block clock starts, so the
 // wait costs its customer nothing.
 //
-// What it does not cover: renders in another process on the same machine (each process has its own slots: run one
-// worker process per card), and cards used by anything that is not a render of ours (the desktop: lib/host's watchdog
-// then stops the render, not at the job's fault, and lib/render returns what it paid).
+// What it does not cover by itself: renders in another process (lib/render adds lib/host's card lock, ./cardlock.ts in
+// lib/host, which holds across processes on one machine, and ./dbslots.ts for RENDER_MAX_CONCURRENT across processes
+// and machines), and cards used by anything that is not a render of ours (the desktop: lib/host's watchdog then stops
+// the render, not at the job's fault; what ran is charged and the team is told).
 
 /** The cards a render uses: [] none, ['*'] every card, or the cards' indexes. */
 export type Cards = readonly string[];
 
 export class SlotWaitError extends Error {
-  constructor(readonly reason: 'timeout' | 'aborted', message: string) { super(message); this.name = 'SlotWaitError'; }
+  constructor(readonly reason: 'timeout' | 'aborted' | 'credits', message: string) { super(message); this.name = 'SlotWaitError'; }
 }
 
 interface Holder { cards: Cards }

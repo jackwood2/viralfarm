@@ -87,7 +87,15 @@ a charge still unanswered half a block after it was made (at most 15 s) stops th
 that throws stops the container too (`error`, ViralFarm's fault). A refused block destroys the container (and refuses the command if none is running):
 the reply says `Not finished`, the turn's credit refusal is set, and when the agent stops the turn pauses
 (`out_of_credits`, REQ-PROD-63). Charged through lib/credits' `chargeUpfront` with kind `renderer` (the only kind of
-machine time lib/credits and its migration take) and the key `command:<container>:<n>`. Each `run_command` reply
+machine time lib/credits and its migration take) and the key `command:<container>:<n>`. **On Modal** (`JOB_HOST=modal`
+or a Modal host passed in) a block's price is what the container asks for (`JOB_COMMAND_CPUS`, `JOB_COMMAND_MEMORY_MB`,
+no card) at Modal's rates with the Sandbox multiplier (lib/host/price.ts; `COMMAND_USD_MICROS_PER_SECOND` is then not
+needed); on Docker it is `COMMAND_USD_MICROS_PER_SECOND × COMMAND_BLOCK_SECONDS`.
+
+**A container the host stopped** (Modal ending the Sandbox under a command) is charged for what it ran like any other;
+nothing is given back automatically (DECISIONS-PENDING 72). Its record says so and the team gets one alert
+`command_container_stopped_by_host` naming the creator, the project, the cause and the credits it cost (a person may
+refund by hand, REQ-PROD-64). A container that never started costs nothing; the alert is `container_not_started`. Each `run_command` reply
 carries the blocks charged since the previous reply as the step's cost, and the balance (REQ-PROD-70). Blocks charged
 after the last command (until the idle limit or the turn's end) are on the balance and in the turn's cost, not in any
 reply.
@@ -98,7 +106,9 @@ Each command: the container's id, its number in the turn, what was run (cut to a
 boundary, so the table's `octet_length` check always takes it), when it started, how long
 the step took (start of the container and copies included), how it ended (`exit`, `timeout`, `credits`, `stopped`,
 `error`), the exit code, the output size and whether it was cut. lib/projects' worker writes them to
-`project_commands` (team-only); the container's life (started, blocks, ended and why) goes to the worker's log.
+`project_commands` (team-only); the container's life (started, blocks, ended and why) goes to the worker's log and,
+through the factory, to `container_runs` (lib/host/records.ts, REQ-TECH-80): written when the container has started
+and before block 1 (a record that cannot be written stops the container, nothing charged), its end written once.
 
 ## Settings (`config.ts`; no product value has a default)
 
@@ -120,5 +130,6 @@ installed.
 - A slow charge that is stopped for not being confirmed may still be written afterwards: that block is then paid for
   time the container did not run (at most one block).
 - The price of a second of the container (`COMMAND_USD_MICROS_PER_SECOND`) and the block length have no value.
-- Data transfer and the copy time are inside the container's life, so charged; nothing else of REQ-TECH-80 is here.
-- Hosted hosts (A4): only the local Docker host is implemented and tested.
+- The copy time is inside the container's life, so charged. Network egress and stored files are not charged (the
+  container has no network; how they enter the price is the owner's open decision, REQ-TECH-80).
+- Hosts: local Docker and Modal (lib/host; JOB_HOST).

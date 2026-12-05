@@ -20,17 +20,35 @@
 //   RENDER_BLOCK_SECONDS           whole seconds >= 1. A block of running time is charged before it starts (REQ-PROD-61).
 //                                  Its value is open (REQ-PROD-61's Source).
 //   RENDER_USD_MICROS_PER_SECOND   whole millionths of a dollar >= 0: what one second of the renderer's running time
-//                                  costs ViralFarm. A block's price is this times RENDER_BLOCK_SECONDS.
+//                                  costs ViralFarm on the local Docker host (a placeholder: our own machine has no bill
+//                                  per second). A block's price is this times RENDER_BLOCK_SECONDS. NOT used when the
+//                                  host is Modal (JOB_HOST=modal, or a Modal host passed in): the price per second is
+//                                  then what the render container asks for (JOB_RENDER_CPUS, JOB_RENDER_MEMORY_MB, the
+//                                  card MODAL_GPU) at Modal's rates (lib/host/price.ts: MODAL_CPU_USD_PER_CORE_SECOND,
+//                                  MODAL_MEMORY_USD_PER_GIB_SECOND, MODAL_GPU_USD_PER_SECOND,
+//                                  MODAL_SANDBOX_CPU_MEMORY_MULTIPLIER; no defaults), and a block is that times the
+//                                  block, rounded up to a whole micro-dollar (REQ-TECH-80).
 //   LOOK_MAX_FRAMES                whole number >= 1, at most 20: the most frames one look_at_frames request returns.
-//   RENDER_MAX_CONCURRENT          whole number >= 1, optional: the most renders this process runs at once (REQ-TECH-89);
-//                                  further renders wait in order (./slots.ts), at most RENDER_TIMEOUT_MS, at no cost.
-//                                  Unset: no limit but the card's. Whatever it says, at most ONE render runs on a
-//                                  graphics card at a time (sandbox-gpu, local-gpu-test-only).
+//   RENDER_MAX_CONCURRENT          whole number >= 1, optional: the most render containers that run at once (REQ-TECH-89);
+//                                  further renders wait in order, at most RENDER_TIMEOUT_MS, at no cost. Counted across
+//                                  every worker process and machine through the database (./dbslots.ts) unless
+//                                  RENDER_SLOTS=process (this process only, ./slots.ts). Unset: no limit but the card's.
+//                                  On a host whose containers share the machine's cards (local Docker), whatever it
+//                                  says, at most ONE render runs on a graphics card at a time, in any process (./slots.ts
+//                                  in this process, lib/host's card lock across processes). On a host that gives each
+//                                  container a card of its own (Modal) only this count limits them.
+//   RENDER_SLOTS                   `database` (also when unset) or `process`: where RENDER_MAX_CONCURRENT is counted.
+//   RENDER_SLOT_LEASE_SECONDS      whole seconds >= 5: how long a shared slot outlives a holder that stopped renewing it
+//                                  (a crashed process). PLACEHOLDER 150 (above Modal's default container lease, 125 s).
+//   RENDER_SLOT_POLL_MS            whole ms >= 20: how often a render waiting for a shared slot asks again. PLACEHOLDER 1000.
+//   RENDER_CARD_LOCK_DIR           the folder of the per-card lock files (lib/host/cardlock.ts); every worker process on a
+//                                  machine must use the same one. Default under the system's temporary folder.
 //
 // The render's own sizes and limits are lib/pipeline's (loadPipelineConfig: FINAL_SCALE, DRAFT_CHUNK_FRAMES,
 // FINAL_CHUNK_FRAMES, RENDER_CONCURRENCY, RENDER_TIMEOUT_MS, PROBE_TIMEOUT_MS, PROBE_FINAL_DRAW_EVERY, TIME_CHECK_MODE,
 // TIME_CHECK_SAMPLES, MAX_STILL_SECONDS, MIN_VIDEO_SECONDS, MAX_VIDEO_SECONDS, WORKER_IMAGE, JOB_CONTAINER_PREFIX) and
 // the worker's (worker/config.mjs: DRAFT_SCALE, DRAFT_FPS, FINAL_FPS and the check limits), read from the same `env`.
+import { costUsdMicros, hostConfig, hostKind, modalPricePerSecond, modalRates, modalSettings, picosPerSecond, type PricePerSecond } from '../host';
 import { loadPipelineConfig, type PipelineConfig } from '../pipeline/config';
 import { config as workerConfigFromProcess, CONFIG_NAMES, type Config as WorkerConfig } from '../../worker/index.mjs';
 
@@ -49,17 +67,27 @@ export class RenderConfigError extends Error {
   constructor(message: string) { super(message); this.name = 'RenderConfigError'; }
 }
 
+/** How a render's block is priced: a flat setting (local Docker), or what the container asks for at Modal's rates. */
+export type RenderPrice =
+  | { kind: 'flat'; usdMicrosPerSecond: number; blockUsdMicros: number }
+  | { kind: 'modal'; perSecond: PricePerSecond; usdPicosPerSecond: bigint; blockUsdMicros: number; cpus: number; memoryMb: number; gpu: string | null };
+
 export interface RenderConfig {
   mode: RenderMode;
   /** Set in sandbox-gpu mode only. */
   gpu: GpuRenderConfig | null;
   blockSeconds: number;
-  usdMicrosPerSecond: number;
-  /** usdMicrosPerSecond x blockSeconds: one block's provider cost, millionths of a dollar. */
+  /** RENDER_USD_MICROS_PER_SECOND; null when the host is Modal and it is not set. */
+  usdMicrosPerSecond: number | null;
+  /** One block's provider cost, millionths of a dollar (from `price`). */
   blockUsdMicros: number;
+  /** How a block is priced for the host JOB_HOST names. */
+  price: RenderPrice;
   lookMaxFrames: number;
   /** RENDER_MAX_CONCURRENT; null: no limit but one render per graphics card. */
   maxConcurrent: number | null;
+  /** Where RENDER_MAX_CONCURRENT is counted. */
+  slots: { shared: boolean; leaseSeconds: number; pollMs: number };
   pipeline: PipelineConfig;
   worker: WorkerConfig;
 }
@@ -117,16 +145,43 @@ export function gpuRenderConfig(env: Env): GpuRenderConfig {
   return { image, devices, renderers };
 }
 
+const optionalWhole = (env: Env, name: string, dflt: number, min: number, max: number) => ((env[name] ?? '').trim() === '' ? dflt : whole(env, name, min, max));
+
+/**
+ * The price of a render's block on a Modal host: what the render container asks for (lib/host's limits for the stage
+ * `render`; the card MODAL_GPU in sandbox-gpu mode) at Modal's rates (lib/host/price.ts). Throws RenderConfigError
+ * naming a missing rate.
+ */
+export function modalRenderPrice(env: Env, mode: RenderMode, blockSeconds: number): RenderPrice {
+  try {
+    const limits = hostConfig(env, 'render').limits;
+    const gpu = mode === 'sandbox-gpu' ? modalSettings(env).gpu : null;
+    const perSecond = modalPricePerSecond({ cpus: limits.cpus, memoryMb: limits.memoryMb, gpu }, modalRates(env));
+    return { kind: 'modal', perSecond, usdPicosPerSecond: picosPerSecond(perSecond), blockUsdMicros: costUsdMicros(perSecond, blockSeconds), cpus: limits.cpus, memoryMb: limits.memoryMb, gpu };
+  } catch (e) { throw new RenderConfigError((e as Error).message); }
+}
+
 export function readRenderConfig(env: Env = process.env): RenderConfig {
   const mode = renderMode(env);
   const gpu = mode === 'sandbox-gpu' ? gpuRenderConfig(env) : null;
   const blockSeconds = whole(env, 'RENDER_BLOCK_SECONDS', 1, 24 * 3600);
-  const usdMicrosPerSecond = whole(env, 'RENDER_USD_MICROS_PER_SECOND', 0);
+  let onModal: boolean;
+  try { onModal = hostKind(env) === 'modal'; } catch (e) { throw new RenderConfigError((e as Error).message); }
+  // on Modal the price comes from the container's resources and Modal's rates; the flat setting is for Docker
+  const usdMicrosPerSecond = onModal && (env.RENDER_USD_MICROS_PER_SECOND ?? '').trim() === '' ? null : whole(env, 'RENDER_USD_MICROS_PER_SECOND', 0);
   const lookMaxFrames = whole(env, 'LOOK_MAX_FRAMES', 1, 20);
   const maxConcurrent = (env.RENDER_MAX_CONCURRENT ?? '').trim() === '' ? null : whole(env, 'RENDER_MAX_CONCURRENT', 1, 10_000);
+  const slotsRaw = (env.RENDER_SLOTS ?? '').trim();
+  if (slotsRaw !== '' && slotsRaw !== 'database' && slotsRaw !== 'process') throw new RenderConfigError(`RENDER_SLOTS must be database (or unset) or process; got "${slotsRaw}"`);
+  const slots = { shared: slotsRaw !== 'process', leaseSeconds: optionalWhole(env, 'RENDER_SLOT_LEASE_SECONDS', 150, 5, 24 * 3600), pollMs: optionalWhole(env, 'RENDER_SLOT_POLL_MS', 1000, 20, 600_000) };
   let pipeline: PipelineConfig, worker: WorkerConfig;
   try { pipeline = loadPipelineConfig(env); worker = workerConfig(env); } catch (e) { throw new RenderConfigError((e as Error).message); }
-  const blockUsdMicros = usdMicrosPerSecond * blockSeconds;
-  if (!Number.isSafeInteger(blockUsdMicros)) throw new RenderConfigError('RENDER_USD_MICROS_PER_SECOND x RENDER_BLOCK_SECONDS is too large');
-  return { mode, gpu, blockSeconds, usdMicrosPerSecond, blockUsdMicros, lookMaxFrames, maxConcurrent, pipeline, worker };
+  let price: RenderPrice;
+  if (onModal) price = modalRenderPrice(env, mode, blockSeconds);
+  else {
+    const blockUsdMicros = usdMicrosPerSecond! * blockSeconds;
+    if (!Number.isSafeInteger(blockUsdMicros)) throw new RenderConfigError('RENDER_USD_MICROS_PER_SECOND x RENDER_BLOCK_SECONDS is too large');
+    price = { kind: 'flat', usdMicrosPerSecond: usdMicrosPerSecond!, blockUsdMicros };
+  }
+  return { mode, gpu, blockSeconds, usdMicrosPerSecond, blockUsdMicros: price.blockUsdMicros, price, lookMaxFrames, maxConcurrent, slots, pipeline, worker };
 }

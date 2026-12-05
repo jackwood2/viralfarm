@@ -16,13 +16,19 @@
 //   COMMAND_BLOCK_SECONDS           whole seconds >= 1: the container's running time is charged in blocks of this
 //                                   length, each before it begins (REQ-PROD-61's rule for the renderer, applied here).
 //   COMMAND_USD_MICROS_PER_SECOND   whole millionths of a dollar >= 0: what one second of the command container costs
-//                                   ViralFarm. No product value yet (REQ-PROD-72's Source). A block's price is this
-//                                   times COMMAND_BLOCK_SECONDS.
+//                                   ViralFarm on the local Docker host. No product value yet (REQ-PROD-72's Source). A
+//                                   block's price is this times COMMAND_BLOCK_SECONDS. NOT used when the host is Modal
+//                                   (JOB_HOST=modal, or a Modal host passed in): a second then costs what the container
+//                                   asks for (JOB_COMMAND_CPUS, JOB_COMMAND_MEMORY_MB, no card) at Modal's rates, the
+//                                   Sandbox multiplier included (lib/host/price.ts; REQ-TECH-80), and a block is that
+//                                   times the block, rounded up to a whole micro-dollar.
 //
 // The container's limits are lib/host's, read for the stage `command`: JOB_COMMAND_CPUS, JOB_COMMAND_MEMORY_MB,
 // JOB_COMMAND_PIDS, JOB_COMMAND_WORK_DISK_MB, JOB_COMMAND_WORK_FILES, JOB_COMMAND_TMP_DISK_MB, JOB_COMMAND_SHM_MB,
 // JOB_COMMAND_MAX_SECONDS (each falling back to the JOB_<NAME> value, then lib/host's placeholder). lib/host reads them
 // from the process's own environment when it starts a container.
+
+import { costUsdMicros, hostConfig, hostKind, modalPricePerSecond, modalRates, picosPerSecond } from '../host';
 
 export type Env = Record<string, string | undefined>;
 
@@ -36,9 +42,12 @@ export interface CommandConfig {
   maxOutputBytes: number;
   idleSeconds: number;
   blockSeconds: number;
-  usdMicrosPerSecond: number;
-  /** usdMicrosPerSecond x blockSeconds: one block's provider cost, millionths of a dollar. */
+  /** COMMAND_USD_MICROS_PER_SECOND; null when the host is Modal and it is not set. */
+  usdMicrosPerSecond: number | null;
+  /** One block's provider cost, millionths of a dollar. */
   blockUsdMicros: number;
+  /** On Modal: the price per second from Modal's rates, pico-dollars (rounded up); null when the flat setting prices it. */
+  usdPicosPerSecond?: bigint | null;
 }
 
 export const DEFAULT_COMMAND_IMAGE = 'viralfarm-worker:test';
@@ -56,11 +65,25 @@ function whole(env: Env, name: string, min: number, why: string): number {
   return n;
 }
 
+/** A command container's block on Modal: its resources (lib/host's limits for the stage `command`) at Modal's rates. */
+export function modalCommandPrice(env: Env, blockSeconds: number): { blockUsdMicros: number; usdPicosPerSecond: bigint } {
+  try {
+    const limits = hostConfig(env, 'command').limits;
+    const perSecond = modalPricePerSecond({ cpus: limits.cpus, memoryMb: limits.memoryMb, gpu: null }, modalRates(env));
+    return { blockUsdMicros: costUsdMicros(perSecond, blockSeconds), usdPicosPerSecond: picosPerSecond(perSecond) };
+  } catch (e) { throw new CommandConfigError((e as Error).message); }
+}
+
 export function readCommandConfig(env: Env = process.env): CommandConfig {
   const image = env.COMMAND_IMAGE?.trim() || DEFAULT_COMMAND_IMAGE;
   if (!/^[a-z0-9][a-z0-9._/:@-]{0,254}$/.test(image)) throw new CommandConfigError(`COMMAND_IMAGE is not an image reference: "${image}"`);
   const blockSeconds = whole(env, 'COMMAND_BLOCK_SECONDS', 1, 'the length of a block of the command container\'s time, charged before it begins');
-  const usdMicrosPerSecond = whole(env, 'COMMAND_USD_MICROS_PER_SECOND', 0, 'what one second of the command container costs, in millionths of a dollar');
+  let onModal: boolean;
+  try { onModal = hostKind(env) === 'modal'; } catch (e) { throw new CommandConfigError((e as Error).message); }
+  // on Modal the price comes from the container's resources and Modal's rates; the flat setting is for Docker
+  const usdMicrosPerSecond = onModal && (env.COMMAND_USD_MICROS_PER_SECOND ?? '').trim() === '' ? null
+    : whole(env, 'COMMAND_USD_MICROS_PER_SECOND', 0, 'what one second of the command container costs, in millionths of a dollar');
+  const modal = onModal ? modalCommandPrice(env, blockSeconds) : null;
   return {
     image,
     timeoutSeconds: whole(env, 'COMMAND_TIMEOUT_SECONDS', 1, 'the most seconds one command may run'),
@@ -68,7 +91,8 @@ export function readCommandConfig(env: Env = process.env): CommandConfig {
     idleSeconds: whole(env, 'COMMAND_CONTAINER_IDLE_SECONDS', 1, 'how long a command container is kept without a command'),
     blockSeconds,
     usdMicrosPerSecond,
-    blockUsdMicros: blockSeconds * usdMicrosPerSecond,
+    blockUsdMicros: modal ? modal.blockUsdMicros : blockSeconds * usdMicrosPerSecond!,
+    ...(modal ? { usdPicosPerSecond: modal.usdPicosPerSecond } : {}),
   };
 }
 

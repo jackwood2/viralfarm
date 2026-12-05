@@ -488,6 +488,9 @@ setInterval(() => {}, 1000);
 // a T4 with 8 cores for about 7 minutes, and a small processor-only Sandbox for a minute)
 // ---------------------------------------------------------------------------------------------------------------------
 
+// With JOB_HOST=modal a block is priced from what the container asks for at Modal's rates (lib/host/price.ts, REQ-TECH-80).
+// The live runs' configuration: Modal's published rates read on 2026-12-05 (docs/evidence/provider-costs.md section 3.1).
+const LIVE_RATES = { MODAL_CPU_USD_PER_CORE_SECOND: '0.0000131', MODAL_MEMORY_USD_PER_GIB_SECOND: '0.00000222', MODAL_GPU_USD_PER_SECOND: 'T4:0.000150', MODAL_SANDBOX_CPU_MEMORY_MULTIPLIER: '3' };
 const renderSkip = liveSkip ?? (process.env.MODAL_LIVE_RENDER !== '1' ? 'set MODAL_LIVE_RENDER=1 to render on Modal (it costs money)'
   : !process.env.MODAL_GPU_IMAGE_ID ? 'MODAL_GPU_IMAGE_ID is not set' : null);
 
@@ -513,7 +516,7 @@ describe.skipIf(!!renderSkip)('REQ-TECH-89 live: the sample film rendered and a 
       // the job user's process limit (a test value, not a decision).
       const env = {
         ...process.env, ...CREDITS_ENV, JOB_HOST: 'modal', RENDER_MODE: 'sandbox-gpu', RENDER_GPU_IMAGE: 'viralfarm-worker:gpu-test',
-        RENDER_BLOCK_SECONDS: '30', RENDER_USD_MICROS_PER_SECOND: '290', LOOK_MAX_FRAMES: '3', MIN_VIDEO_SECONDS: '1', MAX_VIDEO_SECONDS: '90',
+        RENDER_BLOCK_SECONDS: '30', LOOK_MAX_FRAMES: '3', MIN_VIDEO_SECONDS: '1', MAX_VIDEO_SECONDS: '90', ...LIVE_RATES,
         JOB_CONTAINER_PREFIX: 'vf-test-host-', JOB_RENDER_CPUS: '8', JOB_RENDER_MEMORY_MB: '16384', JOB_RENDER_PIDS: '4096', RENDER_CONCURRENCY: '4',
       };
       for (const [kind, lifetime] of [['draft', '600'], ['final', '900']] as const) {
@@ -549,7 +552,7 @@ describe.skipIf(!!renderSkip)('REQ-TECH-89 live: the sample film rendered and a 
       await purchaseCredits(t.pool, { creatorId, microCredits: 10_000 * 1_000_000, hasPaidPlan: true, verified: true, idempotencyKey: `buy-${randomUUID()}` });
       const env = {
         ...process.env, ...CREDITS_ENV, JOB_HOST: 'modal', AGENT_COMMANDS: '1', COMMAND_IMAGE: 'viralfarm-worker:test', COMMAND_TIMEOUT_SECONDS: '60', COMMAND_MAX_OUTPUT_BYTES: '65536',
-        COMMAND_CONTAINER_IDLE_SECONDS: '120', COMMAND_BLOCK_SECONDS: '30', COMMAND_USD_MICROS_PER_SECOND: '20',
+        COMMAND_CONTAINER_IDLE_SECONDS: '120', COMMAND_BLOCK_SECONDS: '30', ...LIVE_RATES,
         JOB_COMMAND_CPUS: '1', JOB_COMMAND_MEMORY_MB: '2048', JOB_COMMAND_MAX_SECONDS: '600',
       };
       const records: unknown[] = [];

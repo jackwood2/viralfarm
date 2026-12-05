@@ -25,7 +25,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { HostError, openSafeFile, type CopyOutToResult, type FileSet, type JobContainer, type RunResult, type WorkerHost } from '../host';
+import { HostError, openSafeFile, type ContainerLedger, type ContainerStart, type CopyOutToResult, type FileSet, type JobContainer, type RunResult, type WorkerHost } from '../host';
 import { runInBlocks, type BlockCharge, type BlockOutcome, type Clock } from '../render/blocks';
 import { WORKSPACE, type CommandEnding, type CommandRun, type CommandTurn, type TurnCommandSession } from '../projects/types';
 import { COMMAND_MAX_BYTES, COMMAND_RECORD_MAX_BYTES, type CommandConfig } from './config';
@@ -80,6 +80,8 @@ interface Live {
   chargeFault: string | null;
   /** The block clock stopped it for a charge it could not confirm (or a fault), not for a refusal or a stop of the turn. */
   clockStopped: boolean;
+  /** Settles once its end is accounted for (its record's end, the team's alert). */
+  settled: Promise<void>;
 }
 
 export interface CommandSessionOptions {
@@ -100,6 +102,12 @@ export interface CommandSessionOptions {
   /** Prefix of the containers' names (tests use their own). Default `vf-cmd-`. */
   namePrefix?: string;
   clock?: Clock;
+  /**
+   * Each container's record (REQ-TECH-80: opened when it has started, before block 1; its end written once) and the
+   * team's alerts: a container the host stopped (charged; the cause and its cost told), one that never started (nothing
+   * charged). lib/host/records.ts; the production factory (./index.ts) writes them to Postgres. Absent: neither.
+   */
+  ledger?: ContainerLedger;
 }
 
 interface Sorted { broughtBack: string[]; removed: string[]; notBroughtBack: { path: string; why: string }[] }
@@ -145,7 +153,7 @@ export class CommandSession implements TurnCommandSession {
     this.o.turn.signal.removeEventListener('abort', this.onTurnAbort);
     const lives = [...this.lives];
     await Promise.all(lives.map(async (l) => {
-      try { await l.stop(); await l.outcome; } catch (e) { this.log({ event: 'command.close_failed', container: l.id, error: msg(e) }); }
+      try { await l.stop(); await l.outcome; await l.settled; } catch (e) { this.log({ event: 'command.close_failed', container: l.id, error: msg(e) }); }
     }));
     if (lives.length) this.log({ event: 'command.session_closed', reason, chargedMicroCredits: this.charged });
   }
@@ -278,9 +286,11 @@ export class CommandSession implements TurnCommandSession {
     let started = false;
     let stopping: Promise<void> | null = null;
     let blockPrice: number | null = null;
+    let record: ContainerStart | null = null;
+    let openError: unknown = null;
     const live: Live = {
       id, container: null, ready, outcome: null as never, stop: null as never, ended: false, refused: null, has: new Map(), copiedIn: new Map(),
-      idle: null, life: null, broken: null, chargeFault: null, clockStopped: false,
+      idle: null, life: null, broken: null, chargeFault: null, clockStopped: false, settled: Promise.resolve(),
     };
     live.stop = () => (stopping ??= (async () => {
       live.ended = true;
@@ -300,9 +310,21 @@ export class CommandSession implements TurnCommandSession {
       // machine) costs nothing, however often the agent tries
       open: async () => {
         if (live.ended) throw new Error('the turn has ended');
-        const c = await this.o.host.start({ jobId: id, namePrefix: this.o.namePrefix ?? 'vf-cmd-', image: cfg.image, stage: 'command' });
+        const requestedAt = new Date();
+        let c: JobContainer;
+        try { c = await this.o.host.start({ jobId: id, namePrefix: this.o.namePrefix ?? 'vf-cmd-', image: cfg.image, stage: 'command' }); } catch (e) { openError = e; throw e; }
         live.container = c;
         this.log({ event: 'command.container_started', container: id, name: c.name });
+        if (this.o.ledger) {
+          const start: ContainerStart = {
+            id, creatorId: this.o.turn.creatorId, projectId: this.o.turn.projectId, turnId: this.o.turn.turnId, kind: 'command', host: this.o.host.kind,
+            hostId: c.hostId || c.name, chargeKeyPrefix: `command:${id}:`, requestedAt, startedAt: new Date(), cpus: c.limits.cpus, memoryMb: c.limits.memoryMb,
+            gpu: null, lifetimeSeconds: c.limits.maxSeconds, usdPicosPerSecond: cfg.usdPicosPerSecond ?? null, blockSeconds: cfg.blockSeconds, blockUsdMicros: cfg.blockUsdMicros,
+          };
+          // no container runs unrecorded: a record that cannot be written stops it before anything is charged
+          await this.o.ledger.opened(start);
+          record = start;
+        }
         if (live.ended) throw new Error('the turn has ended'); // stopped while it started: `release` removes it
       },
       // block 1 refused or not charged, or the turn stopped meanwhile: the container goes, no command having run
@@ -344,7 +366,7 @@ export class CommandSession implements TurnCommandSession {
       graceMs: CHARGE_GRACE_MS,
       maxUnpaidMs: this.o.maxUnpaidMs ?? Math.min(MAX_UNPAID_MS, cfg.blockSeconds * 500),
     });
-    void live.outcome.then((o) => {
+    live.settled = live.outcome.then(async (o) => {
       live.ended = true;
       if (this.live === live) this.live = null;
       this.clearTimers(live);
@@ -354,8 +376,32 @@ export class CommandSession implements TurnCommandSession {
           : new Error(o.kind === 'failed' ? (o.aborted ? 'the turn was stopped' : live.chargeFault ? `its first block could not be charged: ${live.chargeFault}` : msg(o.error)) : 'not started'));
       }
       this.log({ event: 'command.container_ended', container: id, how: o.kind, blocks: o.blocks, microCredits: o.costMicroCredits, runningMs: Math.round(o.runningMs) });
+      await this.account(live, o, record, openError);
     });
     return live;
+  }
+
+  /**
+   * A container's end: its record's end (REQ-TECH-80), and the team's alert when the host stopped it (what ran is
+   * charged; DECISIONS-PENDING 72) or when it never started (nothing charged). A failure is logged: the row and the
+   * charges stand, only the end is lost.
+   */
+  private async account(l: Live, o: BlockOutcome<void>, record: ContainerStart | null, openError: unknown): Promise<void> {
+    const ledger = this.o.ledger;
+    if (!ledger) return;
+    try {
+      if (record) {
+        const notes = l.container?.notes ?? [];
+        const stoppedByHost = notes.length > 0;
+        await ledger.closed(record, {
+          endedAt: new Date(), ended: stoppedByHost ? 'stopped by the host' : o.kind === 'credits' ? 'stopped: credits' : 'destroyed',
+          stoppedByHost, atFault: stoppedByHost ? !l.container?.hostCaused : null, notes,
+          blocks: o.blocks, chargedMicroCredits: o.costMicroCredits, chargedUsdMicros: o.blocks * record.blockUsdMicros,
+        });
+      } else if (openError !== null && !this.o.turn.signal.aborted) {
+        await ledger.notStarted({ creatorId: this.o.turn.creatorId, projectId: this.o.turn.projectId, turnId: this.o.turn.turnId, kind: 'command', host: this.o.host.kind, error: msg(openError) });
+      }
+    } catch (e) { this.log({ event: 'command.record_failed', container: l.id, error: msg(e) }); }
   }
 
   private armIdle(l: Live) {
