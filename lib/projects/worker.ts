@@ -21,11 +21,12 @@ import { balance } from '../credits';
 import { copyOutLimits, readProjectSetting, type Env } from './config';
 import { creatorBlock } from './creator-text';
 import { atomically, int, raiseAlert, type Tx } from './db';
+import { STOPPED_MESSAGE } from './projects';
 import { ProjectsError } from './errors';
 import { filmFileRefusal, filmRulesText } from './film-rules';
 import type { FrameExtractor } from './media';
 import { sessionResumable } from './sessions';
-import { keys, type ProjectStore } from './store';
+import { isMissingObject, keys, type ProjectStore } from './store';
 import { copyOut, filmFilesNow, restoreVersion, takeVideo, type CopyOut, type ManifestEntry } from './workspace';
 import {
   WORKSPACE,
@@ -39,11 +40,19 @@ import {
   type RunTurnInput,
   type RunTurnResult,
   type SessionRecordStore,
+  type RenderArgs,
   type ToolOutput,
   type TurnHooks,
   type TurnOutcome,
+  type VersionRenderer,
   type Wants,
 } from './types';
+
+/** What a turn ends with: the runner's outcome, or `stopped` (the creator stopped it, REQ-PROD-74). */
+type RecordedOutcome = TurnOutcome | { kind: 'stopped' };
+
+/** How often a running turn looks for the creator's stop request (REQ-PROD-74: the work stops promptly). */
+export const STOP_POLL_MS = 1000;
 
 export interface ProjectWorkerOptions {
   pool: pg.Pool;
@@ -65,6 +74,13 @@ export interface ProjectWorkerOptions {
    * default): the agent is not offered run_command. The worker closes the turn's session however the turn ends.
    */
   commands?: CommandSessionFactory | null;
+  /**
+   * REQ-PROD-69: the render tool, to make an earlier version again (requestRemake). lib/runner's Renderer (the same the
+   * agent's tools use). Absent: a remake fails on our side (raised to the team).
+   */
+  renderer?: VersionRenderer | null;
+  /** How often a running turn looks for a stop request; STOP_POLL_MS when not given (tests pass less). */
+  stopPollMs?: number;
 }
 
 export type RunOnceResult =
@@ -73,8 +89,11 @@ export type RunOnceResult =
       ran: true;
       projectId: string;
       turnId: string;
-      /** The outcome recorded; `paused_before_run` when the balance was already at zero; `lease_lost` when nothing was recorded. */
-      outcome: TurnOutcome['kind'] | 'paused_before_run' | 'lease_lost';
+      /**
+       * The outcome recorded; `paused_before_run` when the balance was already at zero; `lease_lost` when nothing was
+       * recorded; `stopped` when the creator stopped the turn (also a dead worker's turn the creator had asked to stop).
+       */
+      outcome: RecordedOutcome['kind'] | 'paused_before_run' | 'lease_lost';
       /** Turns of dead workers closed as crashed by this claim. */
       crashed: string[];
     };
@@ -91,6 +110,8 @@ interface Claim {
   /** REQ-TECH-75: set when a new conversation replaces one that could not be resumed. */
   recap: string | null;
   freshAfterLoss: boolean;
+  /** REQ-PROD-69: a remake of this version (no agent, no conversation), or null for an agent turn. */
+  remake: { version: number } | null;
 }
 
 /** What one turn's tools reported making (REQ-TECH-74), and the voice files the turn started with. */
@@ -105,6 +126,8 @@ interface Provenance {
    * kept only at a save whose film is this one, under that save's code version. Null: the film could not be saved then.
    */
   finalFilm: string | null;
+  /** REQ-PROD-69: what each video the render tool reported (by sha256) was rendered from, to record with it. */
+  renders: Map<string, RenderArgs>;
 }
 
 /** Where the render tool writes a final, relative to the workspace (lib/runner's VIDEO_NAMES.final). */
@@ -143,6 +166,7 @@ export class ProjectWorker {
     const claimed = await this.claim();
     if (!claimed) return { ran: false, crashed: [] };
     if ('paused' in claimed) return { ran: true, projectId: claimed.projectId, turnId: claimed.turnId, outcome: 'paused_before_run', crashed: claimed.crashed };
+    if ('stoppedAfterCrash' in claimed) return { ran: true, projectId: claimed.projectId, turnId: claimed.turnId, outcome: 'stopped', crashed: claimed.crashed };
     const outcome = await this.runTurn(claimed.claim);
     return { ran: true, projectId: claimed.claim.projectId, turnId: claimed.claim.turnId, outcome, crashed: claimed.crashed };
   }
@@ -151,7 +175,12 @@ export class ProjectWorker {
   // The claim
   // -------------------------------------------------------------------------------------------------
 
-  private async claim(): Promise<null | { claim: Claim; crashed: string[] } | { paused: true; projectId: string; turnId: string; crashed: string[] }> {
+  private async claim(): Promise<
+    | null
+    | { claim: Claim; crashed: string[] }
+    | { paused: true; projectId: string; turnId: string; crashed: string[] }
+    | { stoppedAfterCrash: true; projectId: string; turnId: string; crashed: string[] }
+  > {
     return atomically(this.o.pool, async (tx) => {
       const { rows } = await tx.query(
         `select id, creator_id, status, work_input_id, session_id, fence, lease_holder from public.projects
@@ -167,6 +196,16 @@ export class ProjectWorker {
       if (p.status === 'running') {
         const t = await this.closeCrashedTurn(tx, p.id, p.lease_holder);
         if (t) crashed.push(t);
+        // REQ-PROD-74: the creator asked to stop the turn whose worker died: the work does not go on; the project waits
+        // for them (closed as crashed above, raised and costed as any crash).
+        if (t && (await tx.query(`select 1 from public.project_stop_requests where turn_id = $1`, [t])).rows.length) {
+          await tx.query(
+            `update public.projects set status = 'awaiting_input', work_input_id = null, lease_token = null, lease_holder = null, lease_expires_at = null where id = $1`,
+            [p.id],
+          );
+          this.log({ event: 'turn.stopped_after_crash', projectId: p.id, turnId: t });
+          return { stoppedAfterCrash: true as const, projectId: p.id, turnId: t, crashed };
+        }
       }
 
       const wi = (await tx.query(`select id, kind, wants, payload, marks_video_id, delivered from public.project_inputs where id = $1`, [p.work_input_id])).rows[0];
@@ -191,6 +230,14 @@ export class ProjectWorker {
         return { paused: true as const, projectId: p.id, turnId, crashed };
       }
 
+      // REQ-PROD-69: a remake renders an earlier version with the render tool; the agent and its conversation are not
+      // involved.
+      const remake = wi.kind === 'remake' ? { version: int(wi.payload?.version) } : null;
+      let sessionId: string | null = null;
+      let freshAfterLoss = false;
+      let runnerInput: CreatorInput = { kind: 'resume' };
+      let recapText: string | null = null;
+      if (!remake) {
       // The conversation: the session of the record's latest entry (it may have begun in a turn that crashed
       // before returning its id), else the project's.
       const latest = (await tx.query(
@@ -198,10 +245,6 @@ export class ProjectWorker {
         [p.id],
       )).rows[0]?.session_id as string | undefined;
       const candidate = latest ?? p.session_id ?? null;
-      let sessionId: string | null = null;
-      let freshAfterLoss = false;
-      let runnerInput: CreatorInput;
-      let recapText: string | null = null;
       if (candidate) {
         const r = await sessionResumable(this.o.pool, this.o.sessions, p.id, candidate);
         if (r.resumable) sessionId = candidate;
@@ -218,6 +261,7 @@ export class ProjectWorker {
         runnerInput = contractInput(workInput);
         if (freshAfterLoss) recapText = await recap(tx, p.id, wi.id);
       }
+      }
 
       const fence = int(p.fence) + 1;
       const token = randomUUID();
@@ -231,11 +275,11 @@ export class ProjectWorker {
         `insert into public.project_turns (id, project_id, creator_id, input_id, fence, worker, runner_input_kind, session_id_in, fresh_after_loss,
                                            credit_mark, session_mark)
          values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-        [turnId, p.id, p.creator_id, wi.id, fence, this.o.workerId, runnerInput.kind, sessionId, freshAfterLoss, creditMark, sessionMark],
+        [turnId, p.id, p.creator_id, wi.id, fence, this.o.workerId, remake ? 'remake' : runnerInput.kind, sessionId, freshAfterLoss, creditMark, sessionMark],
       );
-      this.log({ event: 'turn.claimed', projectId: p.id, turnId, fence, sessionId, input: runnerInput.kind, freshAfterLoss });
+      this.log({ event: 'turn.claimed', projectId: p.id, turnId, fence, sessionId, input: remake ? 'remake' : runnerInput.kind, freshAfterLoss });
       return {
-        claim: { projectId: p.id, creatorId: p.creator_id, turnId, fence, token, workInput, sessionId, runnerInput, recap: recapText, freshAfterLoss },
+        claim: { projectId: p.id, creatorId: p.creator_id, turnId, fence, token, workInput, sessionId, runnerInput, recap: recapText, freshAfterLoss, remake },
         crashed,
       };
     });
@@ -276,7 +320,7 @@ export class ProjectWorker {
   // The turn
   // -------------------------------------------------------------------------------------------------
 
-  private async runTurn(c: Claim): Promise<TurnOutcome['kind'] | 'lease_lost'> {
+  private async runTurn(c: Claim): Promise<RecordedOutcome['kind'] | 'lease_lost'> {
     const dir = path.join(path.resolve(this.o.workRoot), c.projectId, c.turnId);
     const ws = path.join(dir, 'workspace');
     const scratch = path.join(dir, 'scratch');
@@ -304,19 +348,40 @@ export class ProjectWorker {
       }
     };
     const timer = setInterval(() => void renew(), Math.max(10, Math.floor(this.leaseMs / 3)));
+    // REQ-PROD-74: the creator's stop request (requestStop) aborts the turn's signal: the runner winds down (lib/runner
+    // ends the run credential at once), the files are saved as at any stop, and the turn is recorded as `stopped`.
+    let stopped = false;
+    const checkStop = async () => {
+      if (stopped || lost) return;
+      try {
+        const r = await this.o.pool.query(`select 1 from public.project_stop_requests where turn_id = $1`, [c.turnId]);
+        if (r.rows.length && !stopped) {
+          stopped = true;
+          abort.abort(new ProjectsError('the creator stopped the work', 'stopped'));
+          this.log({ event: 'turn.stop_seen', projectId: c.projectId, turnId: c.turnId });
+        }
+      } catch (e) {
+        this.log({ event: 'stop.check_failed', projectId: c.projectId, error: errText(e) });
+      }
+    };
+    const stopTimer = setInterval(() => void checkStop(), Math.max(10, this.o.stopPollMs ?? STOP_POLL_MS));
     let commands: TurnCommandSession | null = null;
 
     try {
-      let prepared: { references: { id: string; path: string }[]; marked: MarkedVideo | null; restoredVoice: Set<string>; restoredFinal: { sha256: string; bytes: number } | null };
+      if (c.remake) return await this.remake(c, ws, scratch, abort.signal, () => lost, () => stopped);
+      let prepared: { references: { id: string; path: string }[]; marked: MarkedVideo | null; restoredVoice: Set<string>; restoredFinal: { sha256: string; bytes: number; render: RenderArgs | null } | null };
       try {
         prepared = await this.prepare(c, ws, scratch);
       } catch (e) {
-        return await this.finish(c, ws, scratch, null, { kind: 'failed', reason: `the workspace could not be prepared: ${errText(e)}`, ours: true }, () => lost, { videos: new Set(), voice: new Set(), final: null, keptFinal: null, finalFilm: null });
+        return await this.finish(c, ws, scratch, null, { kind: 'failed', reason: `the workspace could not be prepared: ${errText(e)}`, ours: true }, () => lost, { videos: new Set(), voice: new Set(), final: null, keptFinal: null, finalFilm: null, renders: new Map() });
       }
       // REQ-TECH-74: what the turn's tools made. Voice restored from the last version counts as the tool's, and so does
       // a final restored from storage (P1): both were made by the tools in an earlier turn and checked by hash.
-      const made: Provenance = { videos: new Set(), voice: new Set(prepared.restoredVoice), final: prepared.restoredFinal, keptFinal: prepared.restoredFinal?.sha256 ?? null, finalFilm: null };
-      if (prepared.restoredFinal) made.videos.add(prepared.restoredFinal.sha256);
+      const made: Provenance = { videos: new Set(), voice: new Set(prepared.restoredVoice), final: prepared.restoredFinal, keptFinal: prepared.restoredFinal?.sha256 ?? null, finalFilm: null, renders: new Map() };
+      if (prepared.restoredFinal) {
+        made.videos.add(prepared.restoredFinal.sha256);
+        if (prepared.restoredFinal.render) made.renders.set(prepared.restoredFinal.sha256, prepared.restoredFinal.render);
+      }
       const hooks: TurnHooks = {
         onSavePoint: async (label: string) => {
           if (lost) throw new ProjectsError('the worker lost the project\'s lease; nothing was saved', 'lease_lost');
@@ -327,6 +392,8 @@ export class ProjectWorker {
           if (!o || !/^[0-9a-f]{64}$/.test(o.sha256)) throw new ProjectsError('a tool output needs its sha256', 'invalid');
           if (o.kind === 'video') {
             made.videos.add(o.sha256);
+            const asked = renderArgsOf(o.render);
+            if (asked) made.renders.set(o.sha256, asked);
             if (o.path === FINAL_PATH) {
               made.final = { sha256: o.sha256, bytes: o.bytes };
               // P5-2: the film this final was rendered from, read now (the render has just ended), not at the save
@@ -360,6 +427,8 @@ export class ProjectWorker {
           return await this.finish(c, ws, scratch, null, { kind: 'failed', reason: `the command tool could not be set up: ${errText(e)}`, ours: true }, () => lost, made);
         }
       }
+      // A stop asked for while the workspace was prepared: the runner is not started.
+      await checkStop();
       const run = (sessionId: string | null, recapText: string | null, input: CreatorInput): Promise<RunTurnResult> => {
         const turnInput: RunTurnInput = {
           projectId: c.projectId,
@@ -379,11 +448,12 @@ export class ProjectWorker {
         return this.o.runner.runTurn(turnInput, hooks);
       };
       let result: RunTurnResult | null = null;
-      let outcome: TurnOutcome;
+      let outcome: RecordedOutcome;
       try {
+        if (stopped) throw new ProjectsError('stopped before the runner started', 'stopped');
         result = await run(c.sessionId, c.recap, c.runnerInput);
         outcome = result.outcome;
-        if (outcome.kind === 'resume_failed' && c.sessionId && !lost) {
+        if (outcome.kind === 'resume_failed' && c.sessionId && !lost && !stopped) {
           // REQ-TECH-75: the runner could not resume the conversation; a new one starts at once, from the saved
           // files, told what was being done.
           await raiseAlert(this.o.pool, 'session_record_unresumable', { projectId: c.projectId, sessionId: c.sessionId, turnId: c.turnId, why: outcome.reason.slice(0, 500), seenBy: 'runner' });
@@ -397,12 +467,16 @@ export class ProjectWorker {
       } catch (e) {
         outcome = { kind: 'failed', reason: `the runner threw: ${errText(e)}`, ours: true };
       }
+      // REQ-PROD-74: a turn the creator stopped is recorded as stopped, not failed. What the runner showed anyway (a
+      // question, a plan, a video, a pause for credits) is kept: the work had ended by itself.
+      if (stopped && outcome.kind === 'failed') outcome = { kind: 'stopped' };
       // The container goes before the turn's cost is summed (finish): its last block is charged by then.
       await commands?.close('the turn ended');
       if (lost) return 'lease_lost';
       return await this.finish(c, ws, scratch, result, outcome, () => lost, made);
     } finally {
       clearInterval(timer);
+      clearInterval(stopTimer);
       if (commands) await commands.close('the turn is cleaned up');
       // R2: a workspace the agent filled oddly must not make the turn throw after its outcome is recorded.
       try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 2 }); } catch (e) {
@@ -422,26 +496,43 @@ export class ProjectWorker {
 
     // P1: the undelivered final, put back only if the film is the version it was rendered from (else it is stale and
     // would only be refused at delivery; it was dropped when the code changed).
-    let restoredFinal: { sha256: string; bytes: number } | null = null;
+    let restoredFinal: { sha256: string; bytes: number; render: RenderArgs | null } | null = null;
     const fin = (await this.o.pool.query(
-      `select id, storage_key, sha256, bytes, code_version from public.project_files where project_id = $1 and kind = 'final_render' and deleted_at is null`,
+      `select id, storage_key, sha256, bytes, code_version, render_request from public.project_files where project_id = $1 and kind = 'final_render' and deleted_at is null`,
       [c.projectId],
     )).rows[0];
     if (fin && v && fin.code_version === v.version) {
       const dest = path.join(ws, ...FINAL_PATH.split('/'));
-      // P5-1: a kept final that cannot be put back (its object missing or unreadable, or not the bytes recorded) never
-      // stops the turn: it is dropped and raised to the team, and the turn goes on without it (the agent renders again).
+      // P5-1: a kept final that cannot be put back never stops the turn: the turn goes on without it (the agent renders
+      // again). It is dropped (and raised to the team) ONLY when it is known to be lost: its object is missing, or its
+      // bytes are not the ones recorded (a different hash, or a different length as the store reports it). A storage
+      // error that says neither (a 503, a timeout: it may pass) drops nothing: the paid final stays kept for the next
+      // turn (the Verifier's fault in tests/projects-verify6-final.spec.ts).
       let why: string | null = null;
+      let skipped: string | null = null;
       try {
         await this.o.store.getToFile(fin.storage_key, dest);
         if (hashFile(dest) !== fin.sha256) why = 'its stored bytes are not the ones recorded';
       } catch (e) {
-        why = `it could not be read from storage: ${errText(e)}`;
+        if (isMissingObject(e)) why = 'its object is missing from storage';
+        else {
+          try {
+            const size = await this.o.store.size(fin.storage_key);
+            if (size !== int(fin.bytes)) why = `its stored length is ${size} bytes, not the ${int(fin.bytes)} recorded`;
+            else skipped = errText(e);
+          } catch (e2) {
+            if (isMissingObject(e2)) why = 'its object is missing from storage';
+            else skipped = `${errText(e)}; ${errText(e2)}`;
+          }
+        }
       }
       if (why) {
         fs.rmSync(dest, { force: true });
         await this.dropLostFinal(c, fin, why);
-      } else restoredFinal = { sha256: fin.sha256, bytes: int(fin.bytes) };
+      } else if (skipped) {
+        fs.rmSync(dest, { force: true });
+        this.log({ event: 'final.restore_skipped', projectId: c.projectId, turnId: c.turnId, fileId: fin.id, why: `a storage error that may pass: ${skipped}` });
+      } else restoredFinal = { sha256: fin.sha256, bytes: int(fin.bytes), render: renderArgsOf(fin.render_request) };
     }
 
     const payload = c.workInput.payload as { referenceIds?: string[]; frameMarks?: FrameMark[] };
@@ -549,8 +640,9 @@ export class ProjectWorker {
           [c.projectId],
         )).rows;
         await tx.query(
-          `insert into public.project_files (id, project_id, kind, storage_key, sha256, bytes, code_version, turn_id) values ($1, $2, 'final_render', $3, $4, $5, $6, $7)`,
-          [final.fileId, c.projectId, final.key, final.sha256, final.bytes, v, c.turnId],
+          `insert into public.project_files (id, project_id, kind, storage_key, sha256, bytes, code_version, turn_id, render_request)
+           values ($1, $2, 'final_render', $3, $4, $5, $6, $7, $8::jsonb)`,
+          [final.fileId, c.projectId, final.key, final.sha256, final.bytes, v, c.turnId, jsonOrNull(made.renders.get(final.sha256))],
         );
       } else if (v !== null) {
         // the film changed since the kept final was rendered: it can no longer be delivered as it is
@@ -622,24 +714,32 @@ export class ProjectWorker {
     if (!rows.length) throw new ProjectsError('the worker no longer holds the project; nothing was written', 'lease_lost');
   }
 
-  /** At the stop: a last save, the video (if any) stored in place of the previous one, the outcome recorded. */
+  /**
+   * At the stop: a last save, the video (if any) stored in place of the previous one, the outcome recorded.
+   * `remakeOf` (REQ-PROD-69, a remake turn): no save (the workspace holds that earlier version: no new version is made of
+   * it), the video recorded under that version, and the kept undelivered final left alone (it is the latest film's).
+   */
   private async finish(
     c: Claim,
     ws: string,
     scratch: string,
     result: RunTurnResult | null,
-    outcome: TurnOutcome,
+    outcome: RecordedOutcome,
     isLost: () => boolean,
     made: Provenance,
-  ): Promise<TurnOutcome['kind'] | 'lease_lost'> {
+    opts: { remakeOf?: number; renderRequest?: RenderArgs | null } = {},
+  ): Promise<RecordedOutcome['kind'] | 'lease_lost'> {
+    const remake = opts.remakeOf !== undefined;
     try {
       if (isLost()) return 'lease_lost';
-      let version: number | null = null;
-      try {
-        version = (await this.save(c, ws, 'stop', made)).version;
-      } catch (e) {
-        if ((e as ProjectsError).code === 'lease_lost') throw e;
-        this.log({ event: 'save.failed', projectId: c.projectId, turnId: c.turnId, error: errText(e) });
+      let version: number | null = remake ? opts.remakeOf! : null;
+      if (!remake) {
+        try {
+          version = (await this.save(c, ws, 'stop', made)).version;
+        } catch (e) {
+          if ((e as ProjectsError).code === 'lease_lost') throw e;
+          this.log({ event: 'save.failed', projectId: c.projectId, turnId: c.turnId, error: errText(e) });
+        }
       }
 
       let video: { file: string; bytes: number; sha256: string } | null = null;
@@ -674,14 +774,18 @@ export class ProjectWorker {
             [c.projectId],
           )).rows;
           await tx.query(
-            `insert into public.project_files (id, project_id, kind, storage_key, sha256, bytes, code_version, turn_id) values ($1, $2, 'video', $3, $4, $5, $6, $7)`,
-            [fileId, c.projectId, videoKey, video.sha256, video.bytes, version, c.turnId],
+            `insert into public.project_files (id, project_id, kind, storage_key, sha256, bytes, code_version, turn_id, render_request)
+             values ($1, $2, 'video', $3, $4, $5, $6, $7, $8::jsonb)`,
+            [fileId, c.projectId, videoKey, video.sha256, video.bytes, version, c.turnId, jsonOrNull(opts.renderRequest ?? made.renders.get(video.sha256))],
           );
-          // P1: delivered, the kept final is no longer needed (REQ-PROD-69: the latest video only)
-          old.push(...(await tx.query(
-            `update public.project_files set deleted_at = now() where project_id = $1 and kind = 'final_render' and deleted_at is null returning id, storage_key`,
-            [c.projectId],
-          )).rows);
+          // P1: delivered, the kept final is no longer needed (REQ-PROD-69: the latest video only). A remake delivers an
+          // earlier version: the latest film's undelivered final stays kept.
+          if (!remake) {
+            old.push(...(await tx.query(
+              `update public.project_files set deleted_at = now() where project_id = $1 and kind = 'final_render' and deleted_at is null returning id, storage_key`,
+              [c.projectId],
+            )).rows);
+          }
         }
         const t = (await tx.query(`select credit_mark from public.project_turns where id = $1`, [c.turnId])).rows[0];
         const cost = await chargedSince(tx, c.projectId, int(t.credit_mark));
@@ -694,6 +798,7 @@ export class ProjectWorker {
            outcome.kind === 'failed' ? outcome.reason.slice(0, 4000) : null, result?.sessionId ?? null, cost.usd, cost.credits],
         );
         if (result) await tx.query(`update public.project_inputs set delivered = true where id = $1 and not delivered`, [c.workInput.id]);
+        // A stopped turn leaves the project waiting for the creator (REQ-PROD-74): nothing to resume, nothing raised.
         const status = outcome.kind === 'out_of_credits' ? 'paused_no_credits' : outcome.kind === 'failed' ? 'failed' : 'awaiting_input';
         await tx.query(
           `update public.projects set status = $2, work_input_id = case when $2 = 'awaiting_input' then null else work_input_id end,
@@ -721,6 +826,61 @@ export class ProjectWorker {
       if ((e as ProjectsError).code === 'lease_lost') return 'lease_lost';
       throw e;
     }
+  }
+
+  /**
+   * REQ-PROD-69: a remake turn. The version's saved files are put in a fresh workspace and rendered by the render tool
+   * with what that version's video was rendered from (project_files.render_request), charged by the render tool as any
+   * render (kind `renderer`). The result is the project's latest video, recorded under that version. The agent is not
+   * involved: no conversation, no new code version. A stop, a lost lease, a refusal for credits behave as in any turn.
+   */
+  private async remake(
+    c: Claim,
+    ws: string,
+    scratch: string,
+    signal: AbortSignal,
+    isLost: () => boolean,
+    isStopped: () => boolean,
+  ): Promise<RecordedOutcome['kind'] | 'lease_lost'> {
+    const n = c.remake!.version;
+    const made: Provenance = { videos: new Set(), voice: new Set(), final: null, keptFinal: null, finalFilm: null, renders: new Map() };
+    let request: RenderArgs | null = null;
+    let outcome: RecordedOutcome;
+    try {
+      const v = (await this.o.pool.query(`select manifest from public.project_code_versions where project_id = $1 and version = $2`, [c.projectId, n])).rows[0];
+      const fr = (await this.o.pool.query(
+        `select render_request from public.project_files where project_id = $1 and kind in ('video', 'final_render') and code_version = $2 and render_request is not null
+          order by created_at desc limit 1`,
+        [c.projectId, n],
+      )).rows[0];
+      request = fr ? renderArgsOf(fr.render_request) : null;
+      if (!v || !request) {
+        outcome = { kind: 'failed', reason: `Version ${n} cannot be made again: it was never rendered as a video.`, ours: false };
+      } else if (!this.o.renderer) {
+        outcome = { kind: 'failed', reason: 'remake: this worker has no render tool (ProjectWorkerOptions.renderer)', ours: true };
+      } else {
+        await restoreVersion(this.o.store, c.projectId, v.manifest as ManifestEntry[], ws);
+        if (isStopped()) outcome = { kind: 'stopped' };
+        else {
+          const r = await this.o.renderer.render({ kind: 'final', projectId: c.projectId, creatorId: c.creatorId, turnId: c.turnId, workspaceDir: ws, ...request, signal });
+          if (isLost()) return 'lease_lost';
+          if (r.ok) {
+            if (!/^[0-9a-f]{64}$/.test(r.sha256)) throw new ProjectsError('the render tool reported no valid hash', 'invalid');
+            made.videos.add(r.sha256);
+            outcome = { kind: 'video', mp4Path: r.mp4Path, summary: `Version ${n} made again from its saved code.` };
+          } else if (isStopped()) outcome = { kind: 'stopped' };
+          else if (r.refused === 'credits') outcome = { kind: 'out_of_credits' };
+          else {
+            const faults = (r.faults ?? []).map((f) => `${f.check}: ${f.message}`).join('; ');
+            outcome = { kind: 'failed', reason: `remake of version ${n}: the render was refused (${r.refused}) ${r.message ?? ''} ${faults}`.trim(), ours: true };
+          }
+        }
+      }
+    } catch (e) {
+      if (isLost()) return 'lease_lost';
+      outcome = isStopped() ? { kind: 'stopped' } : { kind: 'failed', reason: `remake of version ${n}: ${errText(e)}`, ours: true };
+    }
+    return this.finish(c, ws, scratch, null, outcome, isLost, made, { remakeOf: n, renderRequest: request });
   }
 
   /** Removes a replaced file's object and marks it removed. If this fails, purgeDeleted finds it later. */
@@ -851,8 +1011,9 @@ async function chargedSince(tx: Tx, projectId: string, mark: number): Promise<{ 
   return { usd: int(rows[0].usd), credits: int(rows[0].credits) };
 }
 
-function shownToCreator(o: TurnOutcome): Record<string, unknown> {
+function shownToCreator(o: RecordedOutcome): Record<string, unknown> {
   switch (o.kind) {
+    case 'stopped': return { message: STOPPED_MESSAGE };
     case 'question': return { text: o.text };
     case 'intermediate': return { title: o.title, markdown: o.markdown };
     case 'video': return { summary: o.summary };
@@ -900,6 +1061,26 @@ function filmKey(out: CopyOut): string | null {
 function sameManifest(a: ManifestEntry[], b: ManifestEntry[]): boolean {
   const flat = (m: ManifestEntry[]) => JSON.stringify(m.map((f) => [f.role, f.path, f.sha256, f.bytes]));
   return flat(a) === flat(b);
+}
+
+/** A render request as reported by a tool or stored, checked; null when it is not one (it is then not kept). */
+export function renderArgsOf(x: unknown): RenderArgs | null {
+  if (!x || typeof x !== 'object') return null;
+  const r = x as Record<string, unknown>;
+  const path = (v: unknown) => typeof v === 'string' && v.length > 0 && v.length <= 300 && !v.includes('\u0000');
+  if (!path(r.film) || !path(r.audio) || !path(r.words) || !Array.isArray(r.beats) || r.beats.length < 1 || r.beats.length > 2000) return null;
+  const beats: RenderArgs['beats'] = [];
+  for (const b of r.beats as unknown[]) {
+    const o = b as { shot?: unknown; word?: unknown } | null;
+    if (!o || typeof o.shot !== 'string' || !o.shot || o.shot.length > 200 || !Number.isSafeInteger(o.word) || (o.word as number) < 0) return null;
+    beats.push({ shot: o.shot, word: o.word as number });
+  }
+  const out: RenderArgs = { film: r.film as string, audio: r.audio as string, words: r.words as string, beats };
+  return JSON.stringify(out).length <= 60_000 ? out : null;
+}
+
+function jsonOrNull(v: unknown): string | null {
+  return v === undefined || v === null ? null : JSON.stringify(v);
 }
 
 function errText(e: unknown): string {

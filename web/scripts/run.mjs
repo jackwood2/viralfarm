@@ -37,9 +37,12 @@ const SETTINGS = [
   'OPEN_MODEL_CALL_ALERT_MINUTES', 'REFERENCE_MAX_PIXELS', 'REFERENCE_MAX_COUNT', 'CODE_MAX_FILES', 'CODE_MAX_FILE_BYTES', 'CODE_MAX_TOTAL_BYTES',
   'VOICE_MAX_FILES', 'VOICE_MAX_FILE_BYTES', 'VIDEO_MAX_BYTES', 'PROJECT_LEASE_MS', 'MEDIA_LINK_SECONDS', 'PROJECT_STORE_DIR',
   'SCREENING_SECRET', 'DATABASE_URL', 'SUPABASE_DB_URL',
+  // lib/projects' store (projectStoreFromEnv): PROJECT_STORE=local (PROJECT_STORE_DIR) or supabase (the bucket, the
+  // project's address and its secret key, for the app's signed links and the worker's files alike).
+  'PROJECT_STORE', 'PROJECT_STORE_BUCKET', 'SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY',
 ];
 const ALLOW = {
-  web: [...SETTINGS, 'APP_ORIGIN', 'SUPABASE_URL', 'SUPABASE_ANON_KEY', 'SUPABASE_PUBLISHABLE_KEY', 'SCREENING_URL', 'MEDIA_LINK_SECRET',
+  web: [...SETTINGS, 'APP_ORIGIN', 'SUPABASE_ANON_KEY', 'SUPABASE_PUBLISHABLE_KEY', 'SCREENING_URL', 'MEDIA_LINK_SECRET',
     'STRIPE_SECRET_KEY', 'STRIPE_WEBHOOK_SECRET', 'STRIPE_PLAN_PRICE_ID', 'PLAN_PRICE_CENTS', 'PLAN_CURRENCY', 'CREDIT_PACKS',
     'CHECKOUT_SUCCESS_URL', 'CHECKOUT_CANCEL_URL', 'PORTAL_RETURN_URL', 'WEB_DB_POOL_MAX'],
   worker: [...SETTINGS, 'SCREENING_PORT', 'WORKER_DATA_DIR', 'WORKER_RENDERER', 'WORKER_DB_POOL_MAX', 'AGENT_MODEL', 'SCREEN_MODEL', 'SCREEN_EFFORT',
@@ -61,6 +64,8 @@ if (what === 'worker' && !rest.includes('--dry') && merged.WORKER_RENDERER === u
 const env = { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '', LANG: 'C.UTF-8', NEXT_TELEMETRY_DISABLED: '1' };
 for (const [k, v] of Object.entries(merged)) if (ALLOW[what].includes(k) || (what === 'worker' && k.startsWith('RENDER_'))) env[k] = v;
 for (const k of ['PROJECT_STORE_DIR', 'WORKER_DATA_DIR']) if (env[k] && !path.isAbsolute(env[k])) env[k] = path.join(ROOT, env[k]);
+// The Supabase store needs no folder: the files are in the bucket (both processes must say the same PROJECT_STORE).
+if (env.PROJECT_STORE === 'supabase') delete env.PROJECT_STORE_DIR;
 if (env.PROJECT_STORE_DIR) fs.mkdirSync(env.PROJECT_STORE_DIR, { recursive: true });
 
 let cmd;

@@ -90,8 +90,11 @@ describe('REQ-PROD-74: the conversation', () => {
       expect(await stillMarked(s.page)).toBe(true);
       const turn = await h.db.pool.query(`select outcome, ours, outcome_detail from public.project_turns where project_id = $1`, [id]);
       expect(turn.rows).toHaveLength(1);
-      expect(turn.rows[0].outcome).toBe('failed');
-      expect(turn.rows[0].ours).toBe(false); // the creator's stop, not a fault: the team is not alerted
+      // lib/projects' requestStop: the turn is recorded as stopped (the creator's stop, not a fault: the team is not
+      // alerted), and the project waits for the creator
+      expect(turn.rows[0].outcome).toBe('stopped');
+      expect(turn.rows[0].ours).toBeNull();
+      expect((await h.db.pool.query(`select status from public.projects where id = $1`, [id])).rows[0].status).toBe('awaiting_input');
       const alerts = await h.db.pool.query(`select count(*)::int as n from public.alerts where kind = 'project_turn_failed'`);
       expect(alerts.rows[0].n).toBe(0);
       expect(await s.page.locator('[data-testid=fault]').count()).toBe(0);

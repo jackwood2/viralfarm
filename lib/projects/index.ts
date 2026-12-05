@@ -3,7 +3,7 @@
 export * from './types';
 export { ProjectsError, type ProjectsErrorCode } from './errors';
 export { CREATOR_TAG, escapeCreatorText, creatorBlock } from './creator-text';
-export { readProjectSetting, copyOutLimits, type ProjectSetting, type CopyOutLimits, type Env } from './config';
+export { readProjectSetting, copyOutLimits, SETTING_CEILING, type ProjectSetting, type CopyOutLimits, type Env } from './config';
 export {
   LocalDirProjectStore, assertKey, keys, isMissingObject, removeProjectFiles, MissingObjectError,
   type ProjectStore, type MediaLink, type MediaLinkSigner,
@@ -21,6 +21,10 @@ export {
   crashReports,
   refundCrash,
   PAUSED_MESSAGE,
+  STOPPED_MESSAGE,
+  requestStop,
+  requestRemake,
+  remakeableVersions,
   ScreeningUnavailable,
   type Screener,
   type ScreeningRequest,
@@ -31,8 +35,12 @@ export {
   type ProjectState,
   type CreatorAction,
   type CrashReport,
+  type StopResult,
+  type RemakeResult,
 } from './projects';
-export { ProjectWorker, purgeDeleted, sweepStrays, type ProjectWorkerOptions, type RunOnceResult } from './worker';
+export { ProjectWorker, purgeDeleted, sweepStrays, renderArgsOf, STOP_POLL_MS, type ProjectWorkerOptions, type RunOnceResult } from './worker';
+export { mediaUsage, type MediaUsageRow } from './usage';
+export { LocalLinkSigner, openLocalLink, type LocalLinkSignerOptions } from './local-links';
 export { filmFileRefusal, filmRulesText, MAX_FOLDER_DEPTH, PLAIN_NAME, type FilmLimits } from './film-rules';
 export {
   listProjects,
@@ -42,6 +50,13 @@ export {
   readReference,
   videoLink,
   referenceLink,
+  currentStep,
+  STEP_LABELS,
+  STEP_WAITING,
+  STEP_STARTING,
+  STEP_WORKING,
+  STEP_STOPPING,
+  STEP_REMAKING,
   type VideoLink,
   type ReferenceLink,
   type ProjectListItem,

@@ -30,7 +30,16 @@ const ROW: Record<ProjectSetting, string> = {
   MEDIA_LINK_SECONDS: 'REQ-TECH-90',
 };
 
-/** A setting as a whole number of at least 1, or a ProjectsError('config') naming it. */
+/**
+ * Ceilings enforced in code, whatever the setting says. MEDIA_LINK_SECONDS: a signed link is a bearer link for its whole
+ * life (whoever holds it can fetch the file), so it must stay short: at most 15 minutes (the Verifier's condition in
+ * docs/verification/day2-2026-12-05.md, answer (d); a page renews its link before it runs out).
+ */
+export const SETTING_CEILING: Partial<Record<ProjectSetting, number>> = {
+  MEDIA_LINK_SECONDS: 900,
+};
+
+/** A setting as a whole number of at least 1 (and at most its ceiling, if it has one), or a ProjectsError('config') naming it. */
 export function readProjectSetting(name: ProjectSetting, env: Env = process.env): number {
   const raw = env[name];
   if (raw === undefined || raw.trim() === '') {
@@ -40,6 +49,10 @@ export function readProjectSetting(name: ProjectSetting, env: Env = process.env)
   const n = Number(s);
   if (!/^\d+$/.test(s) || !Number.isSafeInteger(n) || n < 1) {
     throw new ProjectsError(`${name} must be a whole number of at least 1, got "${raw}"`, 'config');
+  }
+  const ceiling = SETTING_CEILING[name];
+  if (ceiling !== undefined && n > ceiling) {
+    throw new ProjectsError(`${name} must be at most ${ceiling}, got "${raw}" (a longer link stays usable by whoever holds it)`, 'config');
   }
   return n;
 }

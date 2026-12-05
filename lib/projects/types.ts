@@ -70,6 +70,31 @@ export interface ToolOutput {
   /** sha256 of the bytes, lower-case hex. */
   sha256: string;
   bytes: number;
+  /**
+   * REQ-PROD-69 ("an earlier version can be made again from its code, at the price of a render"): for a video, what the
+   * render tool was asked to render. Kept (team-only) with the video it made, so its version can be rendered again.
+   */
+  render?: RenderArgs;
+}
+
+/** What the render tool renders, besides the workspace: paths relative to it (the film's entry under film/, the voice's
+ * audio and word timings under voice/) and the beats (each shot and the index of its first word). */
+export interface RenderArgs {
+  film: string;
+  audio: string;
+  words: string;
+  beats: { shot: string; word: number }[];
+}
+
+/**
+ * REQ-PROD-69: the render tool as the control plane calls it to make an earlier version again (lib/runner's Renderer is
+ * one: it charges the creator for the render itself, kind `renderer`, and refuses when the balance does not cover it).
+ */
+export interface VersionRenderer {
+  render(r: RenderArgs & { kind: 'final'; projectId: string; creatorId: string; turnId: string; workspaceDir: string; signal: AbortSignal }): Promise<
+    | { ok: true; mp4Path: string; sha256: string; bytes: number }
+    | { ok: false; refused: 'technical' | 'credits' | 'error'; message?: string; faults?: { check: string; message: string }[] }
+  >;
 }
 
 export interface SessionRecordStore { // backs the SDK's SessionStore; lib/projects implements it on Postgres

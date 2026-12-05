@@ -245,10 +245,11 @@ export function turnServer(ctx: TurnContext, state: TurnState) {
     }
   };
   /** Tells the host a tool made a file (REQ-TECH-74). False if the host could not be told (the file will not be kept). */
-  const report = async (kind: ToolOutput['kind'], f: WrittenFile): Promise<boolean> => {
+  const report = async (kind: ToolOutput['kind'], f: WrittenFile, render?: ToolOutput['render']): Promise<boolean> => {
     const p = relativeName(ctx.workspaceDir, resolveInside(ctx.workspaceDir, f.path));
     if (!HEX64.test(f.sha256) || !Number.isSafeInteger(f.bytes) || f.bytes < 0) throw new Error(`the ${kind} tool reported no valid hash or length for ${p}`);
-    try { await ctx.onToolOutput({ kind, path: p, sha256: f.sha256, bytes: f.bytes }); return true; } catch (e) {
+    // REQ-PROD-69: a video carries what it was rendered from, so its version can be rendered again.
+    try { await ctx.onToolOutput({ kind, path: p, sha256: f.sha256, bytes: f.bytes, ...(render ? { render } : {}) }); return true; } catch (e) {
       ctx.log?.({ level: 'error', event: 'tool_output.unreported', detail: `${kind} ${p}: ${(e as Error)?.message?.slice(0, 200)}` });
       return false;
     }
@@ -274,7 +275,7 @@ export function turnServer(ctx: TurnContext, state: TurnState) {
       return reply(`The ${kind} failed: ${r.message}`, r.costMicroCredits, true);
     }
     const abs = resolveInside(ctx.workspaceDir, r.mp4Path);
-    const told = await report('video', { path: r.mp4Path, sha256: r.sha256, bytes: r.bytes });
+    const told = await report('video', { path: r.mp4Path, sha256: r.sha256, bytes: r.bytes }, { film, audio: voice.audio, words: voice.words, beats: a.beats });
     state.lastVideo[kind] = abs;
     if (kind === 'final') state.finalWriteSeq = told ? seqAtStart : -1;
     const saved = await save(`render_${kind}`);

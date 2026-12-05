@@ -15,7 +15,9 @@ import path from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
 import pg from 'pg';
 import { chromium, type Browser, type Page } from 'playwright-core';
+import { createHash } from 'node:crypto';
 import { balance, purchaseCredits } from '../lib/credits';
+import { SupabaseProjectStore } from '../lib/projects';
 import { ensureBuilt, pageFetch, ROOT, SETTINGS, WEB } from './helpers/web-app';
 
 const ON = process.env.SUPABASE_REMOTE_TESTS === '1';
@@ -90,6 +92,8 @@ async function removeRows(userIds: string[]): Promise<void> {
       `delete from public.project_session_entries where project_id in ${P}`,
       `delete from public.project_sessions where project_id in ${P}`,
       `delete from public.project_commands where project_id in ${P}`,
+      `delete from public.project_media_links where project_id in ${P} or creator_id = any($1)`,
+      `delete from public.project_stop_requests where project_id in ${P} or creator_id = any($1)`,
       `delete from public.project_files where project_id in ${P}`,
       `delete from public.project_code_versions where project_id in ${P}`,
       `delete from public.project_turns where project_id in ${P} or creator_id = any($1)`,
@@ -140,6 +144,23 @@ function waitFor(child: ChildProcess, re: RegExp, ms: number, what: string, log:
   });
 }
 
+/** Both processes use this throwaway private bucket (PROJECT_STORE=supabase), removed at the end with its objects. */
+const BUCKET = `vf-test-web-${randomBytes(4).toString('hex')}`;
+let bucketMade = false;
+
+async function removeBucket(): Promise<void> {
+  if (!bucketMade) return;
+  const store = new SupabaseProjectStore({ url: cfg().url, secretKey: cfg().secret, bucket: BUCKET });
+  for (;;) {
+    const names = await store.listAll('');
+    if (!names.length) break;
+    await store.deleteMany(names);
+  }
+  const r = await fetch(`${cfg().url}/storage/v1/bucket/${BUCKET}`, { method: 'DELETE', headers: { authorization: `Bearer ${cfg().secret}`, apikey: cfg().secret } });
+  if (!r.ok) throw new Error(`could not remove the test bucket: HTTP ${r.status}`);
+  bucketMade = false;
+}
+
 let app: ChildProcess | null = null;
 let worker: ChildProcess | null = null;
 let browser: Browser | null = null;
@@ -179,8 +200,12 @@ describe.skipIf(!ON)('the web app on the real Supabase project', () => {
     fs.mkdirSync(storeDir);
     const screeningSecret = randomBytes(24).toString('hex');
     const base = { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? tmp, LANG: 'C.UTF-8', ...SETTINGS };
+    // PROJECT_STORE=supabase: the app and the worker keep and link the projects' files in the (throwaway) private bucket
+    await SupabaseProjectStore.ensurePrivateBucket({ url: c.url, secretKey: c.secret, bucket: BUCKET }, { fileSizeLimit: 50 * 1024 * 1024 });
+    bucketMade = true;
+    const storeEnv = { PROJECT_STORE: 'supabase', PROJECT_STORE_BUCKET: BUCKET, SUPABASE_URL: c.url, SUPABASE_SERVICE_ROLE_KEY: c.secret, VIDEO_MAX_BYTES: String(50 * 1024 * 1024) };
     worker = spawn(process.execPath, ['--import', 'tsx', path.join(ROOT, 'tools', 'worker', 'run-worker.ts'), '--dry'], {
-      cwd: ROOT, env: { ...base, DATABASE_URL: c.db, PROJECT_STORE_DIR: storeDir, WORKER_DATA_DIR: path.join(tmp, 'worker'), SCREENING_SECRET: screeningSecret, SCREENING_PORT: '0', WORKER_DB_POOL_MAX: '6' },
+      cwd: ROOT, env: { ...base, ...storeEnv, DATABASE_URL: c.db, PROJECT_STORE_DIR: storeDir, WORKER_DATA_DIR: path.join(tmp, 'worker'), SCREENING_SECRET: screeningSecret, SCREENING_PORT: '0', WORKER_DB_POOL_MAX: '6' },
     });
     const port = Number((await waitFor(worker, /WORKER READY (\d+)/, 90_000, 'the worker', logs))[1]);
     const free = await new Promise<number>((resolve) => { const s = net.createServer(); s.listen(0, '127.0.0.1', () => { const p = (s.address() as net.AddressInfo).port; s.close(() => resolve(p)); }); });
@@ -188,7 +213,7 @@ describe.skipIf(!ON)('the web app on the real Supabase project', () => {
     app = spawn(process.execPath, [path.join(WEB, 'node_modules', 'next', 'dist', 'bin', 'next'), 'start', '-p', String(free), '-H', '127.0.0.1'], {
       cwd: WEB,
       env: {
-        ...base, NEXT_TELEMETRY_DISABLED: '1', DATABASE_URL: c.db, SUPABASE_URL: c.url, SUPABASE_PUBLISHABLE_KEY: c.publishable, APP_ORIGIN: appUrl,
+        ...base, ...storeEnv, NEXT_TELEMETRY_DISABLED: '1', DATABASE_URL: c.db, SUPABASE_URL: c.url, SUPABASE_PUBLISHABLE_KEY: c.publishable, APP_ORIGIN: appUrl,
         PROJECT_STORE_DIR: storeDir, SCREENING_URL: `http://127.0.0.1:${port}`, SCREENING_SECRET: screeningSecret, MEDIA_LINK_SECRET: randomBytes(24).toString('hex'), WEB_DB_POOL_MAX: '4',
       },
     });
@@ -204,6 +229,7 @@ describe.skipIf(!ON)('the web app on the real Supabase project', () => {
     app?.kill('SIGKILL');
     worker?.kill('SIGKILL');
     try {
+      await removeBucket();
       await removeTestUsers();
       const left = await owner.query(`select count(*)::int as n from public.creators where user_id = any($1)`, [made.map((u) => u.id)]);
       expect(left.rows[0].n).toBe(0);
@@ -294,4 +320,48 @@ describe.skipIf(!ON)('the web app on the real Supabase project', () => {
     }
     expect(scrub(logs.join(''))).not.toContain(cfg().secret);
   }, 240_000);
+
+  it('PROJECT_STORE=supabase: the worker keeps the video in the private bucket; the page links it through a Supabase signed link, counted for its creator', async () => {
+    const a = made[0];
+    const creatorA = (await owner.query(`select id from public.creators where user_id = $1`, [a.id])).rows[0].id;
+    const projectId = (await owner.query(`select id from public.projects where creator_id = $1`, [creatorA])).rows[0].id;
+    const ctx = await browser!.newContext({ baseURL: appUrl });
+    const page = await ctx.newPage();
+    await signIn(page, a.email, a.password);
+    const sent = await pageFetch(page, `/api/projects/${projectId}/send`, { json: { kind: 'notes', text: 'Now the video, please.', wants: 'video' } });
+    expect(sent.status).toBe(200);
+    await expect.poll(async () => (await owner.query(`select count(*)::int as n from public.project_files where project_id = $1 and kind = 'video' and deleted_at is null`, [projectId])).rows[0].n, { timeout: 120_000 }).toBe(1);
+    await expect.poll(async () => (await owner.query(`select status from public.projects where id = $1`, [projectId])).rows[0].status, { timeout: 60_000 }).toBe('awaiting_input');
+    const kept = (await owner.query(`select storage_key, sha256, bytes from public.project_files where project_id = $1 and kind = 'video' and deleted_at is null`, [projectId])).rows[0];
+    // in the bucket, not in the local folder the processes were also given
+    const store = new SupabaseProjectStore({ url: cfg().url, secretKey: cfg().secret, bucket: BUCKET });
+    expect(await store.has(kept.storage_key)).toBe(true);
+    expect(fs.readdirSync(path.join(tmp, 'store'))).toEqual([]);
+
+    const v = (await pageFetch(page, `/api/projects/${projectId}`)).json.video;
+    expect(v.url.startsWith(`${cfg().url}/storage/v1/object/sign/${BUCKET}/`)).toBe(true);
+    const ttl = Date.parse(v.expiresAt) - Date.now();
+    expect(ttl).toBeGreaterThan(0);
+    expect(ttl).toBeLessThanOrEqual(900_000);
+    // it plays (a range) and downloads, without our keys or a session: the kept bytes
+    const ranged = await fetch(v.url, { headers: { range: 'bytes=0-99' } });
+    expect(ranged.status).toBe(206);
+    expect((await ranged.arrayBuffer()).byteLength).toBe(100);
+    const whole = Buffer.from(await (await fetch(v.url)).arrayBuffer());
+    expect(createHash('sha256').update(whole).digest('hex')).toBe(kept.sha256);
+    const dl = await fetch(v.downloadUrl);
+    expect(dl.status).toBe(200);
+    expect(dl.headers.get('content-disposition') ?? '').toMatch(/attachment/);
+    await dl.arrayBuffer();
+    // counted for its creator (one row per link handed out; the page's polls reuse the link)
+    const counted = (await owner.query(`select count(*)::int as n, sum(bytes)::bigint as b from public.project_media_links where creator_id = $1 and project_id = $2`, [creatorA, projectId])).rows[0];
+    expect(counted.n).toBeGreaterThanOrEqual(1);
+    expect(Number(counted.b)).toBe(Number(kept.bytes) * counted.n);
+    // the page itself plays it
+    await page.goto(`/projects/${projectId}`);
+    const video = page.locator('[data-testid=video] video');
+    await expect.poll(() => video.evaluate((el: HTMLVideoElement) => el.readyState), { timeout: 30_000 }).toBeGreaterThanOrEqual(1);
+    await ctx.close();
+    expect(scrub(logs.join(''))).not.toContain(cfg().secret);
+  }, 300_000);
 });

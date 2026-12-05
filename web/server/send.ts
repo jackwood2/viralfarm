@@ -1,6 +1,6 @@
 // Turning what a page posts into lib/projects' input, field by field: nothing the browser sends is passed on whole, and
 // no id but the project's (checked against the creator signed in by lib/projects) is taken from it.
-import { sendInput, type SendInput, type SendResult, type Wants } from '@backend/projects';
+import { requestRemake, sendInput, type SendInput, type SendResult, type Wants } from '@backend/projects';
 import { HttpError, UUID } from './http';
 import { pool } from './db';
 import { store } from './store';
@@ -26,7 +26,7 @@ export function referenceIdsOf(v: unknown): string[] | undefined {
 }
 
 /** What a page may send: an idea, an answer, a change (notes), a resume, or "make an earlier version again". */
-export function inputFrom(b: Record<string, unknown>): SendInput {
+export function inputFrom(b: Record<string, unknown>): SendInput | { kind: 'remake'; version: number } {
   switch (b.kind) {
     case 'idea':
       return { kind: 'idea', text: textOf(b.text), wants: wantsOf(b.wants), referenceIds: referenceIdsOf(b.referenceIds) };
@@ -39,9 +39,9 @@ export function inputFrom(b: Record<string, unknown>): SendInput {
     case 'remake': {
       const n = b.version;
       if (typeof n !== 'number' || !Number.isSafeInteger(n) || n < 1) throw new HttpError(400, 'Which version?');
-      // REQ-PROD-75 / 69: an earlier version is made again from its saved code, at the price of a render. lib/projects
-      // has no operation for it: it is asked of the agent in words (docs/handover/web-app.md).
-      return { kind: 'notes', text: `Please make the video again exactly from version ${n} of its code (the code as it was saved then), and deliver it.`, wants: 'video' };
+      // REQ-PROD-75 / 69: an earlier version is made again from its saved code by the render tool, at the price of a
+      // render (lib/projects' requestRemake); the agent is not asked.
+      return { kind: 'remake', version: n };
     }
     default:
       throw new HttpError(400, 'Unknown kind of message.');
@@ -50,11 +50,18 @@ export function inputFrom(b: Record<string, unknown>): SendInput {
 
 export interface SendAnswer {
   ok: boolean;
-  outcome: 'queued' | 'refused' | 'no_credits' | 'screening_failed';
+  outcome: 'queued' | 'refused' | 'no_credits' | 'screening_failed' | 'not_remakeable' | 'already_latest';
   message: string;
 }
 
-export async function send(projectId: string, creatorId: string, input: SendInput): Promise<SendAnswer> {
+export async function send(projectId: string, creatorId: string, input: SendInput | { kind: 'remake'; version: number }): Promise<SendAnswer> {
+  if (input.kind === 'remake') {
+    const r = await requestRemake({ db: pool() }, { projectId, creatorId, version: input.version });
+    if (r.ok) return { ok: true, outcome: 'queued', message: `Making version ${input.version} again. It costs a render.` };
+    if (r.reason === 'no_credits') return { ok: false, outcome: 'no_credits', message: 'Your credit balance is at zero. Add credits, then ask again.' };
+    if (r.reason === 'already_latest') return { ok: false, outcome: 'already_latest', message: 'That version is already the latest video.' };
+    return { ok: false, outcome: 'not_remakeable', message: 'That version was never made into a video, so it cannot be made again.' };
+  }
   const r: SendResult = await sendInput({ db: pool(), store: store(), screener: new ServiceScreener() }, { projectId, creatorId, input });
   if (r.ok) return { ok: true, outcome: 'queued', message: 'Sent. The agent is on it.' };
   if (r.reason === 'refused') return { ok: false, outcome: 'refused', message: `Not sent to the agent: ${r.message}` };

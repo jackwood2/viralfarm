@@ -237,6 +237,9 @@ const NEVER_READABLE = [
   'alert_delivery_attempts', 'ops_task_runs', 'job_attempts', 'job_events', 'job_budget_refusals', 'project_sessions',
   'project_session_entries', 'project_commands', 'cap_period_total_mismatches',
   'payments_customers', 'payments_checkouts', 'payments_events', 'payments_grants',
+  // supabase/migrations/20261205060000_project_stops_and_remakes.sql and 20261205060100_project_media_links.sql
+  // (docs/handover/projects-web-wiring.md): the creators' stop requests and the links counted per creator, team-only
+  'project_stop_requests', 'project_media_links',
 ];
 /** Columns that hold a cost, a rate, a lease or internal detail: never readable by a creator. */
 const SECRET_COLUMNS: Record<string, string[]> = {
@@ -244,7 +247,7 @@ const SECRET_COLUMNS: Record<string, string[]> = {
   project_turns: ['cost_usd_micros', 'micro_credits', 'lost_cost_usd_micros', 'lost_micro_credits', 'internal_reason', 'credit_mark', 'worker'],
   projects: ['lease_token', 'lease_holder', 'fence', 'session_id'],
   project_inputs: ['delivered'],
-  project_files: ['sha256', 'turn_id', 'purged_at'],
+  project_files: ['sha256', 'turn_id', 'purged_at', 'render_request'],
   project_code_versions: ['turn_id'],
   payments_subscriptions: ['stripe_subscription_id', 'stripe_customer_id', 'price_id', 'fetched_at', 'canceled_at'],
 };
@@ -312,6 +315,8 @@ async function removeRows(creatorIds: string[]): Promise<void> {
       `delete from public.project_session_entries where project_id in ${P}`,
       `delete from public.project_sessions where project_id in ${P}`,
       `delete from public.project_commands where project_id in ${P}`,
+      `delete from public.project_media_links where project_id in ${P} or creator_id = any($1)`,
+      `delete from public.project_stop_requests where project_id in ${P} or creator_id = any($1)`,
       `delete from public.project_files where project_id in ${P}`,
       `delete from public.project_code_versions where project_id in ${P}`,
       `delete from public.project_turns where project_id in ${P} or creator_id = any($1)`,

@@ -1,11 +1,19 @@
-// REQ-PROD-75 (docs/RTM.md): the latest video plays and downloads for its owner; the link fails after its time and for
-// another creator; an earlier version offers to be made again.
-// The link is the web app's own signed link (web/server/media-link.ts: the seam until lib/projects signs its own),
-// valid MEDIA_LINK_SECONDS (10 s here).
+// REQ-PROD-75 (docs/RTM.md): the latest video plays and downloads for its owner; the link fails after its time; another
+// creator gets no link; an earlier version offers to be made again, and is (lib/projects' requestRemake: the render tool,
+// not a message to the agent).
+// The link is lib/projects' videoLink (signed after the ownership check, counted per creator), valid MEDIA_LINK_SECONDS
+// (10 s here). On the local store it is lib/projects' LocalLinkSigner's, served by the app at /api/media/file; on
+// Supabase it is Storage's own. Either way it is a bearer link until it expires (REQ-PROD-75's "only for its owner" holds
+// when it is signed: docs/verification/day2-2026-12-05.md, section 5).
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
+import path from 'node:path';
 import { pageFetch, startProject, startWebApp, waitStatus, type WebApp } from './helpers/web-app';
+import { scriptedWorker } from './helpers/web-scripted-worker';
+import { fakeMp4 } from './helpers/projects-fakes';
+import { PlayableStandInRenderer } from '../tools/studio/tools';
+import type { RunTurnInput, RunTurnResult, TurnHooks } from '../lib/projects';
 
 let h: WebApp;
 beforeAll(async () => { h = await startWebApp('prod75', { env: { MEDIA_LINK_SECONDS: '10' } }); }, 600_000);
@@ -38,31 +46,69 @@ describe('REQ-PROD-75: the video', () => {
     expect(ranged.status).toBe(206);
     expect(ranged.len).toBe(100);
     const other = await h.signedIn();
-    expect((await pageFetch(other.page, link)).status).toBe(403);
-    expect((await fetch(`${h.url}${link}`, { redirect: 'manual' })).status).toBe(401); // no session at all
-    const tampered = link.replace(/s=[^&]+/, 's=' + 'A'.repeat(43));
+    // another creator gets no link (the project is not found for them) and signs nothing
+    expect((await pageFetch(other.page, `/api/projects/${id}`)).status).toBe(404);
+    expect((await h.db.pool.query(`select count(*)::int as n from public.project_media_links where creator_id = $1`, [other.creatorId])).rows[0].n).toBe(0);
+    expect((await fetch(`${h.url}${link}`, { redirect: 'manual' })).status).toBe(401); // the local route also asks for a session
+    const tampered = link.replace(/\.[A-Za-z0-9_-]{43}$/, '.' + 'A'.repeat(43));
+    expect(tampered).not.toBe(link);
     expect((await pageFetch(s.page, tampered)).status).toBe(403);
+    // every link handed out is counted for its creator, and a page that keeps asking does not sign one per question
+    const counted = (await h.db.pool.query(`select count(*)::int as n, min(kind) as kind from public.project_media_links where creator_id = $1 and project_id = $2`, [s.creatorId, id])).rows[0];
+    expect(counted.kind).toBe('video');
+    expect(counted.n).toBeGreaterThanOrEqual(1);
+    expect(counted.n).toBeLessThanOrEqual(6);
     await new Promise((r) => setTimeout(r, 11_500));
     const late = await pageFetch(s.page, link);
     expect(late.status).toBe(410);
     expect(late.json.error).toContain('expired');
 
-    // A second video: the first version is listed as earlier, with the offer to make it again.
-    await s.page.goto(`/projects/${id}`);
-    await s.page.getByLabel('Ask for a change').fill('Again, but warmer.');
-    await s.page.getByLabel('The video').check();
-    await s.page.getByRole('button', { name: 'Send', exact: true }).click();
-    await waitStatus(h, id, ['running', 'queued', 'awaiting_input']);
-    await waitStatus(h, id, ['awaiting_input']);
-    const versions = await h.db.pool.query(`select version from public.project_code_versions where project_id = $1 order by version`, [id]);
-    expect(versions.rows.length).toBeGreaterThanOrEqual(2);
-    const offers = s.page.getByRole('button', { name: 'Make this version again (costs a render)' });
-    await expect.poll(() => offers.count(), { timeout: 15_000 }).toBeGreaterThanOrEqual(1);
-    const firstLabel = await s.page.locator('[data-testid=versions] li').first().textContent();
-    const n = Number(/Version (\d+)/.exec(firstLabel!)![1]);
-    await offers.first().click();
-    await expect.poll(async () => (await h.db.pool.query(`select payload->>'text' as t from public.project_inputs where project_id = $1 order by created_at desc limit 1`, [id])).rows[0].t, { timeout: 10_000 })
-      .toContain(`version ${n} of its code`);
+    // A second video, from changed code (a scripted turn: the dry model always writes the same film), so the first video's
+    // version is an earlier one; the remake is rendered by the worker's render tool (the studio's playable stand-in).
+    const firstVersion = (await h.db.pool.query(`select code_version from public.project_files where project_id = $1 and kind = 'video' and deleted_at is null`, [id])).rows[0].code_version;
+    const w = await scriptedWorker(h, () => ({
+      async runTurn(input: RunTurnInput, hooks: TurnHooks): Promise<RunTurnResult> {
+        fs.writeFileSync(path.join(input.workspaceDir, 'film', 'film.js'), '// warmer\nexport default function film(t) { return { t, warm: true }; }\n');
+        const mp4 = fakeMp4(`warmer ${input.turnId}`, 512);
+        fs.mkdirSync(path.join(input.workspaceDir, 'renders'), { recursive: true });
+        fs.writeFileSync(path.join(input.workspaceDir, 'renders', 'final.mp4'), mp4);
+        await hooks.onToolOutput({ kind: 'video', path: 'renders/final.mp4', sha256: createHash('sha256').update(mp4).digest('hex'), bytes: mp4.length });
+        return { sessionId: input.sessionId ?? `scripted-${input.turnId}`, outcome: { kind: 'video', mp4Path: 'renders/final.mp4', summary: 'Warmer.' }, savePoints: 0 };
+      },
+    }), { renderer: new PlayableStandInRenderer() });
+    try {
+      await s.page.goto(`/projects/${id}`);
+      await s.page.getByLabel('Ask for a change').fill('Again, but warmer.');
+      await s.page.getByLabel('The video').check();
+      await s.page.getByRole('button', { name: 'Send', exact: true }).click();
+      await expect.poll(async () => (await h.db.pool.query(`select code_version from public.project_files where project_id = $1 and kind = 'video' and deleted_at is null`, [id])).rows[0]?.code_version, { timeout: 30_000 })
+        .toBeGreaterThan(firstVersion);
+      await waitStatus(h, id, ['awaiting_input']);
+
+      // The first video's version is listed as earlier, with the offer to make it again; versions never made into a video
+      // are listed without it.
+      const offers = s.page.getByRole('button', { name: 'Make this version again (costs a render)' });
+      await expect.poll(() => offers.count(), { timeout: 15_000 }).toBe(1);
+      const offered = s.page.locator('[data-testid=versions] li', { has: offers });
+      const n = Number(/Version (\d+)/.exec((await offered.textContent())!)![1]);
+      expect(n).toBe(firstVersion);
+      const agentTurns = async () => (await h.db.pool.query(`select count(*)::int as n from public.project_turns where project_id = $1 and runner_input_kind <> 'remake'`, [id])).rows[0].n;
+      const turnsBefore = await agentTurns();
+      await offers.click();
+      await expect.poll(async () => (await h.db.pool.query(`select kind, payload, screening from public.project_inputs where project_id = $1 order by created_at desc limit 1`, [id])).rows[0], { timeout: 10_000 })
+        .toEqual({ kind: 'remake', payload: { version: n }, screening: 'not_needed' });
+      // the latest video is now that version's, made by the render tool; the agent was not asked
+      await expect.poll(async () => (await h.db.pool.query(`select code_version from public.project_files where project_id = $1 and kind = 'video' and deleted_at is null`, [id])).rows[0]?.code_version, { timeout: 60_000 }).toBe(n);
+      await waitStatus(h, id, ['awaiting_input']);
+      expect(await agentTurns()).toBe(turnsBefore);
+      expect((await h.db.pool.query(`select outcome from public.project_turns where project_id = $1 and runner_input_kind = 'remake'`, [id])).rows).toEqual([{ outcome: 'video' }]);
+      await expect.poll(() => s.page.locator('[data-testid=conversation]').textContent(), { timeout: 15_000 }).toContain(`Version ${n} made again`);
+      // and it plays in the page
+      await s.page.reload();
+      await expect.poll(() => s.page.locator('[data-testid=video] video').evaluate((v: HTMLVideoElement) => v.readyState), { timeout: 15_000 }).toBeGreaterThanOrEqual(1);
+    } finally {
+      await w.close();
+    }
     // Only the latest video file is kept (REQ-PROD-69).
     expect((await h.db.pool.query(`select count(*)::int as n from public.project_files where project_id = $1 and kind = 'video' and deleted_at is null`, [id])).rows[0].n).toBe(1);
   });

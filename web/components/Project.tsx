@@ -7,7 +7,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { getJson, postJson } from './api';
 
 type Line =
-  | { from: 'you'; at: string; kind: string; wants: string | null; text: string | null; references: number; marks: number; screening: string; refusal: string | null }
+  | { from: 'you'; at: string; kind: string; wants: string | null; text: string | null; version: number | null; references: number; marks: number; screening: string; refusal: string | null }
   | { from: 'agent'; at: string; outcome: string; text: string | null; title: string | null; markdown: string | null; summary: string | null; video: { live: boolean } | null };
 
 export interface View {
@@ -23,13 +23,13 @@ export interface View {
   fault: { message: string; teamTold: boolean; returnedText: string } | null;
   mayDo: string[];
   video: { fileId: string; url: string; downloadUrl: string; expiresAt: string; codeVersion: number | null } | null;
-  references: { id: string; width: number; height: number; url: string }[];
+  references: { id: string; width: number; height: number }[];
   conversation: Line[];
-  versions: { version: number; createdAt: string; isLatestVideo: boolean }[];
+  versions: { version: number; createdAt: string; isLatestVideo: boolean; remakeable: boolean }[];
   balanceText: string;
 }
 
-const KIND: Record<string, string> = { idea: 'Your idea', answer: 'Your answer', notes: 'Your change', resume: 'You carried on' };
+const KIND: Record<string, string> = { idea: 'Your idea', answer: 'Your answer', notes: 'Your change', resume: 'You carried on', remake: 'You asked for an earlier version again' };
 
 function LineView({ l }: { l: Line }) {
   if (l.from === 'you') {
@@ -37,13 +37,14 @@ function LineView({ l }: { l: Line }) {
       <li className="card you" data-from="you">
         <div className="muted">{KIND[l.kind] ?? 'You'} · {new Date(l.at).toLocaleString()}{l.wants ? ` · wanted ${l.wants === 'intermediate' ? 'a plan first' : 'the video'}` : ''}</div>
         {l.text && <p>{l.text}</p>}
+        {l.kind === 'remake' && l.version !== null && <p>Make version {l.version} again (costs a render).</p>}
         {l.references > 0 && <p className="muted">With {l.references} picture{l.references > 1 ? 's' : ''}.</p>}
         {l.screening === 'refused' && <p className="error">Not sent to the agent: {l.refusal}</p>}
         {l.screening === 'failed' && <p className="error">This could not be checked, so it was not sent. Please send it again.</p>}
       </li>
     );
   }
-  const head = ({ question: 'The agent asks', intermediate: 'The agent\'s plan', video: 'The agent made a video', out_of_credits: 'Paused', failed: 'Stopped', crashed: 'Interrupted' } as Record<string, string>)[l.outcome] ?? 'The agent';
+  const head = ({ question: 'The agent asks', intermediate: 'The agent\'s plan', video: 'The agent made a video', out_of_credits: 'Paused', failed: 'Stopped', crashed: 'Interrupted', stopped: 'You stopped the work' } as Record<string, string>)[l.outcome] ?? 'The agent';
   return (
     <li className={`card agent${l.outcome === 'failed' ? ' fault' : ''}`} data-from="agent" data-outcome={l.outcome}>
       <div className="muted">{head} · {new Date(l.at).toLocaleString()}</div>
@@ -158,7 +159,9 @@ export function ProjectPage({ initial, pollMs }: { initial: View; pollMs: number
             {v.versions.filter((x) => !x.isLatestVideo).map((x) => (
               <li key={x.version}>
                 Version {x.version} · {new Date(x.createdAt).toLocaleString()}{' '}
-                <button type="button" disabled={busy || !canSend} onClick={() => sendBody({ kind: 'remake', version: x.version })}>Make this version again (costs a render)</button>
+                {x.remakeable
+                  ? <button type="button" disabled={busy || !canSend} onClick={() => sendBody({ kind: 'remake', version: x.version })}>Make this version again (costs a render)</button>
+                  : <span className="muted">(never made into a video)</span>}
               </li>
             ))}
           </ul>

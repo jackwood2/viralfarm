@@ -416,7 +416,8 @@ export class SupabaseProjectStore implements ProjectStore, MediaLinkSigner {
  * else null. No setting has a default; a missing one is named, its value never echoed.
  */
 export function projectStoreFromEnv(env: Env = process.env): { store: ProjectStore; links: MediaLinkSigner | null } {
-  const kind = env.PROJECT_STORE?.trim();
+  // Unset with PROJECT_STORE_DIR set: the local folder (as before PROJECT_STORE existed; tests and this machine).
+  const kind = env.PROJECT_STORE?.trim() || (env.PROJECT_STORE_DIR?.trim() ? 'local' : undefined);
   if (kind === 'local') {
     const dir = env.PROJECT_STORE_DIR?.trim();
     if (!dir) throw new ProjectsError('PROJECT_STORE=local needs PROJECT_STORE_DIR (the folder)', 'config');

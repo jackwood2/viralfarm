@@ -2,15 +2,13 @@
 // Everything leaving here is chosen field by field: no provider cost, no margin, no rate, no storage key, no internal
 // reason, no other creator's data (REQ-PROD-77). Credits are shown rounded down (lib/credits' formatCredits).
 import {
-  codeVersions, conversation, listProjects, projectState,
+  codeVersions, conversation, currentStep, listProjects, projectState, remakeableVersions,
   type ConversationItem, type ProjectState, type ProjectStatus,
 } from '@backend/projects';
 import { balance, balanceParts, formatCredits, projectReport, COST_KINDS, type CostKind } from '@backend/credits';
 import { customerOf, planFor, readPacks, readPlan } from '@backend/payments';
 import { pool } from './db';
-import { referenceLinkFor, videoLinkFor } from './media-link';
-import { currentStep } from './step';
-import { STOPPED_MESSAGE } from './constants';
+import { videoLinkFor } from './media';
 import { paymentsEnv } from './payments';
 
 const credits = (micro: number) => formatCredits(micro, 2);
@@ -21,15 +19,16 @@ export function statusLabel(status: ProjectStatus, stoppedByYou: boolean): strin
     case 'running':
       return 'Working';
     case 'awaiting_input':
-      return 'Waiting for you';
+      return stoppedByYou ? 'Stopped by you' : 'Waiting for you';
     case 'paused_no_credits':
       return 'Paused: out of credits';
     case 'failed':
-      return stoppedByYou ? 'Stopped by you' : 'Stopped by a fault';
+      return 'Stopped by a fault';
   }
 }
 
-const stoppedByYou = (s: ProjectState) => s.status === 'failed' && s.lastOutcome?.kind === 'failed' && s.lastOutcome.message === STOPPED_MESSAGE;
+/** REQ-PROD-74: the creator stopped the last turn (lib/projects records it as `stopped`); the project waits for them. */
+const stoppedByYou = (s: ProjectState) => s.status === 'awaiting_input' && s.lastOutcome?.kind === 'stopped';
 
 export async function balanceView(creatorId: string) {
   const b = await balance(pool(), creatorId);
@@ -59,7 +58,7 @@ type AgentLine = Extract<ConversationItem, { from: 'agent' }>;
 
 function creatorLine(i: CreatorLine) {
   return {
-    from: 'you' as const, at: i.at, kind: i.kind, wants: i.wants, text: i.text,
+    from: 'you' as const, at: i.at, kind: i.kind, wants: i.wants, text: i.text, version: i.version,
     references: i.referenceIds.length, marks: i.marks.length, screening: i.screening, refusal: i.refusal,
   };
 }
@@ -76,13 +75,16 @@ export async function projectView(creatorId: string, projectId: string) {
   const s = await projectState(db, { projectId, creatorId }); // not_found for another creator's project
   const title = (await db.query(`select title from public.projects where id = $1 and creator_id = $2`, [projectId, creatorId])).rows[0]?.title ?? null;
   const lines = (await conversation(db, { projectId, creatorId })).map((i) => (i.from === 'creator' ? creatorLine(i) : agentLine(i)));
+  // REQ-PROD-75: an earlier version is offered to be made again only if it was once made into a video (its render request
+  // is kept); lib/projects refuses the others.
+  const remakeable = new Set(await remakeableVersions(db, { projectId, creatorId }));
   const versions = (await codeVersions(db, { projectId, creatorId })).map((v) => ({
-    version: v.version, createdAt: v.createdAt, isLatestVideo: s.latestVideo?.codeVersion === v.version,
+    version: v.version, createdAt: v.createdAt, isLatestVideo: s.latestVideo?.codeVersion === v.version, remakeable: remakeable.has(v.version),
   }));
   const stopped = stoppedByYou(s);
 
   let fault: null | { message: string; teamTold: boolean; returnedText: string } = null;
-  if (s.status === 'failed' && !stopped) {
+  if (s.status === 'failed') {
     const last = (await db.query(
       `select ours from public.project_turns where project_id = $1 and ended_at is not null and outcome = 'failed' order by ended_at desc limit 1`,
       [projectId],
@@ -98,13 +100,13 @@ export async function projectView(creatorId: string, projectId: string) {
     ? { message: s.lastOutcome?.kind === 'paused_no_credits' ? s.lastOutcome.message : 'Your credit balance ran out, so the work is paused and saved.', balanceText: credits(s.balanceMicroCredits) }
     : null;
 
-  const lastOutcome = s.lastOutcome && s.lastOutcome.kind !== 'paused_no_credits' && s.lastOutcome.kind !== 'failed' ? s.lastOutcome : null;
+  const lastOutcome = s.lastOutcome && s.lastOutcome.kind !== 'paused_no_credits' && s.lastOutcome.kind !== 'failed' && s.lastOutcome.kind !== 'stopped' ? s.lastOutcome : null;
   return {
     project: { id: projectId, title },
     status: s.status,
     statusLabel: statusLabel(s.status, stopped),
     working: s.status === 'queued' || s.status === 'running',
-    step: await currentStep(db, projectId, s.status),
+    step: await currentStep(db, { projectId, creatorId }),
     stoppedByYou: stopped,
     lastOutcome,
     lastRefusal: s.lastRefusal ? { reason: s.lastRefusal.reason } : null,
@@ -112,12 +114,10 @@ export async function projectView(creatorId: string, projectId: string) {
     fault,
     mayDo: s.mayDo,
     video: s.latestVideo
-      ? (() => {
-          const l = videoLinkFor(creatorId, projectId, s.latestVideo.fileId);
-          return { fileId: s.latestVideo.fileId, url: l.url, downloadUrl: `${l.url}&download=1`, expiresAt: l.expiresAt, codeVersion: s.latestVideo.codeVersion };
-        })()
+      ? { fileId: s.latestVideo.fileId, ...(await videoLinkFor(creatorId, projectId, s.latestVideo.fileId)), codeVersion: s.latestVideo.codeVersion }
       : null,
-    references: s.references.map((r) => ({ id: r.id, width: r.width, height: r.height, url: referenceLinkFor(creatorId, projectId, r.id).url })),
+    // No picture is shown on the page: no link is signed (or counted) for one.
+    references: s.references.map((r) => ({ id: r.id, width: r.width, height: r.height })),
     conversation: lines,
     versions,
     balanceText: credits(s.balanceMicroCredits),

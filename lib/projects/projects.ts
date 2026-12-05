@@ -375,7 +375,9 @@ export interface ProjectState {
     | { kind: 'intermediate'; title: string; markdown: string }
     | { kind: 'video'; summary: string }
     | { kind: 'paused_no_credits'; message: string }
-    | { kind: 'failed'; message: string };
+    | { kind: 'failed'; message: string }
+    /** REQ-PROD-74: the creator stopped the last turn; the project waits for them. */
+    | { kind: 'stopped'; message: string };
   /** The creator's last input, if screening refused it, and why. */
   lastRefusal: { inputId: string; reason: string } | null;
   latestVideo: { fileId: string; storageKey: string; bytes: number; codeVersion: number | null } | null;
@@ -386,6 +388,8 @@ export interface ProjectState {
 }
 
 export const PAUSED_MESSAGE = 'Your credit balance has run out, so the work is paused and saved. Add credits to carry on from where it stopped.';
+/** REQ-PROD-74: what a turn the creator stopped shows them. */
+export const STOPPED_MESSAGE = 'You stopped the work. What was made so far is saved. Send a message to carry on, or ask for something else.';
 
 export async function projectState(db: Db, input: { projectId: string; creatorId: string }): Promise<ProjectState> {
   await assertOwner(db, input.projectId, input.creatorId);
@@ -418,6 +422,7 @@ export async function projectState(db: Db, input: { projectId: string; creatorId
     else if (turn.outcome === 'intermediate') lastOutcome = { kind: 'intermediate', title: d.title, markdown: d.markdown };
     else if (turn.outcome === 'video') lastOutcome = { kind: 'video', summary: d.summary };
     else if (turn.outcome === 'failed') lastOutcome = { kind: 'failed', message: d.message };
+    else if (turn.outcome === 'stopped') lastOutcome = { kind: 'stopped', message: d.message ?? STOPPED_MESSAGE };
     else if (turn.outcome === 'out_of_credits') lastOutcome = { kind: 'paused_no_credits', message: PAUSED_MESSAGE };
   }
   const lastRefusal =
@@ -449,6 +454,96 @@ export async function projectState(db: Db, input: { projectId: string; creatorId
     balanceMicroCredits: bal,
     mayDo,
   };
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Stopping the work (REQ-PROD-74)
+// ---------------------------------------------------------------------------------------------------
+
+export type StopResult = { ok: true; stopping: 'running' | 'queued' } | { ok: false; reason: 'nothing_to_stop' };
+
+/**
+ * The creator stops the work on their project.
+ * - Queued (no worker has it yet): it is taken off the queue at once; the project waits for the creator; nothing ran.
+ * - Running: the request is recorded for the running turn; the worker holding it sees it within about a second
+ *   (STOP_POLL_MS) and aborts the turn: what was charged stays charged (nothing is returned), the files are saved as at
+ *   any stop, the turn is recorded as `stopped` (not a fault: nothing is raised to the team), and the project waits for
+ *   the creator, who may send something new in the same conversation. If the worker died meanwhile, the next claim
+ *   closes that turn as crashed (as any crash) and does not carry on.
+ * - Anything else: nothing to stop.
+ */
+export async function requestStop(db: pg.Pool, input: { projectId: string; creatorId: string }): Promise<StopResult> {
+  return atomically(db, async (tx) => {
+    const p = await lockProject(tx, input.projectId, input.creatorId);
+    if (p.status === 'queued') {
+      await tx.query(`update public.projects set status = 'awaiting_input', work_input_id = null where id = $1`, [p.id]);
+      return { ok: true as const, stopping: 'queued' as const };
+    }
+    if (p.status === 'running') {
+      const t = (await tx.query(`select id from public.project_turns where project_id = $1 and ended_at is null`, [p.id])).rows[0];
+      if (!t) return { ok: false as const, reason: 'nothing_to_stop' as const };
+      await tx.query(
+        `insert into public.project_stop_requests (project_id, turn_id, creator_id) values ($1, $2, $3) on conflict (turn_id) do nothing`,
+        [p.id, t.id, input.creatorId],
+      );
+      return { ok: true as const, stopping: 'running' as const };
+    }
+    return { ok: false as const, reason: 'nothing_to_stop' as const };
+  });
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Making an earlier version again (REQ-PROD-69, REQ-PROD-75)
+// ---------------------------------------------------------------------------------------------------
+
+export type RemakeResult =
+  | { ok: true; inputId: string; status: 'queued' }
+  | { ok: false; reason: 'no_credits' | 'not_remakeable' | 'already_latest' };
+
+/**
+ * "An earlier version can be made again from its code, at the price of a render" (REQ-PROD-69). Queues a remake of
+ * `version` (an input of kind `remake`, not screened: it carries nothing the creator wrote). A worker renders that
+ * version's saved code with the render tool, exactly as its video was rendered then, charged as a render (kind
+ * `renderer`, by the render tool), and makes the result the latest video (the previous one is not kept). The agent is not
+ * asked and its conversation does not change; no new code version is made.
+ *
+ * Allowed when a new message is (the project waits for the creator, or its last turn failed), with a balance above
+ * zero. Refused: a version that was never rendered as a video (`not_remakeable`), the version the latest video already
+ * is (`already_latest`).
+ */
+export async function requestRemake(deps: { db: pg.Pool }, input: { projectId: string; creatorId: string; version: number }): Promise<RemakeResult> {
+  if (!Number.isSafeInteger(input.version) || input.version < 1) throw new ProjectsError('version must be a whole number of at least 1', 'invalid');
+  return atomically(deps.db, async (tx) => {
+    const p = await lockProject(tx, input.projectId, input.creatorId);
+    allowed(p.status, 'remake');
+    if ((await balance(tx, input.creatorId)) <= 0) return { ok: false as const, reason: 'no_credits' as const };
+    const rendered = (await tx.query(
+      `select 1 from public.project_files where project_id = $1 and kind in ('video', 'final_render') and code_version = $2 and render_request is not null limit 1`,
+      [p.id, input.version],
+    )).rows.length > 0;
+    const exists = (await tx.query(`select 1 from public.project_code_versions where project_id = $1 and version = $2`, [p.id, input.version])).rows.length > 0;
+    if (!rendered || !exists) return { ok: false as const, reason: 'not_remakeable' as const };
+    const live = (await tx.query(`select code_version from public.project_files where project_id = $1 and kind = 'video' and deleted_at is null`, [p.id])).rows[0];
+    if (live && live.code_version === input.version) return { ok: false as const, reason: 'already_latest' as const };
+    const inputId = randomUUID();
+    await tx.query(
+      `insert into public.project_inputs (id, project_id, creator_id, kind, wants, payload, screening) values ($1, $2, $3, 'remake', null, $4::jsonb, 'not_needed')`,
+      [inputId, p.id, input.creatorId, JSON.stringify({ version: input.version })],
+    );
+    await tx.query(`update public.projects set status = 'queued', queued_at = now(), work_input_id = $2 where id = $1`, [p.id, inputId]);
+    return { ok: true as const, inputId, status: 'queued' as const };
+  });
+}
+
+/** Which versions of the project can be made again (REQ-PROD-75): those once rendered as a video, newest first. */
+export async function remakeableVersions(db: Db, input: { projectId: string; creatorId: string }): Promise<number[]> {
+  await assertOwner(db, input.projectId, input.creatorId);
+  const { rows } = await db.query(
+    `select distinct code_version as v from public.project_files
+      where project_id = $1 and kind in ('video', 'final_render') and code_version is not null and render_request is not null order by 1 desc`,
+    [input.projectId],
+  );
+  return rows.map((r) => Number(r.v));
 }
 
 /** A version's files, as recorded (for restoring an earlier version, REQ-PROD-69). */

@@ -24,6 +24,7 @@ import type {
   Screener,
   ScreeningRequest,
   SessionRecordStore,
+  ToolOutput,
   TurnOutcome,
 } from '../../lib/projects';
 import { ENV as CREDITS_ENV } from './credits-db';
@@ -90,8 +91,8 @@ export interface TurnContext {
   history: unknown[];
   save(label: string): Promise<void>;
   write(rel: string, content: string | Buffer): void;
-  /** As the render tool would: writes a video and reports it (hash and length) to the control plane. */
-  render(rel: string, content: Buffer): Promise<void>;
+  /** As the render tool would: writes a video and reports it (hash and length, and what it was rendered from) to the control plane. */
+  render(rel: string, content: Buffer, asked?: ToolOutput['render']): Promise<void>;
   /** As the voice tool would: writes a voice file and reports it to the control plane. */
   voice(rel: string, content: string | Buffer, kind?: 'voice_audio' | 'voice_words'): Promise<void>;
   /** Appends to the conversation's record, as the SDK's session store mirror would. Failures are ignored, as the SDK does. */
@@ -147,9 +148,9 @@ export class ScriptedRunner implements Runner {
         fs.mkdirSync(path.dirname(p), { recursive: true });
         fs.writeFileSync(p, content);
       },
-      render: async (rel, content) => {
+      render: async (rel, content, asked) => {
         ctx.write(rel, content);
-        await hooks.onToolOutput({ kind: 'video', path: rel, sha256: createHash('sha256').update(content).digest('hex'), bytes: content.length });
+        await hooks.onToolOutput({ kind: 'video', path: rel, sha256: createHash('sha256').update(content).digest('hex'), bytes: content.length, ...(asked ? { render: asked } : {}) });
       },
       voice: async (rel, content, kind = 'voice_audio') => {
         const b = Buffer.isBuffer(content) ? content : Buffer.from(content);

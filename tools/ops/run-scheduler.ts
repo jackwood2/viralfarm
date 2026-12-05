@@ -22,9 +22,13 @@
 // busy/heartbeat_failed, its counts, its error's name and message with any credential dropped), stopped. Every run
 // also writes its heartbeat row (ops_task_runs), which lib/ops' health report reads.
 //
+// The database pool is lib/db's servicePool: every statement runs as service_role in a transaction of its own (`set
+// local role`), never as the login (on Supabase, `postgres`, the owner), and nothing is set for the whole connection.
+//
 // Two copies at once are safe: each task runs under a per-task advisory lock (lib/ops/scheduler.ts), so a task due in
 // both runs in one, and the other logs it `busy`. Each copy needs its own pool of poolNeeded(tasks) connections.
-import pg from 'pg';
+import type pg from 'pg';
+import { servicePool } from '../../lib/db';
 import { createLogger, createScheduler, creditsTasks, errorText, opsTasks, poolNeeded, projectsTasks, realClock, type RunOutcome, type ScheduledTask } from '../../lib/ops';
 import { LocalDirProjectStore, projectStoreFromEnv } from '../../lib/projects';
 
@@ -64,7 +68,8 @@ async function main(): Promise<number> {
   const storeDir = process.env.PROJECT_STORE_DIR?.trim();
   const store = process.env.PROJECT_STORE?.trim() ? projectStoreFromEnv(process.env).store : storeDir ? new LocalDirProjectStore(storeDir) : null;
   const build = (db: pg.Pool): ScheduledTask[] => [...opsTasks(db, { log: logger.log }), ...creditsTasks(db), ...(store ? projectsTasks(db, store) : [])];
-  const pool = new pg.Pool({ connectionString: url, max: poolNeeded(build({} as pg.Pool)) });
+  // lib/db's pool: every statement as service_role (`set local role`), never as the login (tests/service-pool.spec.ts).
+  const pool = servicePool(url, { max: poolNeeded(build({} as pg.Pool)) });
   pool.on('error', (e) => line({ level: 'error', message: 'idle database connection failed', error: errorText(e) }));
   const ac = new AbortController();
   let stopping = false;

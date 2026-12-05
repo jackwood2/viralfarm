@@ -1,6 +1,7 @@
-// POST /api/projects/:id/send {kind, text, wants, referenceIds?}: an answer, a change, a new idea, a resume, or "make
-// an earlier version again" (REQ-PROD-74, 75). Screened before it reaches the agent (REQ-PROD-68). While the agent
-// works, lib/projects refuses a new message (409): the page says to wait or stop the work.
+// POST /api/projects/:id/send {kind, text, wants, referenceIds?} or {kind: 'remake', version}: an answer, a change, a new
+// idea, a resume (REQ-PROD-74; screened before it reaches the agent, REQ-PROD-68), or "make an earlier version again"
+// (REQ-PROD-75, 69: lib/projects' requestRemake, the render tool at the price of a render, not a message to the agent).
+// While the agent works, lib/projects refuses a new message (409): the page says to wait or stop the work.
 import { asCreatorChanging, HttpError, json, readJson, UUID } from '@/server/http';
 import { inputFrom, send } from '@/server/send';
 

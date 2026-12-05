@@ -123,8 +123,23 @@ export function backoffSeconds(failures: number, config: Pick<OpsConfig, 'alertR
 
 const LOCK_KEY = 'viralfarm.ops.deliver_alerts';
 
+/**
+ * Each alert with its delivery state: the same rows as the view ops_private.alert_delivery_state
+ * (supabase/migrations/20261204030000_ops.sql; keep the two in step), read from the two public tables service_role
+ * may read. The scheduler runs as service_role (lib/db's servicePool), and ops_private is the owner's alone
+ * (REQ-TECH-62's test), so delivery may not read the view.
+ */
+const ALERT_DELIVERY_STATE = `(select a.id as alert_id, a.kind, a.job_id, a.created_at,
+       s.attempted_at as delivered_at, coalesce(n.attempts, 0)::int as attempts,
+       l.attempted_at as last_attempt_at, l.http_status as last_http_status, l.error as last_error
+  from public.alerts a
+  left join public.alert_delivery_attempts s on s.alert_id = a.id and s.ok
+  left join lateral (select count(*) as attempts from public.alert_delivery_attempts d where d.alert_id = a.id) n on true
+  left join lateral (select d.attempted_at, d.http_status, d.error from public.alert_delivery_attempts d
+                      where d.alert_id = a.id order by d.attempt_no desc limit 1) l on true)`;
+
 async function countUndelivered(db: pg.Pool | pg.PoolClient): Promise<number> {
-  const r = await db.query(`select count(*)::int as n from ops_private.alert_delivery_state where delivered_at is null`);
+  const r = await db.query(`select count(*)::int as n from ${ALERT_DELIVERY_STATE} s where s.delivered_at is null`);
   return r.rows[0].n;
 }
 
@@ -191,14 +206,14 @@ export async function deliverAlerts(db: pg.Pool, options: DeliverOptions): Promi
     const pending = await db.query(
       `select s.alert_id, s.kind, s.job_id, s.created_at, s.attempts, s.last_attempt_at, a.detail,
               coalesce($2::timestamptz, now()) as now
-         from ops_private.alert_delivery_state s join public.alerts a on a.id = s.alert_id
+         from ${ALERT_DELIVERY_STATE} s join public.alerts a on a.id = s.alert_id
         where s.delivered_at is null and not (${inBackoff})
         order by (s.attempts >= $3), s.alert_id
         limit $1`,
       [config.alertDeliveryBatch, options.now ?? null, config.alertBlockingAttempts, config.alertRetryBaseSeconds, config.alertRetryMaxSeconds],
     );
     const passed = await db.query(
-      `select count(*)::int as n from ops_private.alert_delivery_state s
+      `select count(*)::int as n from ${ALERT_DELIVERY_STATE} s
         where s.delivered_at is null and ${inBackoff} and $1::int is not null`,
       [config.alertDeliveryBatch, options.now ?? null, config.alertBlockingAttempts, config.alertRetryBaseSeconds, config.alertRetryMaxSeconds],
     );

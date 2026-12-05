@@ -16,7 +16,7 @@ plain data from `server/views.ts`.
 | Sign-in (email and password, Google) through Supabase Auth, sessions in cookies | `proxy.ts`, `server/supabase.ts`, `server/session.ts`, `app/auth/*`, `app/(auth)/*` |
 | Who is asking: the verified session only; the account row made once on first sign-in | `server/session.ts` (`requireCreator`, `ensureCreator`) |
 | Origin check on every route that changes something; no secret in any answer | `server/http.ts` |
-| One pool that runs `set role service_role` on every connection | `server/db.ts` |
+| One pool (lib/db's servicePool): every statement as `service_role`, set per transaction, never per connection | `server/db.ts` |
 | Projects, the conversation, the video, credits and paying | `app/(app)/*`, `app/api/*`, `components/*`, `server/views.ts` |
 | Stripe's notices, raw body to lib/payments' receiver | `app/api/stripe/webhook/route.ts` |
 
@@ -33,16 +33,23 @@ app calls, stop requests, carrying on after credits arrive).
 `web/scripts/run.mjs` gives each process only the settings it needs, from `web/local.settings.env` (test values) and
 the root `.env`. Names: `web/.env.example`.
 
-## Shims and seams (until the back end has them)
+## The back end's parts it uses (no shims left)
 
-- **Stop** (`app/api/projects/[id]/stop`): `pg_notify('viralfarm_stop', projectId)`; the worker's `StoppableRunner`
-  aborts the turn and records "You stopped the work" (a failed turn, not ours).
-- **The agent's step** (`server/step.ts`): the name of the last tool in the conversation's record since the turn began,
-  shown as a fixed label.
-- **The signed link** (`server/media-link.ts`): an HMAC link on this app, for the creator signed in, valid
-  `MEDIA_LINK_SECONDS`; to be replaced by lib/projects' `videoLink` / `referenceLink`.
-- **The store** (`server/store.ts`): lib/projects' local-folder store until its Supabase Storage store is committed.
-- **Making an earlier version again**: sent to the agent as a message; lib/projects has no operation for it.
+- **Stop** (`app/api/projects/[id]/stop`): lib/projects' `requestStop`. A queued project is taken off the queue; a running
+  turn is stopped by the worker within about a second (it polls the turn's stop request): charges stay, files are saved,
+  the turn is recorded `stopped`, the project waits for the creator, nothing is raised to the team.
+- **The agent's step**: lib/projects' `currentStep` (a fixed label from the last tool's name; never its text or inputs).
+- **The video's link** (`server/media.ts`): lib/projects' `videoLink`, signed after the ownership check and counted per
+  creator (`project_media_links`), valid `MEDIA_LINK_SECONDS` (at most 900); given again to the same page while more than
+  half its life is left. On `PROJECT_STORE=supabase` it is Supabase Storage's signed link; on the local store it is
+  lib/projects' `LocalLinkSigner`'s, served here at `/api/media/file` (which also asks for a session). Either is a
+  bearer link until it expires.
+- **The store** (`server/store.ts`): lib/projects' `projectStoreFromEnv`, the same settings as the worker's:
+  `PROJECT_STORE=local` with `PROJECT_STORE_DIR` (the default for tests), or `PROJECT_STORE=supabase` with
+  `PROJECT_STORE_BUCKET`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`.
+- **Making an earlier version again**: lib/projects' `requestRemake` (the render tool renders that version's saved code,
+  charged as a render; the agent is not asked). Only versions once made into a video are offered.
+- **The database pool** (`server/db.ts`): lib/db's `servicePool` (every statement as `service_role`, set per transaction).
 
 ## Tests
 

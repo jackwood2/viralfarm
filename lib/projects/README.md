@@ -45,6 +45,23 @@ At a balance of zero or below, nothing is screened or queued and only `add_credi
   balance, and `mayDo`.
 - `codeVersion(db, projectId, n)` and `restoreVersion(store, projectId, manifest, dir)` — an earlier
   version's files, exactly (to render it again).
+- `requestStop(db, {projectId, creatorId})` (`REQ-PROD-74`) → `{ok: true, stopping: 'queued' | 'running'}` or
+  `{ok: false, reason: 'nothing_to_stop'}`. Queued: taken off the queue at once (status `awaiting_input`), nothing runs.
+  Running: a row in `project_stop_requests` for the open turn; the worker holding it polls it (`STOP_POLL_MS`, 1 s) and
+  aborts the turn's signal. The turn is recorded with outcome `stopped` (ours null, `STOPPED_MESSAGE` shown), the files
+  are saved as at any stop, nothing is refunded or raised, the project waits for the creator (same conversation). A real
+  outcome the runner returned anyway is kept. A dead worker's turn that was asked to stop is closed as crashed by the next
+  claim and the work does not go on.
+- `currentStep(db, {projectId, creatorId})` (`REQ-PROD-74`): while work is queued or running, a fixed label
+  (`STEP_LABELS`, keyed by the last tool's name in the running turn's record; `STEP_WAITING`, `STEP_STARTING`,
+  `STEP_STOPPING`, `STEP_REMAKING`, `STEP_WORKING` for an unknown tool); null otherwise. Never text, thinking, inputs or paths.
+- `requestRemake({db}, {projectId, creatorId, version})` (`REQ-PROD-69`, `75`) → `{ok: true, inputId}` or `{ok: false,
+  reason: 'no_credits' | 'not_remakeable' | 'already_latest'}`; `remakeableVersions(db, {projectId, creatorId})`. A queued
+  input of kind `remake` (not screened); the worker claims it like a turn, restores that version's files and calls
+  `ProjectWorkerOptions.renderer` (lib/runner's Renderer: it charges the render itself, kind `renderer`) with the render
+  request recorded when that version's video was made (`project_files.render_request`, from `ToolOutput.render`). The
+  result is the latest video, under that version; no new code version; the kept undelivered final and the conversation
+  are untouched. Refused for credits: paused, and a resume runs the remake again.
 - `new ProjectWorker({pool, store, runner, sessions, workRoot, workerId, frames, env, creatorId?})`,
   `.runOnce()`, `.loop({signal, idleMs})` (`creatorId`: claim only that creator's projects, for a host serving
   one customer); `purgeDeleted(pool, store)` (a sweep for replaced files whose removal failed);
@@ -61,7 +78,14 @@ At a balance of zero or below, nothing is screened or queued and only `add_credi
   {projectId, creatorId, referenceId})`; `videoLink({db, links, env}, {projectId, creatorId, fileId?})` and
   `referenceLink({db, links, env}, {projectId, creatorId, referenceId})` (`REQ-TECH-90`: a link the back end signs
   after the same ownership check, valid for `MEDIA_LINK_SECONDS`; another creator's project or no kept file:
-  `not_found`, and nothing is signed; each answer carries the file's `bytes`, what one full fetch sends).
+  `not_found`, and nothing is signed; each answer carries the file's `bytes`, what one full fetch sends). Every link
+  handed out is recorded in `project_media_links` (creator, project, file, kind, bytes, lifetime) before it is returned;
+  a link that cannot be recorded is not returned. `MEDIA_LINK_SECONDS` is at most 900 (`SETTING_CEILING`).
+- `mediaUsage(db, {from, to, creatorId?})` (for the team; REQ-TECH-90, 80): per creator and project, links signed and
+  their bytes in the period, objects and bytes stored now, byte-hours stored over the period (from `project_files`).
+  Counting only: nothing is charged.
+- `LocalLinkSigner({store, secret, base})`, `openLocalLink(secret, token)`: the local store's stand-in for Supabase's
+  signed links (HMAC token, bearer until it expires), served by the web app at `/api/media/file`.
 - Storage (`store.ts`, `supabase-store.ts`): `ProjectStore` with two implementations, `LocalDirProjectStore` (a folder)
   and `SupabaseProjectStore` (`REQ-TECH-90`: one private bucket on Supabase Storage, its REST API through fetch and
   node:http, the secret key; also a `MediaLinkSigner`); `projectStoreFromEnv(env)` (`PROJECT_STORE=local` with
@@ -96,6 +120,8 @@ At a balance of zero or below, nothing is screened or queued and only `add_credi
 | `REQ-TECH-76` | `tests/req-tech-76.spec.ts` | a project paused on worker A resumes on worker B (fresh runner, empty disk) from the stored record; repeated entries kept once; a failed write raises `session_record_write_failed`, marks the record incomplete, and the turn finishes |
 | `REQ-TECH-77` (project) | `tests/projects-db.spec.ts` | a project's screening and model entries name it; `lib/credits`' `projectReport` shows each kind; the turn's recorded cost matches |
 | `REQ-TECH-90` | `tests/project-store.spec.ts`, `tests/project-store-supabase.spec.ts`; on the real project `tests/req-tech-90.spec.ts` (`SUPABASE_REMOTE_TESTS=1`) | the store's suite (`tests/helpers/project-store-suite.ts`) on the folder, on a local stand-in of the Storage API, and on the real project; a visitor, another creator and the owner, each through the Storage API with the publishable key and their own token, cannot list, read, sign or write the bucket; no storage policy names `anon`, `authenticated` or PUBLIC; a link signed for the owner works for `MEDIA_LINK_SECONDS` and then fails, another creator gets none; deleting a project's files removes them; retries with a limit, nothing secret in an error, a 60 MB file up and down with about 1 MB held |
+| `REQ-PROD-74` (stop, step), `REQ-PROD-69`/`75` (remake) | `tests/projects-stop-step-remake.spec.ts` | a running turn stopped within about a second, charges kept, files saved, `stopped` recorded, nothing raised, the same conversation goes on; a stop after the work ended keeps what was shown; a queued project taken off the queue; a dead worker's stopped turn not carried on; the step's label for every tool and never a secret part; a remake renders that version's files with its recorded request, charged by the render tool, latest video under that version, no agent turn, no new version; refused when already latest, never rendered, at zero; paused when the render is refused for credits and resumed; stoppable |
+| `REQ-TECH-90`/`80` (counting) | `tests/projects-media-usage.spec.ts` | one `project_media_links` row per link handed out, none for a refusal, no link when it cannot be recorded; `mediaUsage` per creator and project (links, bytes, stored bytes, byte-hours); purge stops the count; the table team-only and append-only (owner included); `MEDIA_LINK_SECONDS` ceiling 900; the local link signer |
 | grants, RLS, guards | `tests/projects-db.spec.ts` | under plain Postgres and both Supabase default-privilege set-ups: private trigger functions, no sequence privilege for API roles, service_role without DELETE/TRUNCATE/REFERENCES/TRIGGER, the library working as service_role; a creator reads only their own projects and never a cost, a watermark, a lease token, an internal reason or the record; closed turns, inputs, versions and files change only as allowed; nothing deleted or truncated, the owner included |
 
 Media helpers: `tests/projects-media.spec.ts`.
@@ -140,8 +166,9 @@ version saved at that point. One is kept per project (a unique index). It is:
 - **restored** at the next turn's start into `renders/final.mp4`, and named to the runner in
   `RunTurnInput.restoredFinal`, only if the film is still that code version; the agent may deliver it without
   rendering (and paying) again, after a pause for credits or a crash;
-- **dropped and raised** if it cannot be restored (P5-1): its object missing or unreadable, or its bytes not its
-  recorded hash. The row is marked deleted under the claim, the object removed, one `kept_final_lost` alert raised
+- **dropped and raised** if it is known to be lost (P5-1): its object missing, or its bytes not its recorded hash (or not
+  its recorded length, as the store reports it). A storage error that says neither (a 503, a timeout) drops nothing: the
+  restore is skipped for that turn (`final.restore_skipped` logged) and the final stays kept. The row is marked deleted under the claim, the object removed, one `kept_final_lost` alert raised
   (projectId, creatorId, turnId, fileId, codeVersion, why), and the turn goes on without it (the agent renders again).
   A failure to drop it (the database away) is logged and the turn still goes on; only a lost lease stops it;
 - **dropped** (marked deleted and removed from storage) when it is delivered (the delivered video is a `video`
@@ -229,8 +256,9 @@ so). A recorded video the worker moved meanwhile is left where it is.
 - A final rendered while the film was being written in parallel (two tool calls at once) is judged by the film as it
   was when the render tool reported it (after the render), not as it was when the render started; lib/runner's
   `finalWriteSeq` refuses it within the turn, but a restored one is judged by the code version only.
-- Counting per creator what is stored and sent (`REQ-TECH-80` through `REQ-TECH-90`): the links carry `bytes`, but
-  nothing records a link signed; that needs a table (a migration).
+- Charging for what is stored and sent: it is counted (`project_media_links`, `mediaUsage`), not priced (the owner's
+  open decision, `REQ-TECH-80`). What a link actually sends is the provider's to count (a link may be fetched in part,
+  or more than once while it lives); the record holds what one full fetch sends.
 - Deleting a project's ROWS (the tables refuse deletes); `removeProjectFiles` removes its files only. Deleting a single
   reference; retention of the conversation record (it grows for ever).
 - A sweep that reports a crashed turn when no worker claims anything: a crash is found when the next

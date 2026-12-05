@@ -17,7 +17,7 @@ describe('REQ-PROD-40: a creator reaches only their own data', () => {
     await waitStatus(h, pa, ['awaiting_input']);
     const va = await pageFetch(a.page, `/api/projects/${pa}`);
     expect(va.status).toBe(200);
-    expect(va.json.video.url).toMatch(/^\/api\/media\/video\?/);
+    expect(va.json.video.url).toMatch(/^\/api\/media\/file\?t=/);
     expect(va.json.references).toHaveLength(1);
 
     // A's own link works for A.
@@ -33,11 +33,12 @@ describe('REQ-PROD-40: a creator reaches only their own data', () => {
     expect((await h.db.pool.query(`select count(*)::int as n from public.project_files where project_id = $1 and kind = 'reference'`, [pa])).rows[0].n).toBe(1);
     const page404 = await b.page.goto(`/projects/${pa}`);
     expect(page404!.status()).toBe(404);
-    // A's signed links, used by B: refused (signed for A), even before they expire.
-    const vb = await pageFetch(b.page, va.json.video.url);
-    expect(vb.status).toBe(403);
-    expect(vb.text).not.toContain('ftyp');
-    expect((await pageFetch(b.page, va.json.references[0].url)).status).toBe(403);
+    // B gets no link to A's video or pictures: every route that signs one checks the project is the creator's (above), so
+    // none was signed, or counted, for B. (A link once signed is a bearer link until it expires, as Supabase Storage's
+    // signed links are: lib/projects' videoLink signs only for the owner; docs/handover/projects-web-wiring.md.)
+    expect((await h.db.pool.query(`select count(*)::int as n from public.project_media_links where creator_id = $1`, [b.creatorId])).rows[0].n).toBe(0);
+    expect((await h.db.pool.query(`select count(*)::int as n from public.project_media_links where creator_id = $1 and project_id = $2`, [a.creatorId, pa])).rows[0].n).toBeGreaterThanOrEqual(1);
+    expect(va.json.references[0].url).toBeUndefined(); // no picture is shown, so no link is signed for one
     // B's list holds none of A's projects.
     const list = await pageFetch(b.page, '/api/projects');
     expect(list.json.projects.map((p: { id: string }) => p.id)).not.toContain(pa);

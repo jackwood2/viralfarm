@@ -10,6 +10,7 @@ import { isMissingObject, type MediaLink, type MediaLinkSigner, type ProjectStor
 import { imageInfo, type ImageFormat } from './media';
 import { readProjectSetting, type Env } from './config';
 import type { ProjectStatus, Wants } from './types';
+import type pg from 'pg';
 
 export interface ProjectListItem { id: string; title: string | null; status: ProjectStatus; createdAt: string }
 
@@ -23,8 +24,10 @@ export async function listProjects(db: Db, input: { creatorId: string }): Promis
 /** One line of the conversation as the creator sees it: no cost, no internal reason. */
 export type ConversationItem =
   | {
-      from: 'creator'; at: string; inputId: string; kind: 'idea' | 'answer' | 'notes' | 'resume'; wants: Wants | null;
+      from: 'creator'; at: string; inputId: string; kind: 'idea' | 'answer' | 'notes' | 'resume' | 'remake'; wants: Wants | null;
       text: string | null; referenceIds: string[]; marks: unknown[];
+      /** A remake (REQ-PROD-69): the version asked to be made again. */
+      version: number | null;
       /** How screening answered: pending, allowed or refused (with the reason shown to the creator). */
       screening: string; refusal: string | null;
     }
@@ -57,6 +60,7 @@ export async function conversation(db: Db, input: { projectId: string; creatorId
       text: typeof p.text === 'string' ? p.text : null,
       referenceIds: Array.isArray(p.referenceIds) ? (p.referenceIds as string[]) : [],
       marks: Array.isArray(p.frameMarks) ? (p.frameMarks as unknown[]) : [],
+      version: i.kind === 'remake' && typeof p.version === 'number' ? p.version : null,
       screening: i.screening, refusal: i.refusal_reason ?? null,
     });
   }
@@ -64,7 +68,7 @@ export async function conversation(db: Db, input: { projectId: string; creatorId
     const d = (t.outcome_detail ?? {}) as Record<string, string | undefined>;
     const text =
       t.outcome === 'question' ? d.text ?? null
-      : t.outcome === 'failed' || t.outcome === 'crashed' ? d.message ?? null
+      : t.outcome === 'failed' || t.outcome === 'crashed' || t.outcome === 'stopped' ? d.message ?? null
       : t.outcome === 'out_of_credits' ? 'Your credit balance ran out, so the work is paused and saved.'
       : null;
     items.push({
@@ -160,6 +164,7 @@ export async function videoLink(
   )).rows[0];
   if (!row) throw new ProjectsError('no such video kept for this project', 'not_found');
   const link = await signOrNotFound(deps.links, row.storage_key, seconds, 'the kept video');
+  await recordLink(deps.db, { creatorId: input.creatorId, projectId: input.projectId, fileId: row.id, kind: 'video', bytes: Number(row.bytes), seconds });
   return { fileId: row.id, url: link.url, expiresAt: link.expiresAt, bytes: Number(row.bytes), sha256: row.sha256 };
 }
 
@@ -189,7 +194,21 @@ export async function referenceLink(
   const ext = String(row.storage_key).split('.').pop();
   const format: ImageFormat = ext === 'jpg' || ext === 'jpeg' ? 'jpeg' : ext === 'gif' ? 'gif' : ext === 'webp' ? 'webp' : 'png';
   const link = await signOrNotFound(deps.links, row.storage_key, seconds, 'the reference picture');
+  await recordLink(deps.db, { creatorId: input.creatorId, projectId: input.projectId, fileId: row.id, kind: 'reference', bytes: Number(row.bytes), seconds });
   return { referenceId: row.id, url: link.url, expiresAt: link.expiresAt, format, width: row.width, height: row.height, bytes: Number(row.bytes) };
+}
+
+/**
+ * REQ-TECH-90 / REQ-TECH-80: every link handed to a creator is counted (who, which project and file, what one full fetch
+ * sends, for how long). Written after signing and before the link is returned: a link that could not be counted is
+ * never handed out (the error reaches the caller). Counting only; nothing is charged for it here.
+ */
+async function recordLink(db: Db, r: { creatorId: string; projectId: string; fileId: string; kind: 'video' | 'reference'; bytes: number; seconds: number }): Promise<void> {
+  await db.query(
+    `insert into public.project_media_links (creator_id, project_id, file_id, kind, bytes, seconds, expires_at)
+     values ($1, $2, $3, $4, $5, $6::int, now() + make_interval(secs => $6::int))`,
+    [r.creatorId, r.projectId, r.fileId, r.kind, r.bytes, r.seconds],
+  );
 }
 
 async function signOrNotFound(links: MediaLinkSigner, key: string, seconds: number, what: string): Promise<MediaLink> {
@@ -217,4 +236,72 @@ export async function readReference(
   const info = imageInfo(bytes);
   if (!info) throw new ProjectsError('the stored reference is not a picture', 'refused_file');
   return { referenceId: row.id, format: info.format, width: row.width, height: row.height, bytes };
+}
+
+// ---------------------------------------------------------------------------------------------------
+// REQ-PROD-74: what the agent is doing now, for the creator's page
+// ---------------------------------------------------------------------------------------------------
+
+/**
+ * The step a working project is on, in plain words, from the NAME of the last tool the agent called in the running
+ * turn (the conversation's record since the turn began). Only these fixed labels ever leave here: never a tool's input,
+ * the agent's text or its thinking, a file name or a path. Unknown tools read as WORKING.
+ */
+export const STEP_LABELS: Readonly<Record<string, string>> = {
+  write_file: 'Writing the video\'s code',
+  read_file: 'Reading the video\'s code',
+  list_files: 'Looking through the project\'s files',
+  make_voice: 'Making the voiceover',
+  render_draft: 'Rendering a draft',
+  render_final: 'Rendering the final video',
+  look_at_frames: 'Checking frames of the render',
+  run_command: 'Running a command on the project\'s files',
+  ask_creator: 'Writing a question for you',
+  show_plan: 'Writing the plan',
+  deliver_video: 'Delivering the video',
+};
+export const STEP_WAITING = 'Waiting to start';
+export const STEP_STARTING = 'Starting';
+export const STEP_WORKING = 'Working on it';
+export const STEP_STOPPING = 'Stopping';
+export const STEP_REMAKING = 'Making an earlier version again';
+
+/** The name of the last tool the agent called in one entry of the record (an SDK transcript line), or null. */
+function lastToolName(entry: unknown): string | null {
+  const content = (entry as { message?: { content?: unknown } } | null)?.message?.content;
+  if (!Array.isArray(content)) return null;
+  for (let i = content.length - 1; i >= 0; i--) {
+    const b = content[i] as { type?: unknown; name?: unknown } | null;
+    if (b && b.type === 'tool_use' && typeof b.name === 'string') return b.name.replace(/^mcp__[A-Za-z0-9_-]+__/, '');
+  }
+  return null;
+}
+
+/**
+ * The step of the creator's project while work is under way (queued or running); null when nothing is. Checks the
+ * project is theirs ('not_found' otherwise).
+ */
+export async function currentStep(db: Db | pg.Pool, input: { projectId: string; creatorId: string }): Promise<string | null> {
+  await assertOwner(db, input.projectId, input.creatorId);
+  const p = (await db.query(`select status from public.projects where id = $1`, [input.projectId])).rows[0];
+  if (p.status !== 'queued' && p.status !== 'running') return null;
+  const turn = (await db.query(
+    `select t.id, t.runner_input_kind, t.session_mark, exists (select 1 from public.project_stop_requests s where s.turn_id = t.id) as stopping
+       from public.project_turns t where t.project_id = $1 and t.ended_at is null`,
+    [input.projectId],
+  )).rows[0];
+  if (!turn) return p.status === 'queued' ? STEP_WAITING : STEP_STARTING;
+  if (turn.stopping) return STEP_STOPPING;
+  if (turn.runner_input_kind === 'remake') return STEP_REMAKING;
+  const { rows } = await db.query(
+    `select entry from public.project_session_entries
+      where project_id = $1 and seq > $2 and entry->>'type' = 'assistant'
+      order by seq desc limit 20`,
+    [input.projectId, turn.session_mark],
+  );
+  for (const r of rows) {
+    const name = lastToolName(r.entry);
+    if (name) return STEP_LABELS[name] ?? STEP_WORKING;
+  }
+  return STEP_STARTING;
 }

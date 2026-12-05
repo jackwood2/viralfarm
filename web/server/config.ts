@@ -5,9 +5,11 @@
 //   DATABASE_URL (or SUPABASE_DB_URL)   the database; every connection runs `set role service_role` itself (db.ts)
 //   SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY (or SUPABASE_ANON_KEY)   Supabase Auth, the public key
 //   APP_ORIGIN                           this app's own address, e.g. http://localhost:3000 (origin checks, links)
-//   PROJECT_STORE_DIR                    lib/projects' local-folder store, shared with the worker
+//   PROJECT_STORE (local | supabase), PROJECT_STORE_DIR or PROJECT_STORE_BUCKET with SUPABASE_SERVICE_ROLE_KEY
+//                                        lib/projects' store, the same as the worker's (store.ts)
 //   SCREENING_URL, SCREENING_SECRET      the worker's screening service (tools/worker/run-worker.ts)
-//   MEDIA_LINK_SECRET, MEDIA_LINK_SECONDS   the short-lived links to a video or a reference (media-link.ts)
+//   MEDIA_LINK_SECONDS                   how long a link to a video works (lib/projects: at most 900; 300 if unset)
+//   MEDIA_LINK_SECRET                    PROJECT_STORE=local only: signs this app's own links (store.ts)
 //   STRIPE_* and lib/payments' settings, lib/credits' and lib/projects' settings: read by those modules
 import { DEFAULT_MEDIA_LINK_SECONDS } from './constants';
 
@@ -26,7 +28,6 @@ export interface WebConfig {
   supabaseUrl: string;
   publishableKey: string;
   appOrigin: string;
-  storeDir: string;
   screeningUrl: string;
   screeningSecret: string;
   mediaSecret: string;
@@ -38,25 +39,30 @@ let cached: WebConfig | null = null;
 export function config(): WebConfig {
   if (cached) return cached;
   const appOrigin = new URL(need('APP_ORIGIN')).origin;
-  const mediaSecret = need('MEDIA_LINK_SECRET');
-  if (mediaSecret.length < 32) throw new ConfigError('MEDIA_LINK_SECRET must be at least 32 characters');
+  const mediaSecret = process.env.MEDIA_LINK_SECRET?.trim() ?? '';
+  const supabaseStore = process.env.PROJECT_STORE?.trim() === 'supabase';
+  if (!supabaseStore && mediaSecret.length < 32) throw new ConfigError('MEDIA_LINK_SECRET must be at least 32 characters (the local store\'s links)');
   const screeningSecret = need('SCREENING_SECRET');
   if (screeningSecret.length < 32) throw new ConfigError('SCREENING_SECRET must be at least 32 characters');
   const secondsRaw = process.env.MEDIA_LINK_SECONDS?.trim();
   const mediaSeconds = secondsRaw ? Number(secondsRaw) : DEFAULT_MEDIA_LINK_SECONDS;
-  if (!Number.isSafeInteger(mediaSeconds) || mediaSeconds < 10 || mediaSeconds > 86_400) throw new ConfigError('MEDIA_LINK_SECONDS must be a whole number from 10 to 86400');
+  if (!Number.isSafeInteger(mediaSeconds) || mediaSeconds < 10 || mediaSeconds > 900) throw new ConfigError('MEDIA_LINK_SECONDS must be a whole number from 10 to 900');
   cached = {
     databaseUrl: need('DATABASE_URL', 'SUPABASE_DB_URL'),
     supabaseUrl: need('SUPABASE_URL').replace(/\/+$/, ''),
     publishableKey: need('SUPABASE_PUBLISHABLE_KEY', 'SUPABASE_ANON_KEY'),
     appOrigin,
-    storeDir: need('PROJECT_STORE_DIR'),
     screeningUrl: need('SCREENING_URL').replace(/\/+$/, ''),
     screeningSecret,
     mediaSecret,
     mediaSeconds,
   };
   return cached;
+}
+
+/** The settings lib/projects reads for a link, with this app's default for MEDIA_LINK_SECONDS. */
+export function mediaEnv(): Record<string, string | undefined> {
+  return { ...process.env, MEDIA_LINK_SECONDS: String(config().mediaSeconds) };
 }
 
 /**
