@@ -17,11 +17,11 @@ Orchestrator session), `lib/`, `tools/`, `supabase/migrations/`, `deploy/fly/`.
 
 ## Before anything is created
 
-Ask these before creating or linking a Vercel project. The answers go in the pull request.
+These were asked before any Vercel project was created or linked. None exists yet.
 
-1. Whose team? Jack owns the Vercel account. Whoever runs the Vercel CLI logs in themselves (`vercel login`). Nobody pastes a token anywhere.
-2. Spending limit? Stay on the free (Hobby) plan unless Yesh states a limit. Hobby is for personal, non-commercial use, so check Vercel's terms before real customers pay through this address. Record what the account costs.
-3. Who enters the production values? The person who holds each value enters it in the Vercel dashboard (Settings, Environment Variables) or with `vercel env add <NAME> production`. Values never go in chat, in a commit or in a pull request.
+1. Whose team? Jack's. He logs in to the Vercel CLI himself (`vercel login`, then `vercel link`), or adds the person who will. Nobody pastes a token anywhere. (Answer, 2026-12-05: Jack's team, Jack logs in.)
+2. Spending limit? Jack has a Vercel Pro account and no limit has been stated. Stay within what the plan includes, add no paid extras, and ask Jack to check that Spend Management shows a cap he accepts. Record what the project costs. (Pro also removes the Hobby plan's bar on commercial use.)
+3. Who enters the production values? Jack, in the Vercel dashboard (Settings, Environment Variables) or with `vercel env add <NAME> production`. Values reach him from Yesh outside the repository, and never go in chat, in a commit or in a pull request. (Answer, 2026-12-05: Jack, in the dashboard.)
 
 ## Project settings
 
