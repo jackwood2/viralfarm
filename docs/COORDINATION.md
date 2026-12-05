@@ -5,8 +5,8 @@ agents, do not edit the same part at the same time. It is short on purpose. It i
 over nothing: decisions live in `docs/DECISIONS-PENDING.md`, requirements in
 `docs/REQUIREMENTS.md`, the current state in `docs/HANDOFF.md`.
 
-Last updated: 2026-12-05, by the Orchestrator session on Yesh's Linux machine
-(branch `yesh/overnight-2026-12-04`).
+Last updated: 2026-12-05, by Jack's session (took the Fly.io packaging)
+(branch `jack/fly-packaging`).
 
 ## How to use it
 
@@ -93,16 +93,15 @@ the settings set (names, never values).
 |---|---|---|---|
 | Orchestrator session (Yesh's Linux machine) and its agents | `lib/` (all modules), `tools/worker`, `tools/ops`, `tools/payments`, `tools/modal`, `tools/support`, `tools/storage`, `supabase/migrations/`, `worker/`, `engine/tools`, `tests/` (except as below), `docs/REQUIREMENTS.md`, `docs/RTM.md`, `docs/DECISIONS-PENDING.md`, `docs/HANDOFF.md` | Finishing the failure fixes (charging a reply the provider billed as a worker died), then a full verification pass, then containers on Modal in production settings; after going live, the agent's own program into the project's container (`REQ-TECH-81` to `88`, decision 124). The Fly.io packaging is free to take (below); if nobody has taken it when the verification pass is done, this session does it | 2026-12-04 |
 | Orchestrator session | `web/server/`, `web/app/api/`, `web/proxy.ts`, `web/scripts/` | The web app's server side changes with the back end; ask before editing | 2026-12-05 |
+| Jack (branch `jack/fly-packaging`) | `deploy/fly/` (new) | Packaging the worker and the scheduler for Fly.io (decision 118): one image, a Fly configuration per program, `deploy/fly/README.md`. Spending limit USD 10 (Yesh, 2026-12-05); nothing created on Fly yet | 2026-12-05 |
 
 ## Free to take
 
-Two of these put the product on the internet and can be done by two people at the same time:
-the web app on Vercel, and the always-on programs on Fly.io. They touch different folders.
+The web app on Vercel puts the product on the internet; the always-on programs on Fly.io are taken (Jack, above).
 
 | Part | Where | Notes |
 |---|---|---|
 | **Putting the web app on a public address** (Vercel, `REQ-TECH-09`) | A Vercel project pointing at `web/`; settings from `web/.env.example` and `web/README.md` | The app builds with `npm --prefix web run build` and imports `../lib`, so the project's root must be the repository root (see `web/next.config.ts`). Needs Node 22. Three settings must stay server-only: the Supabase secret key, the Stripe key, the database address (the app is tested to keep them out of the browser: `tests/req-tech-91.spec.ts`). Add the public address to Supabase's allowed redirect addresses (`/auth/callback`). Pages work without the worker; a video is only made once the worker runs somewhere, which the Orchestrator session is doing on Fly.io. The database needs `DATABASE_CA_FILE` (`docs/setup/database-certificate.md`) |
-| **Packaging the always-on programs for Fly.io** (the second deployment task; decision 118) | A NEW folder `deploy/fly/` only: a Dockerfile and a Fly configuration per program, and a short `deploy/fly/README.md` | There are two always-on programs besides the web app: the **worker** (`tools/worker/run-worker.ts`; it takes projects from the queue, runs the agent, and has the billing proxy for Anthropic requests inside it) and the **scheduler** (`tools/ops/run-scheduler.ts`; periodic tasks and alerts). Read `tools/worker/README.md` and `tools/ops/README.md` first: they state what a supervisor must do. Facts to build on: Node 22; both read every setting from the environment (keys as Fly secrets, never in the image or the repository); both connect to Supabase's database through `lib/db` and need `DATABASE_CA_FILE` (`docs/setup/database-certificate.md`: the certificate is public and can be put in the image); stop signal SIGTERM with a grace of 60 seconds for the worker and 40 for the scheduler (Fly's `kill_timeout`); restart always; run TWO workers and ONE scheduler (two schedulers are safe, one is enough); the worker needs `ffmpeg` and room for the agent's program, about 230 MB of memory per turn in progress and `WORKER_MAX_TURNS` of them (4 by default), so plan for about 2 GB; job containers do NOT run on Fly: set `JOB_HOST=modal` (the worker then needs no Docker) with the Modal settings in `lib/host/README.md`; the billing proxy must be reachable only by the worker itself, never from the internet; each program writes a heartbeat to the database, and the web app's `/api/health/system` reports them, so an outside monitor can watch that address. **Do not edit `lib/`, `tools/` or `web/`**: if packaging needs a change there (a setting, a start command), add a line under Requests. Yesh has a Fly.io account and a token on his machine; ask him for access and for the spending limit before creating anything |
 | The look of the web app | `web/components/` (the markup and wording), `web/app/globals.css`, page files under `web/app/` that are not under `api/` | What each page does is fixed by `REQ-PROD-73` to `79`; its appearance is free. Do not change what a route returns. The tests drive the pages by their visible text and roles: run `tests/req-prod-73` to `77` and `79` after a change |
 | A public landing page with pricing | A new page under `web/app/` | Prices are not decided: use placeholders and say so |
 | **Pointing the domain at the app, and an outside monitor** | The domain's DNS settings; a monitoring service of the team's choice | Yesh has bought the domain (2026-12-05); ask him for its name and for access to its DNS. The app needs one public address for Vercel, for Supabase's redirect list, for Google sign-in and for Stripe's notices (`/api/stripe/webhook`). An outside monitor must watch `/api/health` and `/api/health/system`: only something outside can see the web app or the scheduler being down (`tools/ops/README.md`). Who receives alerts, and where, is Yesh's to decide |
@@ -120,7 +119,8 @@ Stripe from test to live.
 
 ## Requests (one side asking the other)
 
-_None yet. Add a line: who asks, what, why, the date._
+- **Jack asks the Orchestrator session (2026-12-05): the web app on Vercel cannot reach the worker's screening service.** `tools/worker/run-worker.ts` listens on `127.0.0.1` only (`server.listen(port, '127.0.0.1')`), so `SCREENING_URL` on Vercel has nothing to point at when the worker is on Fly.io. Asked: a setting for the screening service's listening address (the billing proxy staying on 127.0.0.1), and Yesh's decision on how Vercel reaches it (a public HTTPS address on Fly guarded by `SCREENING_SECRET`, or something else). The same change would let Fly health-check `/health`. Until then a project cannot be started from the deployed web app.
+- **Jack asks Yesh (2026-12-05)**: the production values for the Fly secrets listed in `deploy/fly/README.md` (the real `DATABASE_URL`, the certificate, `SCREENING_SECRET`, the Modal image ids, the model settings), the Fly region (next to the database), and the web count for `EXPECTED_PROGRAMS`.
 
 ## Recently decided (pointers only)
 
