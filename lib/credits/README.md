@@ -22,6 +22,7 @@ neither reads nor writes. Tables: `supabase/migrations/20261204060000_credits.sq
 | `ROLLOVER_CAP_CREDITS` | Most plan credits a paid creator carries into the next month (a call may pass its plan's own cap instead) | whole credits, ≥ 0 |
 | `BOUGHT_CREDITS_MONTHS` | Months after purchase at which what is left of a purchase expires (`REQ-MON-14` as amended); default 12. **Read when a purchase is made and recorded on it** (`expires_after_months`): a later change re-dates nothing already bought | months, ≥ 1 |
 | `OPEN_MODEL_CALL_ALERT_MINUTES` | A model call open longer than this is raised to the team (`raiseOpenModelCalls`, the health report); default 90, longer than the gateway's `providerMaxMs` and its close retries | minutes, ≥ 1 |
+| `OPEN_MODEL_CALL_SETTLE_MINUTES` | A model call open longer than this whose billing proxy is gone is charged from the usage the proxy recorded (`settleOpenModelCalls`); unset: the value of `OPEN_MODEL_CALL_ALERT_MINUTES` (so it is settled when it would have been raised: one alert, not two). A placeholder | minutes, ≥ 1 |
 
 `FREE_TIER_CREDITS` is the free allowance's amount (`REQ-MON-15`, below); `FREE_ALLOWANCE_ACCOUNTS` (0 when unset) how
 many accounts may receive it. Both 0 (or unset): nobody receives anything (decision 83 stands until the owner sets them).
@@ -235,6 +236,27 @@ equals `balance()` on 40 random histories, before and after the sweep.
   and flags `model_calls_charge_pending` once one has waited twice the sweep's interval. **Abandoned with
   nothing measured** (cost null: a reply cut before its usage) stays a separate state, for the team
   (`settleModelCallByHand`).
+- **A call whose billing proxy died mid-reply** (REQ-PROD-58, decision 72; `settle-open-calls` handover). The gateway
+  names its instance on the call (`openCall({…, instance})`: the worker's heartbeat instance) and, while a streamed reply
+  passes, writes the usage reported so far on the OPEN row (`recordUsage({callId, providerRequestId, usage})`: columns
+  `seen_usage`, `seen_at`, `provider_request_id`; the input side at once from `message_start`, the cumulative output count
+  from `message_delta`, paced; a figure smaller than the recorded one is ignored). `settleOpenModelCalls(db, {staleSeconds,
+  env?, now?, limit?, priceTable?})` charges every call open longer than `OPEN_MODEL_CALL_SETTLE_MINUTES` whose proxy has
+  no heartbeat younger than `staleSeconds` that is not marked stopped (none at all counts as gone; judged by the
+  database's clock) and which has a seen usage: priced at the price table (lib/agent/prices, the gateway's
+  `priceReading`), charged as the call's own charge (key `model_call:<call id>`), the row settled `charged_late` with
+  `partial = true` and a reason saying the true figure may be higher, and ONE `model_call_settled_partial` alert (unique
+  `operation_key`). Each call in its own transaction under its row lock, the conditions checked again there. Exactly once:
+  two sweeps at once settle it once; `settleModelCallByHand` at the same cost returns it, at another cost is refused
+  (`already_settled`, saying it was settled automatically); a late `closeCall` or `abandonCall` with a measured figure (the
+  proxy was frozen, or its spill file is replayed) charges only **the rest** (`cost - charged`, key
+  `model_call_rest:<call id>`, columns `topup_entry_id`, `topup_cost_usd_micros`, alert `model_call_rest_charged`), once;
+  a figure not above what was charged changes nothing. A call with **no usage seen** (the proxy died before the
+  provider's `message_start` reached it) is not settled: nothing can be known of the provider's figure, so nothing is
+  charged and `raiseOpenModelCalls` raises it (`model_call_open`, `usageSeen: false`, a reason saying nothing was charged)
+  for a person (`settleModelCallByHand`). A seen usage that cannot be priced is raised the same way. lib/ops runs it
+  inside `raise_open_model_calls`, before raising, and only once that task has reached the database for
+  `HEARTBEAT_STALE_SECONDS` in a row; `raiseOpenModelCalls(db, {staleSeconds})` then leaves out calls due for it.
 - **Kinds.** `openCall({…, kind?})` takes `'model'` (the default) or `'screening'`; the record keeps it and
   the charge is an entry of that kind, so one charger and one table serve the agent's calls and the
   screener's. The gateway passes the kind its run credential was issued with.
@@ -250,7 +272,9 @@ settled row names must be **that call's own model charge**: same creator and pro
 `model_call:<call id>`, the settled cost (the update trigger refuses anything else, for every role; risk e). No creator
 reads `credit_model_calls` (it holds the provider cost); `service_role` may select, insert and update
 (the trigger allows one update from `open` to a settled outcome, and from `abandoned` with no entry to
-`charged_by_hand`, or to `charged_late` at its measured cost).
+`charged_by_hand`, or to `charged_late` at its measured cost; since 20261205160000_model_call_seen_usage.sql also: an
+open row may have only its seen usage and request id written; `open` to `charged_late` only with `partial` and at its
+seen usage; and one rest added to a partial settlement, naming its own `model_call_rest:<call id>` entry at that cost).
 
 ## Who may read and write (row-level security)
 

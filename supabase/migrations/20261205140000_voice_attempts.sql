@@ -62,6 +62,9 @@ create trigger voice_attempts_no_truncate before truncate on public.voice_attemp
 -- Team-only: every privilege taken from the API roles, then the minimum given back to service_role (insert a row,
 -- settle it once, read); anon and authenticated get nothing.
 revoke all on table public.voice_attempts from anon, authenticated, service_role;
+-- Its identity sequence too (a Supabase project's default privileges grant it to the API roles), as
+-- 20261204060000_credits.sql does for credit_entries_id_seq: service_role's inserts need no privilege on it.
+revoke all on sequence public.voice_attempts_id_seq from anon, authenticated, service_role;
 alter table public.voice_attempts enable row level security;
 grant select, insert, update on public.voice_attempts to service_role;
 revoke all on all functions in schema voice_attempts_private from public, anon, authenticated, service_role;

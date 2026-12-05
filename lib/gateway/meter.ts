@@ -72,7 +72,7 @@ class SseReader implements Reader {
   private sawFinalUsage = false;
   private sawStop = false;
   private problem: string | null = null;
-  constructor(private max: number) {}
+  constructor(private max: number, private onSeen?: SeenListener) {}
 
   push(chunk: Buffer) {
     if (this.problem) return;
@@ -123,17 +123,25 @@ class SseReader implements Reader {
       if (!isObj(m) || !isObj(m.usage)) { this.problem = 'message_start carries no usage'; return; }
       this.model = m.model;
       this.usage = { ...m.usage };
+      this.seen();
     } else if (type === 'message_delta') {
       if (!isObj(payload.usage)) return;
       if (!this.usage) { this.problem = 'message_delta before message_start'; return; }
       for (const [k, v] of Object.entries(payload.usage)) if (v !== null && v !== undefined) this.usage[k] = v;
       if (typeof payload.usage.output_tokens === 'number') this.sawFinalUsage = true;
+      this.seen();
     } else if (type === 'message_stop') {
       this.sawStop = true;
     } else if (type === 'error') {
       const e = payload.error;
       this.problem = `the stream carried an error event (${isObj(e) && typeof e.type === 'string' ? e.type.slice(0, 80) : 'unknown'})`;
     }
+  }
+
+  /** Tells the listener the usage reported so far (a copy). A listener that throws changes nothing here. */
+  private seen() {
+    if (!this.onSeen || !this.usage) return;
+    try { this.onSeen({ ...this.usage }, this.model); } catch { /* recording what was seen never fails the measure */ }
   }
 
   result(): Measured {
@@ -149,6 +157,13 @@ class SseReader implements Reader {
   }
 }
 
+/**
+ * Told, as a streamed reply passes, the usage it has reported so far: the raw `usage` object of `message_start` with
+ * each later `message_delta`'s fields laid over it (cumulative, as the provider's streaming reference says), and the
+ * model `message_start` named.
+ */
+export type SeenListener = (usage: Record<string, unknown>, model: unknown) => void;
+
 /** Measures one reply from copies of its chunks. push() each chunk as it is passed on; finish() at a clean end. */
 export class ReplyMeter {
   private reader: Reader;
@@ -156,8 +171,8 @@ export class ReplyMeter {
   private decodeDone: Promise<void> = Promise.resolve();
   private failure: string | null = null;
 
-  constructor(opts: { sse: boolean; contentEncoding: string | undefined; maxCopyBytes: number }) {
-    this.reader = opts.sse ? new SseReader(opts.maxCopyBytes) : new JsonReader(opts.maxCopyBytes);
+  constructor(opts: { sse: boolean; contentEncoding: string | undefined; maxCopyBytes: number; onSeen?: SeenListener }) {
+    this.reader = opts.sse ? new SseReader(opts.maxCopyBytes, opts.onSeen) : new JsonReader(opts.maxCopyBytes);
     const enc = (opts.contentEncoding ?? '').trim().toLowerCase();
     if (enc === '' || enc === 'identity') return;
     const make = enc === 'gzip' || enc === 'x-gzip' ? () => zlib.createGunzip()

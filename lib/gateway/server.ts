@@ -22,11 +22,11 @@ import type { AddressInfo, Socket } from 'node:net';
 import { loadPriceTable, type PriceEntry } from '../agent/prices';
 import { ReplyMeter, type Measured } from './meter';
 import { defaultCreditRefusal, gatewayError } from './refusal';
-import { isPricedModel, priceReading, unpriceableRequest, ZERO_USAGE } from './usage';
+import { isPricedModel, priceReading, readUsage, unpriceableRequest, ZERO_USAGE } from './usage';
 import { MAX_JSON_DEPTH, MAX_JSON_VALUES } from './json';
 import { checkBody, type BodyVerdict } from './body-check.mjs';
 import { BodyCheckPool } from './body-pool';
-import type { CallKind, Charger, CloseCall, CreditRefusal, GatewayAlert, GatewayLogEntry, GatewayOptions, MeasuredCall, ProviderHealth, ReportedUsage } from './types';
+import type { CallKind, Charger, CloseCall, CreditRefusal, GatewayAlert, GatewayLogEntry, GatewayOptions, MeasuredCall, ProviderHealth, ReportedUsage, SeenUsage } from './types';
 
 const MESSAGES = '/v1/messages';
 const COUNT_TOKENS = '/v1/messages/count_tokens';
@@ -41,7 +41,24 @@ const MiB = 1024 * 1024;
 const HELLO = '/api/hello';
 
 interface Run { creatorId: string; projectId: string; runId: string; kind?: CallKind }
-interface Call { callId: string; run: Run; model: string; started: number }
+interface Call { callId: string; run: Run; model: string; started: number; seen?: SeenState }
+
+/**
+ * What has been recorded of a call's usage while it streams (Charger.recordUsage): the last figure written, the latest
+ * figure known, whether a write is in flight, and the timer that writes a figure held back by the pacing.
+ */
+interface SeenState {
+  written: SeenUsage | null;
+  /** The last figure a write was tried with, and when. */
+  attempted: SeenUsage | null;
+  writtenAt: number;
+  latest: SeenUsage | null;
+  requestId: string | null;
+  writing: boolean;
+  timer: NodeJS.Timeout | null;
+  done: boolean;
+  failedOnce: boolean;
+}
 
 /** A client connection the gateway is writing a reply to, and what it holds for it (G3-2). */
 interface Holder {
@@ -219,6 +236,9 @@ class ModelGateway implements Gateway {
   readonly #bodyTimeoutMs: number;
   readonly #offThread: number;
   readonly #pool: BodyCheckPool;
+  readonly #instance: string | undefined;
+  readonly #seenEveryMs: number;
+  readonly #seenEveryTokens: number;
   /** G4-1: bytes of request bodies held, in all and by creator; bodies waiting for room. */
   #bodyHeld = 0;
   #peakBodyHeld = 0;
@@ -272,7 +292,7 @@ class ModelGateway implements Gateway {
     this.#stallMs = ms(o.providerStallMs, 10 * 60_000, 'providerStallMs');
     this.#firstByteMs = ms(o.providerFirstByteMs, 60_000, 'providerFirstByteMs');
     this.#streamStallMs = ms(o.providerStreamStallMs, 120_000, 'providerStreamStallMs');
-    this.#slowMs = ms(o.providerSlowMs, 20_000, 'providerSlowMs');
+    this.#slowMs = ms(o.providerSlowMs, 5_000, 'providerSlowMs');
     this.#maxMs = ms(o.providerMaxMs, 60 * 60_000, 'providerMaxMs');
     this.#closeDelays = (o.closeRetryDelaysMs ?? [100, 500, 2000]).map((d) => ms(d, 0, 'closeRetryDelaysMs'));
     this.#clientMax = ms(o.clientBufferBytes, 8 * MiB, 'clientBufferBytes');
@@ -297,6 +317,10 @@ class ModelGateway implements Gateway {
     // G4-2: large bodies are checked in worker threads.
     this.#offThread = ms(o.offThreadBodyBytes, MiB, 'offThreadBodyBytes');
     this.#pool = new BodyCheckPool({ size: ms(o.bodyCheckWorkers, 2, 'bodyCheckWorkers') });
+    if (o.instance !== undefined && (typeof o.instance !== 'string' || o.instance === '' || o.instance.length > 200)) throw new Error('gateway: instance must be a string of 1 to 200 characters');
+    this.#instance = o.instance;
+    this.#seenEveryMs = ms(o.usageRecordEveryMs, 5_000, 'usageRecordEveryMs');
+    this.#seenEveryTokens = ms(o.usageRecordEveryTokens, 1_000, 'usageRecordEveryTokens');
     this.#agent = up.protocol === 'https:' ? new https.Agent({ keepAlive: true }) : new http.Agent({ keepAlive: true });
     // The last line of defence (G3-1): nothing one request does may take the process down. Every callback the gateway
     // registers for a request runs inside #guard, and the handler's promise is caught here: a fault is logged
@@ -632,8 +656,10 @@ class ModelGateway implements Gateway {
       }
 
       const callId = randomUUID();
-      const open = { callId, creatorId: run.creatorId, projectId: run.projectId, runId: run.runId, model };
-      try { await this.#charger.openCall(run.kind === undefined ? open : { ...open, kind: run.kind }); } catch (e) {
+      const open: Parameters<Charger['openCall']>[0] = { callId, creatorId: run.creatorId, projectId: run.projectId, runId: run.runId, model };
+      if (run.kind !== undefined) open.kind = run.kind;
+      if (this.#instance !== undefined) open.instance = this.#instance;
+      try { await this.#charger.openCall(open); } catch (e) {
         this.#log({ level: 'error', event: 'call.open_failed', callId, creatorId: run.creatorId, projectId: run.projectId, model, reason: errText(e) });
         return this.#reply(res, gatewayError(503, 'api_error', 'the call could not be recorded', null));
       }
@@ -881,7 +907,12 @@ class ModelGateway implements Gateway {
         requestId = rawGet(r.rawHeaders, 'request-id')[0] ?? null;
         if (call) {
           const ctype = rawGet(r.rawHeaders, 'content-type')[0] ?? '';
-          meter = new ReplyMeter({ sse: /^text\/event-stream\b/i.test(ctype.trim()), contentEncoding: rawGet(r.rawHeaders, 'content-encoding').join(','), maxCopyBytes: this.#maxReplyCopy });
+          const c = call;
+          const rid = requestId;
+          meter = new ReplyMeter({
+            sse: /^text\/event-stream\b/i.test(ctype.trim()), contentEncoding: rawGet(r.rawHeaders, 'content-encoding').join(','), maxCopyBytes: this.#maxReplyCopy,
+            onSeen: status >= 200 && status < 300 && this.#charger.recordUsage ? (u, m) => this.#seen(c, rid, u, m) : undefined,
+          });
         }
         if (clientGone()) {
           if (!call) return cut('the client disconnected before the reply was read to its end');
@@ -1058,6 +1089,7 @@ class ModelGateway implements Gateway {
 
   /** Settles a call from its measured reply: exactly one of #close or #abandon. Never rejects. */
   async #settle(call: Call, status: number, providerRequestId: string | null, m: Measured): Promise<void> {
+    this.#seenDone(call);
     let d: { close: CloseCall } | { abandon: string };
     try { d = this.#decide(call, status, providerRequestId, m); } catch (e) {
       d = { abandon: `the reply could not be measured (${errText(e)})` };
@@ -1089,11 +1121,74 @@ class ModelGateway implements Gateway {
     return { abandon: m.reason };
   }
 
+  // -------------------------------------------------------------------------------------------
+  // The usage seen so far, recorded on the open call (REQ-PROD-58: a call whose proxy dies is settled from it)
+  // -------------------------------------------------------------------------------------------
+
+  /**
+   * A streamed reply reported usage (message_start, or a message_delta). Read as the settlement would read it; the input
+   * side is written at once, a grown output count when usageRecordEveryMs has passed since the last write or it grew by
+   * usageRecordEveryTokens (else a timer writes it when the pause is over). One write in flight per call; the stream
+   * never waits for it; a failed write is logged once a call and the next figure tried as usual.
+   */
+  #seen(call: Call, requestId: string | null, raw: Record<string, unknown>, model: unknown) {
+    const st = (call.seen ??= { written: null, attempted: null, writtenAt: 0, latest: null, requestId, writing: false, timer: null, done: false, failedOnce: false });
+    if (st.done) return;
+    const r = readUsage(raw, model);
+    const u: SeenUsage | null = r.ok ? { ...r.usage } : r.floor ? { ...r.floor.usage, unpricedReason: r.reason.slice(0, 500) } : null;
+    if (!u) return;
+    if (st.latest && u.outputTokens < st.latest.outputTokens) return; // counts are cumulative: never go back
+    st.latest = u;
+    this.#seenPace(call, st);
+  }
+
+  #seenPace(call: Call, st: SeenState) {
+    if (st.done || st.writing || !st.latest) return;
+    const w = st.written;
+    const grown = !w || st.latest.outputTokens > w.outputTokens || st.latest.inputTokens !== w.inputTokens
+      || st.latest.cacheReadInputTokens !== w.cacheReadInputTokens || st.latest.cacheWrite5mInputTokens !== w.cacheWrite5mInputTokens
+      || st.latest.cacheWrite1hInputTokens !== w.cacheWrite1hInputTokens || (st.latest.webSearchRequests ?? 0) !== (w.webSearchRequests ?? 0);
+    if (!grown) return;
+    // The first figure (the input side) at once; after any attempt, by time, or by tokens past the last ATTEMPTED figure
+    // (so a database that refuses every write is not tried in a loop).
+    const a = st.attempted;
+    const wait = !a ? 0
+      : st.latest.outputTokens - a.outputTokens >= this.#seenEveryTokens ? 0
+      : Math.max(0, st.writtenAt + this.#seenEveryMs - Date.now());
+    if (wait > 0) {
+      if (!st.timer) { st.timer = setTimeout(this.#guard(() => { st.timer = null; this.#seenPace(call, st); }), wait); st.timer.unref?.(); }
+      return;
+    }
+    const u = st.latest;
+    st.writing = true;
+    st.writtenAt = Date.now();
+    st.attempted = u;
+    const recordUsage = this.#charger.recordUsage!.bind(this.#charger);
+    void Promise.resolve()
+      .then(() => recordUsage({ callId: call.callId, providerRequestId: st.requestId, usage: u }))
+      .then(() => { st.written = u; }, (e) => {
+        if (!st.failedOnce) {
+          st.failedOnce = true;
+          this.#log({ level: 'warn', event: 'call.usage_record_failed', callId: call.callId, creatorId: call.run.creatorId, projectId: call.run.projectId, reason: errText(e) });
+        }
+      })
+      .finally(() => { st.writing = false; this.#seenPace(call, st); });
+  }
+
+  /** The call is being settled: nothing more is recorded as "seen so far". */
+  #seenDone(call: Call) {
+    const st = call.seen;
+    if (!st) return;
+    st.done = true;
+    if (st.timer) { clearTimeout(st.timer); st.timer = null; }
+  }
+
   /**
    * closeCall, retried after each of closeRetryDelaysMs when it throws (W2). If every try fails, the call is
    * abandoned with what was measured in `measured`, so the cost is never only in a log line.
    */
   async #close(call: Call, c: CloseCall, status: number): Promise<void> {
+    this.#seenDone(call);
     const ids = { callId: call.callId, creatorId: call.run.creatorId, projectId: call.run.projectId };
     let last = '';
     let tries = 0;
@@ -1123,6 +1218,7 @@ class ModelGateway implements Gateway {
    * that was unreachable for a while.
    */
   async #abandon(call: Call, reason: string, measured?: MeasuredCall, close?: CloseCall): Promise<void> {
+    this.#seenDone(call);
     const ids = { callId: call.callId, creatorId: call.run.creatorId, projectId: call.run.projectId };
     let tries = 0;
     for (;;) {

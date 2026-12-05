@@ -16,9 +16,11 @@
 //
 // A run credential may carry a kind (lib/gateway issueRunCredential({ kind })): `screening` calls are charged as kind
 // screening, everything else as model, in the same table, under the same key model_call:<call id>.
-import type { CallKind, Charger, CloseCall, GatewayAlert, MeasuredCall } from '../gateway/types';
+import type { CallKind, Charger, CloseCall, GatewayAlert, MeasuredCall, ReportedUsage, SeenUsage } from '../gateway/types';
+import { priceReading } from '../gateway/usage';
+import { loadPriceTable, type PriceEntry } from '../agent/prices';
 import { atomically as atomicallyAt, int, RC, type Db, type Tx } from './db';
-import { readSetting, type Env } from './config';
+import { readSetting, settleMinutes, type Env } from './config';
 import { CreditsError } from './errors';
 import { canSpend, charge } from './credits';
 
@@ -45,6 +47,16 @@ export interface ModelCallRecord {
   reason: string | null;
   /** charged_by_hand: who in the team settled it. */
   settledBy: string | null;
+  /** The billing proxy (its heartbeat instance) that held the call; null when the gateway was given none. */
+  proxyInstance: string | null;
+  /** The usage the reply had reported so far while the call was open, and when it was last written. */
+  seenUsage: SeenUsage | null;
+  seenAt: Date | null;
+  /** Settled (charged_late) from seenUsage, its proxy being gone (settleOpenModelCalls). */
+  partial: boolean;
+  /** The rest, charged once when the proxy came back with the reply's full figure (key model_call_rest:<call id>). */
+  topupEntryId: number | null;
+  topupCostUsdMicros: number | null;
 }
 
 export interface CreditsChargerOptions {
@@ -80,6 +92,12 @@ function toRecord(r: Record<string, unknown>): ModelCallRecord {
     providerRequestId: (r.provider_request_id as string | null) ?? null,
     reason: (r.reason as string | null) ?? null,
     settledBy: (r.settled_by as string | null) ?? null,
+    proxyInstance: (r.proxy_instance as string | null) ?? null,
+    seenUsage: (r.seen_usage as SeenUsage | null) ?? null,
+    seenAt: (r.seen_at as Date | null) ?? null,
+    partial: r.partial === true,
+    topupEntryId: r.topup_entry_id == null ? null : int(r.topup_entry_id),
+    topupCostUsdMicros: r.topup_cost_usd_micros == null ? null : int(r.topup_cost_usd_micros),
   };
 }
 
@@ -89,7 +107,7 @@ async function lockCall(tx: Tx, callId: string): Promise<ModelCallRecord> {
   return toRecord(rows[0]);
 }
 
-async function raise(tx: Tx, kind: 'model_call_floor' | 'model_call_abandoned', call: ModelCallRecord, detail: Record<string, unknown>): Promise<void> {
+async function raise(tx: Tx, kind: 'model_call_floor' | 'model_call_abandoned' | 'model_call_rest_charged', call: ModelCallRecord, detail: Record<string, unknown>): Promise<void> {
   await tx.query(`insert into alerts (kind, detail) values ($1, $2::jsonb)`, [
     kind,
     JSON.stringify({ callId: call.callId, creatorId: call.creatorId, projectId: call.projectId, runId: call.runId, model: call.model, ...detail }),
@@ -109,7 +127,7 @@ export class CreditsCharger implements Charger {
   }
 
   /** Records the call as open, before the gateway forwards it (REQ-TECH-70). `kind`: model (default) or screening. */
-  async openCall(c: { callId: string; creatorId: string; projectId: string; runId: string; model: string; kind?: CallKind }): Promise<void> {
+  async openCall(c: { callId: string; creatorId: string; projectId: string; runId: string; model: string; kind?: CallKind; instance?: string }): Promise<void> {
     const callId = uuid(c.callId, 'callId');
     const creatorId = uuid(c.creatorId, 'creatorId');
     const projectId = uuid(c.projectId, 'projectId (every charge names its project, REQ-TECH-77)');
@@ -117,8 +135,9 @@ export class CreditsCharger implements Charger {
     const model = text(c.model, 'model', 200);
     const kind = c.kind ?? 'model';
     if (kind !== 'model' && kind !== 'screening') throw new CreditsError(`kind must be model or screening; got ${String(kind)}`, 'invalid');
+    const instance = c.instance === undefined ? null : text(c.instance, 'instance', 200);
     try {
-      await this.db.query(`insert into credit_model_calls (call_id, creator_id, project_id, run_id, model, kind) values ($1, $2, $3, $4, $5, $6)`, [callId, creatorId, projectId, runId, model, kind]);
+      await this.db.query(`insert into credit_model_calls (call_id, creator_id, project_id, run_id, model, kind, proxy_instance) values ($1, $2, $3, $4, $5, $6, $7)`, [callId, creatorId, projectId, runId, model, kind, instance]);
     } catch (err) {
       const code = (err as { code?: string }).code;
       if (code === '23503') throw new CreditsError(`no creator ${creatorId}`, 'not_found');
@@ -132,6 +151,23 @@ export class CreditsCharger implements Charger {
    * the row marked charged_floor with the reason, and raised. Idempotent: the same settlement again does nothing; a
    * different one for a settled call throws `already_settled`.
    */
+  /**
+   * Records on the OPEN call the usage its reply has reported so far (and the provider's request id): what
+   * settleOpenModelCalls charges if the proxy dies before the reply ends. One statement, no lock held beyond it; a call
+   * already settled, or a figure smaller than the one recorded (counts are cumulative), is left as it is.
+   */
+  async recordUsage(seen: { callId: string; providerRequestId: string | null; usage: SeenUsage }): Promise<void> {
+    const callId = uuid(seen.callId, 'callId');
+    const u = seenUsageOf(seen.usage);
+    if (!u) throw new CreditsError('usage must hold whole-number token counts and a model', 'invalid');
+    await this.db.query(
+      `update credit_model_calls set seen_usage = $2::jsonb, provider_request_id = coalesce($3, provider_request_id)
+        where call_id = $1 and outcome = 'open'
+          and (seen_usage is null or coalesce((seen_usage->>'outputTokens')::bigint, 0) <= $4)`,
+      [callId, JSON.stringify(u), clip(seen.providerRequestId, 200), u.outputTokens],
+    );
+  }
+
   async closeCall(c: CloseCall): Promise<void> {
     const callId = uuid(c.callId, 'callId');
     const cost = c.costUsdMicros;
@@ -140,6 +176,9 @@ export class CreditsCharger implements Charger {
     const reason = c.confirmed ? null : clip(c.unpricedReason || 'not priced exactly', 4000);
     await atomically(this.db, async (tx) => {
       const call = await lockCall(tx, callId);
+      // Settled from seen usage while this proxy was taken for dead (it was frozen, or a spill file is replayed): the
+      // rest of the reply's figure is charged once, never the whole again.
+      if (call.outcome === 'charged_late' && call.partial) { await takeRest(tx, call, cost, c.usage, this.opts.env); return; }
       if (call.outcome !== 'open') {
         if (call.outcome === outcome && call.costUsdMicros === cost) return; // the same settlement, replayed
         // C3-1: the gateway abandoned it with this measured cost (the deduction kept failing) and now settles it late,
@@ -187,6 +226,8 @@ export class CreditsCharger implements Charger {
     const cost = m && Number.isSafeInteger(m.costUsdMicros) && m.costUsdMicros >= 0 ? m.costUsdMicros : null;
     await atomically(this.db, async (tx) => {
       const call = await lockCall(tx, callId);
+      // Settled from seen usage meanwhile: a measured figure is the reply's whole cost; the rest is charged once.
+      if (call.outcome === 'charged_late' && call.partial && cost !== null && m) { await takeRest(tx, call, cost, m.usage, this.opts.env); return; }
       if (call.outcome !== 'open') return; // settled already (a closeCall that did commit before its reply was lost)
       await tx.query(
         `update credit_model_calls set outcome = 'abandoned', cost_usd_micros = $2, usage = $3::jsonb, provider_request_id = $4, reason = $5 where call_id = $1`,
@@ -236,22 +277,30 @@ export interface OpenCallAlert {
  * operation_key (model_call_open:<call id>). Returns the alerts written by this run. `now` defaults to the database's
  * clock.
  */
-export async function raiseOpenModelCalls(db: Db, opts: { now?: Date; env?: Env } = {}): Promise<OpenCallAlert[]> {
+export async function raiseOpenModelCalls(db: Db, opts: { now?: Date; env?: Env; staleSeconds?: number } = {}): Promise<OpenCallAlert[]> {
   const minutes = readSetting('OPEN_MODEL_CALL_ALERT_MINUTES', opts.env ?? process.env);
+  // With staleSeconds (the scheduler's task): a call that settleOpenModelCalls will settle (usage seen, its proxy gone)
+  // is not raised as open; it gets its own one alert when it is settled.
+  const stale = opts.staleSeconds ?? null;
   const { rows } = await db.query(
     `with t as (select coalesce($1::timestamptz, now()) as now)
      insert into alerts (kind, operation_key, detail)
      select 'model_call_open', 'model_call_open:' || c.call_id::text,
             jsonb_build_object('callId', c.call_id, 'creatorId', c.creator_id, 'projectId', c.project_id, 'runId', c.run_id,
-                               'model', c.model, 'openedAt', c.opened_at,
+                               'model', c.model, 'openedAt', c.opened_at, 'proxyInstance', c.proxy_instance,
+                               'usageSeen', c.seen_usage is not null,
                                'ageSeconds', floor(extract(epoch from (t.now - c.opened_at)))::bigint,
-                               'reason', 'a model call is still open: the gateway stopped between forwarding it and settling its reply; settle it by hand (settleModelCallByHand) at the provider''s cost')
+                               'reason', case when c.seen_usage is null
+                                 then 'a model call is still open and no usage of its reply ever reached the billing proxy (it stopped before the provider''s first event, or the provider never answered): NOTHING has been charged for it. The provider may have billed it (it charges a request whose client disconnected while it was on track to succeed); settle it by hand (settleModelCallByHand) at the provider''s cost, or at 0 if it billed nothing'
+                                 else 'a model call is still open: the gateway stopped between forwarding it and settling its reply; settle it by hand (settleModelCallByHand) at the provider''s cost' end)
        from credit_model_calls c, t
       where c.outcome = 'open' and c.opened_at < t.now - make_interval(mins => $2)
+        and not ($3::int is not null and c.seen_usage is not null and c.proxy_instance is not null
+                 and ${PROXY_GONE('c', '$3')})
       order by c.opened_at, c.call_id
      on conflict (operation_key) where kind = 'model_call_open' do nothing
      returning id, detail`,
-    [opts.now ?? null, minutes],
+    [opts.now ?? null, minutes, stale],
   );
   return rows.map((r) => {
     const d = r.detail as Record<string, unknown>;
@@ -260,6 +309,148 @@ export async function raiseOpenModelCalls(db: Db, opts: { now?: Date; env?: Env 
       runId: d.runId as string, model: d.model as string, openedAt: new Date(d.openedAt as string), ageSeconds: Number(d.ageSeconds),
     };
   });
+}
+
+/**
+ * SQL: the billing proxy named by `<alias>.proxy_instance` is gone: no heartbeat of it that is not stopped and younger
+ * than the stale period, by the DATABASE's clock (the clock the beats are written with; a caller's `now` moves only the
+ * calls' age).
+ */
+const PROXY_GONE = (alias: string, staleSeconds: string) =>
+  `not exists (select 1 from public.program_heartbeats h where h.instance = ${alias}.proxy_instance and h.stopped_at is null
+                 and h.beat_at >= now() - make_interval(secs => ${staleSeconds}::int))`;
+
+/** The usage the gateway recorded, as a well-formed SeenUsage, or null. Only our gateway writes it; read defensively. */
+function seenUsageOf(v: unknown): SeenUsage | null {
+  if (typeof v !== 'object' || v === null || Array.isArray(v)) return null;
+  const o = v as Record<string, unknown>;
+  const n = (k: string) => (typeof o[k] === 'number' && Number.isSafeInteger(o[k]) && (o[k] as number) >= 0 ? (o[k] as number) : null);
+  const counts = ['inputTokens', 'outputTokens', 'cacheReadInputTokens', 'cacheWrite5mInputTokens', 'cacheWrite1hInputTokens'].map(n);
+  if (typeof o.model !== 'string' || o.model.length > 200 || counts.some((x) => x === null)) return null;
+  const u: SeenUsage = {
+    model: o.model, inputTokens: counts[0]!, outputTokens: counts[1]!, cacheReadInputTokens: counts[2]!,
+    cacheWrite5mInputTokens: counts[3]!, cacheWrite1hInputTokens: counts[4]!,
+  };
+  const ws = n('webSearchRequests');
+  if (ws) u.webSearchRequests = ws;
+  if (o.inferenceGeo === 'us') u.inferenceGeo = 'us';
+  if (o.speed === 'fast') u.speed = 'fast';
+  if (typeof o.unpricedReason === 'string' && o.unpricedReason) u.unpricedReason = o.unpricedReason.slice(0, 500);
+  return u;
+}
+
+/**
+ * A call settled from seen usage (charged_late, partial) and the reply's full figure arrives after all (its proxy was
+ * frozen, not dead; or a spill file is replayed): the rest, `cost` less what was charged, is charged once as its own
+ * entry (key model_call_rest:<call id>), recorded on the call with the full usage, and raised. Nothing when the rest is
+ * zero or less (never charged back here: a refund is the team's) or when it was taken already. Under the row lock.
+ */
+async function takeRest(tx: Tx, call: ModelCallRecord, cost: number, usage: ReportedUsage, env: Env | undefined): Promise<void> {
+  const charged = call.costUsdMicros ?? 0;
+  if (call.topupEntryId !== null || cost <= charged) return;
+  const rest = cost - charged;
+  const w = await charge(tx, { creatorId: call.creatorId, projectId: call.projectId, kind: call.kind, providerCostUsdMicros: rest, idempotencyKey: `model_call_rest:${call.callId}` }, { env });
+  await tx.query(
+    `update credit_model_calls set topup_entry_id = $2, topup_cost_usd_micros = $3, usage = $4::jsonb,
+            reason = left(reason || '; the billing proxy came back with the reply''s full figure: the rest charged', 4000)
+      where call_id = $1`,
+    [call.callId, w.entry.id, rest, JSON.stringify(usage)],
+  );
+  await raise(tx, 'model_call_rest_charged', call, { chargedFromSeenUsdMicros: charged, fullCostUsdMicros: cost, restUsdMicros: rest, restEntryId: w.entry.id });
+}
+
+export interface SettledFromSeen {
+  callId: string;
+  creatorId: string;
+  projectId: string;
+  costUsdMicros: number;
+  entryId: number | null;
+  usage: SeenUsage;
+}
+
+/**
+ * REQ-PROD-58, decision 72 (ViralFarm absorbs no provider cost): settles every model call left OPEN by a billing proxy
+ * that is gone. A call qualifies when it has been open longer than OPEN_MODEL_CALL_SETTLE_MINUTES (default: the value of
+ * OPEN_MODEL_CALL_ALERT_MINUTES), it names its proxy (proxy_instance), that proxy has no heartbeat younger than
+ * `staleSeconds` that is not marked stopped (lib/ops' program_heartbeats; no row at all counts as gone), and the proxy
+ * recorded the usage the reply had reported (seen_usage). Each is charged, at the price table, for exactly that usage,
+ * as the call's own charge (key model_call:<call id>), settled charged_late with `partial`, and raised ONCE
+ * (model_call_settled_partial: what was charged, and that the true figure may be higher: the output written after the
+ * last record is not counted). Each call in its own transaction under its row lock, the conditions checked again
+ * there: two sweeps at once, a late closeCall (the rest is charged, once), or settleModelCallByHand run as well (the
+ * first wins; the other changes nothing or is refused) never charge twice.
+ *
+ * A call with NO usage seen (its proxy died before the provider's `message_start` reached it) is not settled here:
+ * nothing can be known of what was billed; raiseOpenModelCalls raises it for a person. A recorded usage that cannot be
+ * priced is raised the same way (model_call_open). The caller must judge only once it has reached the database for
+ * `staleSeconds` in a row (after an outage every heartbeat is old): lib/ops' raise_open_model_calls task does.
+ */
+export async function settleOpenModelCalls(
+  db: Db,
+  opts: { staleSeconds: number; env?: Env; now?: Date; limit?: number; priceTable?: Record<string, PriceEntry> },
+): Promise<{ settled: SettledFromSeen[]; unpriced: string[]; failed: { callId: string; error: string }[] }> {
+  const env = opts.env ?? process.env;
+  const minutes = settleMinutes(env);
+  if (!Number.isSafeInteger(opts.staleSeconds) || opts.staleSeconds < 1) throw new CreditsError('staleSeconds must be a whole number of at least 1', 'invalid');
+  const table = opts.priceTable ?? loadPriceTable(env);
+  const due = `c.outcome = 'open' and c.proxy_instance is not null and c.seen_usage is not null
+               and c.opened_at < t.now - make_interval(mins => $2) and ${PROXY_GONE('c', '$3')}`;
+  const { rows } = await db.query(
+    `with t as (select coalesce($1::timestamptz, now()) as now)
+     select c.call_id from credit_model_calls c, t where ${due} order by c.opened_at, c.call_id limit $4`,
+    [opts.now ?? null, minutes, opts.staleSeconds, opts.limit ?? 500],
+  );
+  const settled: SettledFromSeen[] = [];
+  const unpriced: string[] = [];
+  const failed: { callId: string; error: string }[] = [];
+  for (const { call_id: callId } of rows as { call_id: string }[]) {
+    try {
+      const r = await atomically(db, async (tx) => {
+        const call = await lockCall(tx, callId);
+        const still = await tx.query(`with t as (select coalesce($1::timestamptz, now()) as now) select 1 from credit_model_calls c, t where c.call_id = $4 and ${due}`, [opts.now ?? null, minutes, opts.staleSeconds, callId]);
+        if (!still.rows.length) return null; // settled meanwhile, or its proxy beat again
+        const seen = seenUsageOf(call.seenUsage);
+        const p = seen ? priceReading(seen, call.model, table) : null;
+        if (!seen || !p || !p.ok) {
+          await tx.query(
+            `insert into alerts (kind, operation_key, detail) values ('model_call_open', 'model_call_open:' || $1, $2::jsonb)
+             on conflict (operation_key) where kind = 'model_call_open' do nothing`,
+            [callId, JSON.stringify({ callId, creatorId: call.creatorId, projectId: call.projectId, runId: call.runId, model: call.model, openedAt: call.openedAt, proxyInstance: call.proxyInstance, usageSeen: true,
+              reason: `a model call is still open, its billing proxy is gone, and the usage it recorded cannot be priced (${p && !p.ok ? p.reason : 'the record is not well formed'}): nothing charged; settle it by hand (settleModelCallByHand) at the provider's cost` })],
+          );
+          return 'unpriced' as const;
+        }
+        const cost = p.costUsdMicros;
+        let entryId: number | null = null;
+        if (cost > 0) {
+          const w = await charge(tx, { creatorId: call.creatorId, projectId: call.projectId, kind: call.kind, providerCostUsdMicros: cost, idempotencyKey: `model_call:${callId}` }, { env });
+          entryId = w.entry.id;
+        }
+        const seenAt = call.seenAt ? call.seenAt.toISOString() : 'unknown';
+        const reason = clip(`settled automatically from partial usage: the billing proxy (${call.proxyInstance}) stopped while the reply was streaming; charged for what the provider had reported by ${seenAt} (input ${seen.inputTokens}, cache read ${seen.cacheReadInputTokens}, cache writes ${seen.cacheWrite5mInputTokens + seen.cacheWrite1hInputTokens}, output ${seen.outputTokens} tokens); the provider's true figure may be higher: output generated after that moment is not counted${seen.unpricedReason ? `; a floor: ${seen.unpricedReason}` : ''}${p.note ? `; ${p.note}` : ''}`, 4000);
+        await tx.query(
+          `update credit_model_calls set outcome = 'charged_late', partial = true, cost_usd_micros = $2, entry_id = $3, usage = seen_usage, reason = $4 where call_id = $1`,
+          [callId, cost, entryId, reason],
+        );
+        await tx.query(
+          `insert into alerts (kind, operation_key, detail) values ('model_call_settled_partial', 'model_call_settled_partial:' || $1, $2::jsonb)
+           on conflict (operation_key) where kind = 'model_call_settled_partial' do nothing`,
+          [callId, JSON.stringify({
+            callId, creatorId: call.creatorId, projectId: call.projectId, runId: call.runId, model: call.model, proxyInstance: call.proxyInstance,
+            providerRequestId: call.providerRequestId, openedAt: call.openedAt, seenAt, costUsdMicros: cost, entryId,
+            inputTokens: seen.inputTokens, cacheReadInputTokens: seen.cacheReadInputTokens, cacheWriteInputTokens: seen.cacheWrite5mInputTokens + seen.cacheWrite1hInputTokens, outputTokens: seen.outputTokens,
+            reason: `charged ${cost} millionths of a dollar for this call from the usage its billing proxy recorded before it stopped; the provider's true figure may be slightly higher (the output written after ${seenAt} is not counted). A correction is the team's (a refund, REQ-PROD-64).`,
+          })],
+        );
+        return { callId, creatorId: call.creatorId, projectId: call.projectId, costUsdMicros: cost, entryId, usage: seen } satisfies SettledFromSeen;
+      });
+      if (r === 'unpriced') unpriced.push(callId);
+      else if (r) settled.push(r);
+    } catch (e) {
+      failed.push({ callId, error: (e instanceof Error ? e.message : String(e)).slice(0, 300) });
+    }
+  }
+  return { settled, unpriced, failed };
 }
 
 /**
@@ -286,6 +477,9 @@ export async function settleModelCallByHand(
       if (call.outcome === 'charged_by_hand' && call.costUsdMicros === cost) return call;
       // The sweep took the measured cost first: the same cost stated by hand changes nothing.
       if (call.outcome === 'charged_late' && call.costUsdMicros === cost) return call;
+      if (call.outcome === 'charged_late' && call.partial) {
+        throw new CreditsError(`model call ${callId} was settled automatically from the usage its billing proxy saw before it stopped (${call.costUsdMicros} millionths of a dollar${call.topupCostUsdMicros ? `, and the rest, ${call.topupCostUsdMicros}, when the proxy came back` : ''}); a correction is a refund or a charge of its own, not a second settlement`, 'already_settled');
+      }
       throw new CreditsError(`model call ${callId} is already settled (${call.outcome})`, 'already_settled');
     }
     let entryId: number | null = null;

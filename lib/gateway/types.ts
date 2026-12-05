@@ -23,6 +23,15 @@ export interface ReportedUsage {
   speed?: 'fast';
 }
 
+/**
+ * The usage a streamed reply has reported SO FAR (the input side from `message_start`, the cumulative output count from
+ * the latest `message_delta`), recorded on the open call while the reply streams so that a call whose proxy dies can
+ * be settled from it (lib/credits settleOpenModelCalls). `unpricedReason`: the reading was a floor (./usage.ts).
+ */
+export interface SeenUsage extends ReportedUsage {
+  unpricedReason?: string;
+}
+
 /** A call's settlement, once its reply has been read and its usage measured. All amounts in millionths of a dollar. */
 export type CloseCall =
   /** The usage was priced exactly. */
@@ -58,7 +67,13 @@ export interface Charger {
    * Recorded BEFORE the request is forwarded. `runId` is the run credential's run. `kind` is present only when the run
    * credential was issued with one (absent: `model`).
    */
-  openCall(call: { callId: string; creatorId: string; projectId: string; runId: string; model: string; kind?: CallKind }): Promise<void>;
+  openCall(call: { callId: string; creatorId: string; projectId: string; runId: string; model: string; kind?: CallKind; instance?: string }): Promise<void>;
+  /**
+   * Optional: records on the OPEN call the usage the reply has reported so far, and the provider's request id. Called
+   * while the reply streams (never awaited by the stream), at most one at a time per call; a call already settled is
+   * left as it is. `instance` on openCall names the proxy holding the call (absent: no instance was given).
+   */
+  recordUsage?(seen: { callId: string; providerRequestId: string | null; usage: SeenUsage }): Promise<void>;
   /**
    * Records the call's measured cost and deducts it (a floor when `confirmed` is false, then also raised to the
    * team). Retried by the gateway when it throws, so it must be idempotent for the same call and figures.
@@ -182,7 +197,7 @@ export interface GatewayOptions {
   providerStreamStallMs?: number;
   /**
    * Chaos finding 5: a reply whose headers took longer than this is counted as slow in providerHealth(). Default
-   * 20,000 ms (a PLACEHOLDER).
+   * 5,000 ms (a PLACEHOLDER; for a streamed reply the headers come with message_start: the time to first token).
    */
   providerSlowMs?: number;
   /**
@@ -242,6 +257,20 @@ export interface GatewayOptions {
    * keep it out of the spill file's directory.
    */
   spillKey?: string;
+  /**
+   * This proxy's instance, as its program's heartbeat names it (lib/ops startHeartbeat): written on each call's record
+   * when it is opened, so that a call left open by a proxy that is gone can be told from one a live proxy still holds
+   * (lib/credits settleOpenModelCalls). Absent: calls carry no instance and are never settled automatically.
+   */
+  instance?: string;
+  /**
+   * The usage a streamed reply has reported so far is recorded on the open call (Charger.recordUsage): the input side
+   * as soon as `message_start` passes, then the output count when it has grown and either usageRecordEveryMs has passed
+   * since the last write or it grew by usageRecordEveryTokens. Defaults 5,000 ms and 1,000 tokens: PLACEHOLDERS (set
+   * from the deployed database's load). One write in flight per call; the stream never waits for it.
+   */
+  usageRecordEveryMs?: number;
+  usageRecordEveryTokens?: number;
 }
 
 /** Something the gateway raises to the team beyond a single call (lib/credits writes it as an alerts row). */

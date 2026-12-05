@@ -10,7 +10,7 @@
 //   - lib/projects' ProjectWorker loop (every creator's projects). A creator's stop (lib/projects' requestStop, from the
 //     web app) is seen by the worker itself (it polls the running turn's stop request); a remake of an earlier version
 //     (requestRemake) is rendered by the same render tool the agent uses (ProjectWorkerOptions.renderer).
-//   - the screening service the web app calls (POST /screen on 127.0.0.1:SCREENING_PORT, bearer SCREENING_SECRET):
+//   - the screening service the web app calls (POST /screen on SCREENING_HOST:SCREENING_PORT, 127.0.0.1 by default, bearer SCREENING_SECRET):
 //     lib/screening's GatewayScreener through this process's gateway, so only this process holds the model key.
 //   - the sweep that carries a project paused for credits on by itself once credits arrive (REQ-PROD-63, 77): a
 //     project paused, whose creator received credits (a grant, a purchase or a refund) after the pause and whose
@@ -36,7 +36,7 @@
 // service_role); the store, the same as the web app's (lib/projects' projectStoreFromEnv): PROJECT_STORE=local with
 // PROJECT_STORE_DIR (or PROJECT_STORE_DIR alone), or PROJECT_STORE=supabase with SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY
 // and PROJECT_STORE_BUCKET;
-// WORKER_DATA_DIR (workspaces, scratch, the gateway's spill file; default tmp/worker); SCREENING_PORT (default 4790);
+// WORKER_DATA_DIR (workspaces, scratch, the gateway's spill file; default tmp/worker); SCREENING_PORT (default 4790); SCREENING_HOST (default 127.0.0.1; see readScreeningListener);
 // SCREENING_SECRET (32+ characters, the same as the web app's); lib/runner's (AGENT_MODEL, LOW_CREDITS_THRESHOLD,
 // AGENT_*), lib/screening's (SCREEN_MODEL), lib/credits' and lib/projects' settings; for a real run also
 // ANTHROPIC_API_KEY, ELEVENLABS_API_KEY, AGENT_MAX_OUTPUT_TOKENS and lib/voice's VOICE_*; WORKER_RENDERER (standin,
@@ -45,14 +45,14 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { timingSafeEqual } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import type pg from 'pg';
 import { balance, CreditsCharger } from '../../lib/credits';
 import { servicePool, SERVICE_ROLE, waitForDatabase } from '../../lib/db';
 import { commandSessionsFromEnv } from '../../lib/commands';
 import { createGateway } from '../../lib/gateway';
-import { startHeartbeat } from '../../lib/ops';
+import { alertingProblemReporter, startHeartbeat } from '../../lib/ops';
 import {
   FfmpegMedia, mayPass, PostgresSessionRecordStore, ProjectWorker, projectStoreFromEnv, ScreeningUnavailable, sendInput,
   type ProjectStore, type Screener,
@@ -127,24 +127,110 @@ export async function resumeFundedProjects(pool: pg.Pool, store: ProjectStore, e
 // The screening service for the web app
 // ---------------------------------------------------------------------------------------------------
 
-/** What GET /health on the screening port answers: ok, or not ok with the state (no detail beyond it). */
+/** The worker's state; GET /health on the screening port answers only ok (ready) or not ok (any other state). */
 export interface WorkerHealth { state: 'waiting_for_database' | 'starting' | 'ready' | 'database_failing' | 'stopping' }
 
-export function screeningServer(screener: Screener, secret: string, scratch: string, health?: WorkerHealth): http.Server {
-  const want = Buffer.from(`Bearer ${secret}`);
-  return http.createServer((req, res) => {
-    const answer = (status: number, body: unknown) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
-    // The worker's own health, for a supervisor or an outside monitor: unauthenticated, nothing but ok and the state.
-    if (health && req.method === 'GET' && req.url === '/health') { req.resume(); return answer(health.state === 'ready' ? 200 : 503, { ok: health.state === 'ready', state: health.state }); }
-    const got = Buffer.from(String(req.headers.authorization ?? ''));
-    if (req.method !== 'POST' || req.url !== '/screen' || got.length !== want.length || !timingSafeEqual(got, want)) { req.resume(); return answer(403, { error: 'refused' }); }
-    // Not ready (starting, stopping, or its database away): 503, so the web app tries another worker's service.
-    if (health && health.state !== 'ready') { req.resume(); return answer(503, { error: 'not ready' }); }
+/**
+ * The screening listener's settings. It may face the internet (the web app on Vercel calls a public address, through
+ * TLS in front of it), so everything is bounded. Every default a PLACEHOLDER:
+ *   SCREENING_HOST (127.0.0.1): the listener's bind address; 0.0.0.0 or :: to take requests from outside (::1 allowed).
+ *     It applies ONLY to this listener: the billing proxy always listens on 127.0.0.1.
+ *   SCREENING_MAX_BODY_BYTES (64 MiB): the largest request body. One creator message: at most 8,000 characters of text
+ *     and its reference pictures (REFERENCE_MAX_COUNT, 10 by default, each already reduced to REFERENCE_MAX_PIXELS),
+ *     sent base64 (4/3 of their bytes) in JSON: ten pictures of up to about 4.5 MB each, plus overhead.
+ *   SCREENING_RATE_PER_SOURCE_PER_MINUTE (120): requests from one source address in a minute (every request counts);
+ *   SCREENING_RATE_PER_MINUTE (600): authenticated screening requests in all in a minute. Past either: 429.
+ *   SCREENING_HEADERS_TIMEOUT_MS (10000), SCREENING_REQUEST_TIMEOUT_MS (120000): the time a client has to send its
+ *     headers, and its whole request (64 MiB at about 0.5 MiB/s); past either the connection is cut.
+ */
+export interface ScreeningListener {
+  host: string;
+  maxBodyBytes: number;
+  perSourcePerMinute: number;
+  perMinute: number;
+  headersTimeoutMs: number;
+  requestTimeoutMs: number;
+}
+
+export function readScreeningListener(env: Record<string, string | undefined>): ScreeningListener {
+  const host = env.SCREENING_HOST === undefined || env.SCREENING_HOST.trim() === '' ? '127.0.0.1' : env.SCREENING_HOST;
+  if (!['127.0.0.1', '::1', '0.0.0.0', '::'].includes(host)) throw new Error('SCREENING_HOST must be 127.0.0.1 (the default), ::1, 0.0.0.0 or ::');
+  const whole = (name: string, d: number, min: number, max: number) => {
+    const raw = env[name]?.trim();
+    if (!raw) return d;
+    const n = Number(raw);
+    if (!/^\d+$/.test(raw) || !Number.isSafeInteger(n) || n < min || n > max) throw new Error(`${name} must be a whole number from ${min} to ${max}`);
+    return n;
+  };
+  return {
+    host,
+    maxBodyBytes: whole('SCREENING_MAX_BODY_BYTES', 64 * 1024 * 1024, 1024, 1024 * 1024 * 1024),
+    perSourcePerMinute: whole('SCREENING_RATE_PER_SOURCE_PER_MINUTE', 120, 1, 1_000_000),
+    perMinute: whole('SCREENING_RATE_PER_MINUTE', 600, 1, 10_000_000),
+    headersTimeoutMs: whole('SCREENING_HEADERS_TIMEOUT_MS', 10_000, 1000, 600_000),
+    requestTimeoutMs: whole('SCREENING_REQUEST_TIMEOUT_MS', 120_000, 1000, 3_600_000),
+  };
+}
+
+/** Requests counted per fixed minute: per key, and in all. Old keys are dropped as minutes pass (bounded memory). */
+class MinuteCounter {
+  private minute = -1;
+  private counts = new Map<string, number>();
+  constructor(private readonly max: number) {}
+  /** Counts one for `key`; false when it is over the limit this minute. */
+  take(key: string, now = Date.now()): boolean {
+    const m = Math.floor(now / 60_000);
+    if (m !== this.minute) { this.minute = m; this.counts.clear(); }
+    const n = (this.counts.get(key) ?? 0) + 1;
+    this.counts.set(key, n);
+    return n <= this.max;
+  }
+}
+
+/**
+ * The screening service for the web app: POST /screen (bearer SCREENING_SECRET) and GET /health (ok or not ok, no
+ * detail); every other path 404. In this order, nothing of the body read before the last step: the path; the source's
+ * rate (every request); /health answered; the bearer, compared in constant time (401, the body never read, the
+ * connection closed); the global rate (authenticated requests); ready, else 503 (the web app tries another worker); the
+ * declared length (413 before reading); the body read up to the bound (413 as soon as it passes). Nothing of a
+ * request's content is logged: an error is logged by its kind only.
+ */
+export function screeningServer(screener: Screener, secret: string, scratch: string, health?: WorkerHealth, o: { limits?: ScreeningListener; log?: (e: Record<string, unknown>) => void } = {}): http.Server {
+  const want = createHash('sha256').update(`Bearer ${secret}`).digest();
+  const limits = o.limits ?? readScreeningListener({});
+  const write = o.log ?? log;
+  const perSource = new MinuteCounter(limits.perSourcePerMinute);
+  const global = new MinuteCounter(limits.perMinute);
+  // The time limits are given at creation: Node checks them on a timer started then (every second here).
+  const server = http.createServer({ headersTimeout: limits.headersTimeoutMs, requestTimeout: limits.requestTimeoutMs, connectionsCheckingInterval: 1000 }, (req, res) => {
+    const answer = (status: number, body: unknown, close = false) => {
+      res.writeHead(status, { 'content-type': 'application/json', ...(close ? { connection: 'close' } : {}) });
+      res.end(JSON.stringify(body));
+    };
+    // Refused before the body is read: the socket is closed after the answer, so nothing more is taken from it.
+    const refuse = (status: number, error: string) => { res.once('finish', () => { if (!req.complete) req.socket.destroy(); }); answer(status, { error }, true); };
+    const route = req.method === 'GET' && req.url === '/health' ? 'health' : req.method === 'POST' && req.url === '/screen' ? 'screen' : null;
+    if (!route) return refuse(404, 'not found');
+    if (!perSource.take(req.socket.remoteAddress ?? 'unknown')) return refuse(429, 'too many requests');
+    if (route === 'health') { const ok = !health || health.state === 'ready'; res.once('finish', () => { if (!req.complete) req.socket.destroy(); }); return answer(ok ? 200 : 503, { ok }, true); }
+    // The bearer: hashed to one length and compared in constant time, so neither its length nor its bytes leak by timing.
+    const got = createHash('sha256').update(String(req.headers.authorization ?? '')).digest();
+    if (!timingSafeEqual(got, want)) return refuse(401, 'unauthorized');
+    if (!global.take('all')) return refuse(429, 'too many requests');
+    if (health && health.state !== 'ready') return refuse(503, 'not ready');
+    const declared = req.headers['content-length'] === undefined ? null : Number(req.headers['content-length']);
+    if (declared !== null && (!Number.isSafeInteger(declared) || declared > limits.maxBodyBytes)) return refuse(413, 'too large');
     const chunks: Buffer[] = [];
     let size = 0;
-    req.on('data', (c: Buffer) => { size += c.length; if (size <= 80 * 1024 * 1024) chunks.push(c); });
+    let over = false;
+    req.on('data', (c: Buffer) => {
+      if (over) return;
+      size += c.length;
+      if (size > limits.maxBodyBytes) { over = true; chunks.length = 0; return refuse(413, 'too large'); }
+      chunks.push(c);
+    });
     req.on('end', async () => {
-      if (size > 80 * 1024 * 1024) return answer(413, { error: 'too large' });
+      if (over) return;
       let dir: string | null = null;
       try {
         const b = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { projectId: string; creatorId: string; inputId: string; texts: string[]; images: { id: string; ext: string; base64: string }[] };
@@ -159,13 +245,15 @@ export function screeningServer(screener: Screener, secret: string, scratch: str
         answer(200, v);
       } catch (e) {
         if (e instanceof ScreeningUnavailable) return answer(200, { unavailable: e.code });
-        log({ event: 'screening.failed', error: String((e as Error)?.message ?? e).slice(0, 300) });
+        // Only the error's kind: its message may quote the request (a JSON parser's does) or the model's words.
+        write({ event: 'screening.failed', error: e instanceof SyntaxError ? 'the request body is not JSON' : (e as Error)?.name ?? 'error' });
         answer(200, { unavailable: 'failed' });
       } finally {
         if (dir) fs.rmSync(dir, { recursive: true, force: true });
       }
     });
   });
+  return server;
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -221,7 +309,8 @@ async function main(): Promise<void> {
   let diskSweepEvery: number;
   try { diskSweepEvery = diskSweepEveryMs(process.env); } catch (e) { process.stderr.write(`refusing to start: ${(e as Error).message}\n`); process.exit(2); }
   let modelTimeouts: ReturnType<typeof readModelTimeouts>;
-  try { modelTimeouts = readModelTimeouts(process.env); modelUpstreamUrl(process.env); } catch (e) { process.stderr.write(`refusing to start: ${(e as Error).message}\n`); process.exit(2); }
+  let usageRecording: ReturnType<typeof readUsageRecording>;
+  try { modelTimeouts = readModelTimeouts(process.env); usageRecording = readUsageRecording(process.env); modelUpstreamUrl(process.env); } catch (e) { process.stderr.write(`refusing to start: ${(e as Error).message}\n`); process.exit(2); }
   const graceRaw = process.env.WORKER_STOP_GRACE_MS?.trim();
   const stopGraceMs = graceRaw ? Number(graceRaw) : 20_000;
   if (!Number.isSafeInteger(stopGraceMs) || stopGraceMs < 0 || stopGraceMs > 3_600_000) { process.stderr.write('refusing to start: WORKER_STOP_GRACE_MS must be a whole number of milliseconds from 0 to 3600000\n'); process.exit(2); }
@@ -235,9 +324,12 @@ async function main(): Promise<void> {
   // is answered "unavailable" (the web app records the send as failed, nothing charged; the creator may send again).
   let realScreener: Screener | null = null;
   const deferredScreener: Screener = { screen: async (r) => { if (!realScreener) throw new ScreeningUnavailable('the worker is starting'); return realScreener.screen(r); } };
-  const server = screeningServer(deferredScreener, secret, path.join(dataDir, 'scratch'), health);
+  // SCREENING_HOST may open this listener (and only this one) to other machines; the billing proxy stays on 127.0.0.1.
+  let screeningListener: ScreeningListener;
+  try { screeningListener = readScreeningListener(process.env); } catch (e) { process.stderr.write(`refusing to start: ${(e as Error).message}\n`); process.exit(2); }
+  const server = screeningServer(deferredScreener, secret, path.join(dataDir, 'scratch'), health, { limits: screeningListener });
   const port = Number(process.env.SCREENING_PORT ?? 4790);
-  await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', () => resolve()); });
+  await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(port, screeningListener.host, () => resolve()); });
 
   // lib/db's pool: every statement as service_role in its own transaction (`set local role`), nothing set for the session.
   // A connection that fails, idle or in use, is logged and never ends the process (lib/db's guardPool; chaos finding 1).
@@ -273,6 +365,8 @@ async function main(): Promise<void> {
     providerKey = 'dry-run-placeholder-not-a-key';
     closeUpstream = () => m.upstream.close();
   }
+  // This process's heartbeat instance, also the billing proxy's name on every call it opens.
+  const heartbeatInstance = `${os.hostname().replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 64)}/${process.pid}/${randomUUID().slice(0, 8)}`;
   const gw = createGateway({
     upstreamBaseUrl: upstreamUrl, providerApiKey: providerKey, charger: new CreditsCharger(pool, { env }),
     log: (e) => log({ src: 'gateway', ...e }),
@@ -281,6 +375,10 @@ async function main(): Promise<void> {
     closeGraceMs: proxyGraceMs,
     // Chaos finding 3: a hung provider is given up on in a time that fits a request to a model (readModelTimeouts).
     ...modelTimeouts,
+    // REQ-PROD-58: each call names this proxy (the heartbeat's instance) and carries the usage seen so far, so a call left
+    // open by this process's death is settled from it by the scheduler (lib/credits settleOpenModelCalls).
+    instance: heartbeatInstance,
+    ...usageRecording,
   });
   providerKey = '';
   await gw.replaySpill();
@@ -293,7 +391,8 @@ async function main(): Promise<void> {
   const sessions = new PostgresSessionRecordStore(pool, { log: (e) => log({ src: 'record', ...e }), onAlertFailed: (d) => log({ event: 'session.alert_failed', ...d }) });
   const runner = createSdkRunner({
     gateway: gw, sessions,
-    tools: { renderer: tools.renderer, voice: tools.voice, viewer: tools.viewer, balanceOf: (c) => balance(pool, c, { env }) },
+    // REQ-PROD-81: the agent's report_problem tool and its instructions paragraph; each report is an alert of its own kind.
+    tools: { renderer: tools.renderer, voice: tools.voice, viewer: tools.viewer, balanceOf: (c) => balance(pool, c, { env }), reporter: alertingProblemReporter(pool) },
     settings: env, scratchDir: path.join(dataDir, 'scratch'),
     baseEnv: { PATH: process.env.PATH, LANG: 'C.UTF-8' },
     log: (e) => log({ src: 'runner', ...(e as unknown as Record<string, unknown>) }),
@@ -318,7 +417,7 @@ async function main(): Promise<void> {
   // last minute; lib/ops' watch_programs turns a missing, dead or failing worker into alerts. A heartbeat that cannot be
   // written makes GET /health not ok until one is written again.
   const beat = startHeartbeat(pool, {
-    program: 'worker',
+    program: 'worker', instance: heartbeatInstance,
     doing: () => ({ turns: worker.turnsRunning, model: gw.providerHealth(60_000) }),
     log: (e) => {
       log({ event: e.event, error: e.error });
@@ -391,7 +490,11 @@ export function modelUpstreamUrl(env: Record<string, string | undefined>): strin
  *     model's work, so a minute without them is a hung provider, not a long answer);
  *   MODEL_STREAM_STALL_MS (120000): silence inside a streamed reply (the stream carries ping events through pauses);
  *   MODEL_STALL_TIMEOUT_MS (600000): silence of a NON-streamed reply, which sends nothing until it is complete;
- *   MODEL_SLOW_MS (20000): headers later than this count as slow in the provider's health (lib/ops' alerts).
+ *   MODEL_SLOW_MS (5000): headers later than this count as slow in the provider's health (lib/ops' alerts). For a streamed
+ *     reply the headers come with `message_start`, before the first token: this is the time to first token, which for an
+ *     interactive agent is slow at a few seconds (20 s, the first placeholder, let a provider taking 6 s before every
+ *     reply go untold: the chaos scenario model-slow). An alert needs PROVIDER_SLOW_PERCENT of at least
+ *     PROVIDER_ALERT_MIN_REQUESTS requests, so one long uncached prompt does not raise it.
  * The Agent SDK's own limit on a request (Claude Code's, 10 minutes by default as far as this repository knows: not in
  * docs/evidence) is longer, so the proxy's limits decide; past one, the call is cut (502), abandoned and charged nothing
  * (the provider sent no reply), raised (model_call_abandoned), and the SDK tries the request again.
@@ -408,8 +511,25 @@ export function readModelTimeouts(env: Record<string, string | undefined>): { pr
     providerFirstByteMs: read('MODEL_FIRST_BYTE_TIMEOUT_MS', 60_000),
     providerStreamStallMs: read('MODEL_STREAM_STALL_MS', 120_000),
     providerStallMs: read('MODEL_STALL_TIMEOUT_MS', 600_000),
-    providerSlowMs: read('MODEL_SLOW_MS', 20_000),
+    providerSlowMs: read('MODEL_SLOW_MS', 5_000),
   };
+}
+
+/**
+ * REQ-PROD-58: how often the billing proxy writes on an open call the usage its streamed reply has reported so far
+ * (lib/gateway usageRecordEveryMs / usageRecordEveryTokens; lib/credits settleOpenModelCalls charges a call whose worker
+ * died from it). PLACEHOLDERS: MODEL_USAGE_RECORD_SECONDS 5 (1 to 300), MODEL_USAGE_RECORD_TOKENS 1000 (1 to 1,000,000).
+ * The input side is written at once whatever they say; between writes the output tokens are what a death loses.
+ */
+export function readUsageRecording(env: Record<string, string | undefined>): { usageRecordEveryMs: number; usageRecordEveryTokens: number } {
+  const read = (name: string, d: number, max: number) => {
+    const raw = env[name]?.trim();
+    if (!raw) return d;
+    const n = Number(raw);
+    if (!/^\d+$/.test(raw) || n < 1 || n > max) throw new Error(`${name} must be a whole number from 1 to ${max}`);
+    return n;
+  };
+  return { usageRecordEveryMs: read('MODEL_USAGE_RECORD_SECONDS', 5, 300) * 1000, usageRecordEveryTokens: read('MODEL_USAGE_RECORD_TOKENS', 1000, 1_000_000) };
 }
 
 /** The shutdown's last step for the billing proxy: calls in flight finish and are charged within `graceMs`. */
