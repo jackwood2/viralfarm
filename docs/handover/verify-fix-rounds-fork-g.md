@@ -1,6 +1,6 @@
 # Handover: fork G (lib/gateway, fe411a6) of the fix-rounds Verifier pass
 
-IN PROGRESS.
+DONE (2026-12-05). Report handed back to the parent.
 
 Scope: lib/gateway's request-body budgets, credential check before the body, worker-thread body check, stall
 timer, spill keyed checksum; re-judging gateway tests. Parent: docs/handover/verify-fix-rounds.md.
@@ -35,9 +35,16 @@ timer, spill keyed checksum; re-judging gateway tests. Parent: docs/handover/ver
   .replaying-* (the stranding itself was in the fourth report).
 - RISK: spill path followed through a symlink; mode of the target set 600.
 
-## Remaining
-- ~25 mutants on copies under tmp/fr5-gw/ (server.ts body/spill parts, body-check.mjs, body-pool.ts).
-- Final report to parent.
+## Mutation (tmp/fr5-gw/mut, copies; 44 mutants of server.ts body/spill parts, body-check.mjs, body-pool.ts)
+- Caught: 32 of 43 at first; S9 (waiter kept after client leaves) and B7 (only ten tools projected) then killed by
+  a tightened waiter check and a new test (server tool at tools[11], [5000], [9999], main thread and worker).
+- Survivors: P3 failed worker's slot kept, P5 no heap limit, P6 check error passes, S19 worker failure forwards
+  unchecked (the worker-failure path has NO test in the suite; shown working only on the copy); P4 no bound on
+  workers (caught only by the load tests, skipped per mutant); S12/S13 defaults 30 s / 120 s untested; P1 (pooled
+  slice copy: equivalent, bodies >= 1 MiB are never pooled slices); B10 (projection keeps values: same verdict,
+  only the size sent back differs); S23 (creatorId outside the mac: harmless, money keyed by callId).
+- Copy baseline: 3 tests not passing only in the copy (req-prod-58 run-scheduler, two req-tech-71 SDK/runner)
+  because tools/ and other folders are not copied; they pass in the tree.
 
 ## Files changed
 - docs/handover/verify-fix-rounds-fork-g.md

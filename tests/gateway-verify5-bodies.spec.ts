@@ -89,7 +89,7 @@ describe('gateway fix-rounds: a request the gateway refuses from its headers has
     sock.on('data', (d) => { if (!status) status = d.toString('latin1').split('\r\n')[0]; });
     sock.on('close', () => { closed = true; });
     sock.on('error', () => { closed = true; });
-    sock.write(['POST ' + headerLines[0] + ' HTTP/1.1', 'Host: 127.0.0.1', 'content-type: application/json', `content-length: ${256 * MiB}`, ...headerLines.slice(1), '', ''].join('\r\n'));
+    sock.write([(headerLines[0].includes(' ') ? headerLines[0] : 'POST ' + headerLines[0]) + ' HTTP/1.1', 'Host: 127.0.0.1', 'content-type: application/json', `content-length: ${256 * MiB}`, ...headerLines.slice(1), '', ''].join('\r\n'));
     const chunk = Buffer.alloc(MiB, 0x61);
     const end = Date.now() + seconds * 1000;
     let written = 0;
@@ -110,6 +110,7 @@ describe('gateway fix-rounds: a request the gateway refuses from its headers has
         none: ['/v1/messages'],
         wrong: ['/v1/messages', 'x-api-key: vfr_not_a_credential_000000000000000'],
         path: ['/v1/models', `x-api-key: ${t}`],
+        method: ['PUT /v1/messages', `x-api-key: ${t}`],
       };
       const out: Record<string, { accepted: number; closed: boolean; status: string }> = {};
       for (const [k, h] of Object.entries(cases)) out[k] = await pushBody(port, h, 3);
@@ -194,7 +195,8 @@ describe('gateway fix-rounds: the budgets on bodies being received (G4-1 as fixe
       const waiter = post(url, tok('alice'), Buffer.alloc(512 * 1024, 0x20), { send: 0 });
       expect(await until(() => g.stats().bodiesWaiting === 1, 2_000)).toBe(true);
       waiter.req.destroy();
-      expect(await until(() => g.stats().bodiesWaiting === 0, 2_000)).toBe(true);
+      // gone when the client leaves, not only at requestBodyWaitMs (800 ms here)
+      expect(await until(() => g.stats().bodiesWaiting === 0, 300)).toBe(true);
       for (const h of holders) h.req.destroy();
       expect(await until(() => g.stats().requestBodyBytes === 0, 3_000)).toBe(true);
       expect(up.requests.length).toBe(before);
@@ -230,6 +232,31 @@ describe('gateway fix-rounds: what is checked is what is forwarded (G4-2 as fixe
       }
       // the bodies of at least 1 MiB on /v1/messages (count_tokens is not checked)
       expect(g.stats().bodiesCheckedOffThread).toBe(cases.filter((c) => !c.path && c.b.length >= MiB).length);
+    } finally {
+      await g.close();
+    }
+  }, 60_000);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+describe('gateway fix-rounds: the check on what a worker thread sends back (projectForCheck)', () => {
+  it('a server tool with no price at index 11, 5,000 and 9,999 of `tools` (the last one checked) is refused 400 on the main thread and in a worker thread alike; 10,001 tools are refused; nothing forwarded', async () => {
+    const { g, url, tok } = await gateway({ offThreadBodyBytes: MiB });
+    try {
+      const before = up.requests.length;
+      const tools = (n: number, at: number) => Array.from({ length: n }, (_, i) => (i === at ? { type: 'code_execution_20250825', name: 'code_execution' } : { name: `t${i}`, input_schema: { type: 'object' } }));
+      const cases: [number, number][] = [[12, 11], [5_001, 5_000], [10_000, 9_999]];
+      for (const [n, at] of cases) {
+        for (const pad of [0, MiB]) {
+          const b = Buffer.from(JSON.stringify({ model: MODEL, max_tokens: 5, tools: tools(n, at), messages: [{ role: 'user', content: 'x'.repeat(pad) }] }));
+          const r = await post(url, tok('alice'), b).done;
+          expect([n, at, pad, r.status, JSON.parse(r.text).error?.message], r.text).toEqual([n, at, pad, 400, expect.stringContaining(`tools[${at}]`)]);
+        }
+      }
+      const many = Buffer.from(JSON.stringify({ model: MODEL, max_tokens: 5, tools: tools(10_001, -1), messages: [{ role: 'user', content: 'x' }] }));
+      expect((await post(url, tok('alice'), many).done).status).toBe(400);
+      expect(up.requests.length).toBe(before);
+      expect(g.stats().bodiesCheckedOffThread).toBeGreaterThanOrEqual(cases.length);
     } finally {
       await g.close();
     }

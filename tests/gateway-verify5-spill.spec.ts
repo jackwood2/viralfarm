@@ -97,7 +97,7 @@ describe('gateway fix-rounds: the spill file\'s keyed checksum', () => {
     expect((await outcomes(a.creatorId)).map((o) => o[1]).sort()).toEqual(['charged', 'open']);
   });
 
-  it('a cost raised, a creator swapped, a call id swapped between two signed lines, or a mac moved to another line: each rejected, nothing deducted for it; fields reordered or the line re-serialised with other spacing still hold (the checksum is over the values, not the bytes)', async () => {
+  it('a cost raised, a call id swapped between two signed lines, or a mac moved to another line: each rejected, nothing deducted for it; fields reordered or the line re-serialised with other spacing still hold (the checksum is over the values, not the bytes)', async () => {
     const a = await spilled(3, SPILL_KEY);
     const [l0, l1, l2] = a.lines.map((l) => JSON.parse(l));
     const raised = { ...l0, close: { ...l0.close, costUsdMicros: 1 } };
