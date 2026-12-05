@@ -5,7 +5,8 @@
 #   fly deploy --config deploy/fly/worker.fly.toml      (the dockerfile path is in the toml)
 # The build context is cut down by deploy/fly/Dockerfile.dockerignore, and only the folders listed below are copied in:
 # no .env, no web/, no tests/, no docs/. No setting and no key is baked into the image: every one is a Fly secret
-# (deploy/fly/README.md). The database certificate is mounted from a secret at start ([[files]] in each toml).
+# (deploy/fly/README.md). The database certificate is public and is put in the image (Orchestrator session's answer,
+# 2026-12-05): copied to deploy/fly/certs/supabase-ca.crt before the build, git-ignored there.
 
 FROM node:22-bookworm-slim
 
@@ -30,6 +31,7 @@ COPY lib ./lib
 COPY tools ./tools
 COPY engine ./engine
 COPY worker ./worker
+COPY deploy/fly/certs/supabase-ca.crt /app/certs/supabase-ca.crt
 
 # Run as the image's unprivileged user. Its data folder (workspaces, scratch, the billing proxy's spill file) is on the
 # machine's own disk: it is lost when the machine is replaced, which the worker is built to survive

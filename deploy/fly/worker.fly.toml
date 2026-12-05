@@ -14,7 +14,7 @@ kill_timeout = 60
   ignorefile = "Dockerfile.dockerignore"
 
 # One worker per machine, so each has its own WORKER_DATA_DIR ("run one worker per WORKER_DATA_DIR").
-# Two machines: `fly scale count worker=2` (deploy.sh does it).
+# One machine until real mode, two from the day real mode starts (Orchestrator session's answer 9): deploy.sh.
 # --dry until Yesh confirms real mode against the shared database (Yesh, 2026-12-05): a scripted model, stand-in voice
 # and renderer, spends nothing. To go real, drop --dry here and redeploy.
 [processes]
@@ -32,18 +32,30 @@ kill_timeout = 60
   memory = "2gb"
   processes = ["worker"]
 
-# The database's certificate, from a secret (base64 of the file), written where DATABASE_CA_FILE points.
-[[files]]
-  guest_path = "/app/certs/supabase-ca.crt"
-  secret_name = "DATABASE_CA_PEM_B64"
-  processes = ["worker"]
-
 # Settings that are not secret. Everything secret is a Fly secret (README).
 [env]
   JOB_HOST = "modal"              # job containers run on Modal, so the worker needs no Docker
   PROJECT_STORE = "supabase"      # each machine's disk is its own: the project files must be in Supabase's storage
+  PROJECT_STORE_BUCKET = "project-files"
   WORKER_MAX_TURNS = "4"
+  AGENT_MODEL = "claude-sonnet-5-5"   # the model Yesh approved for real videos; in --dry any value passes
+  SCREEN_MODEL = "claude-haiku-5-5"
+  SCREENING_HOST = "0.0.0.0"      # the screening listener only; the billing proxy stays on 127.0.0.1 whatever is set
+  SCREENING_PORT = "4790"
 
-# No [http_service] and no [[services]]: Fly gives the machines no public address. Nothing of the worker is reachable
-# from the internet: not its billing proxy (127.0.0.1, a random port), not its screening service (127.0.0.1:4790).
-# The web app on Vercel therefore cannot reach /screen yet: see "Requests" in docs/COORDINATION.md.
+# The screening service, for the web app on Vercel (SCREENING_URL=https://viralfarm-worker.fly.dev): port 443 only, TLS
+# by Fly, forwarded to SCREENING_PORT. No port 80, nothing else exposed. Every /screen request needs the bearer
+# SCREENING_SECRET. The billing proxy is never exposed (127.0.0.1, its own port).
+# UNTESTED until SCREENING_HOST is on the shared branch (the Orchestrator session's next push): before it, the worker
+# listens on 127.0.0.1 only and Fly's proxy reaches nothing.
+[[services]]
+  internal_port = 4790
+  protocol = "tcp"
+  processes = ["worker"]
+  auto_stop_machines = "off"      # a worker takes work from the queue, not from requests: never stopped for idleness
+  auto_start_machines = false
+  min_machines_running = 1
+
+  [[services.ports]]
+    port = 443
+    handlers = ["tls", "http"]

@@ -1,0 +1,2 @@
+# The database certificate is copied here before a build (README.md, "Steps"); it belongs to the deployment, not the repository.
+certs/

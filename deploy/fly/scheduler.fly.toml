@@ -27,13 +27,12 @@ kill_timeout = 40
   memory = "512mb"
   processes = ["scheduler"]
 
-[[files]]
-  guest_path = "/app/certs/supabase-ca.crt"
-  secret_name = "DATABASE_CA_PEM_B64"
-  processes = ["scheduler"]
-
 [env]
   PROJECT_STORE = "supabase"      # the project files' sweeps run only where the store is named
+  PROJECT_STORE_BUCKET = "project-files"
+  # web left out: on Vercel it runs as short-lived functions; an outside monitor watches /api/health instead.
+  # worker:2 from the day real mode starts.
+  EXPECTED_PROGRAMS = "worker:1,scheduler:1"
 
 # No public address, as for the worker. The scheduler's own health is seen from outside only through the web app's
 # /api/health/system (tools/ops/README.md, "What only an outside monitor can see").

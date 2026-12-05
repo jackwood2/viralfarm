@@ -8,6 +8,7 @@
 !tools
 !engine
 !worker
+!deploy/fly/certs/supabase-ca.crt
 **/node_modules
 **/*.partial.mp4
 **/.env*
