@@ -301,7 +301,17 @@ export async function currentStep(db: Db | pg.Pool, input: { projectId: string; 
   );
   for (const r of rows) {
     const name = lastToolName(r.entry);
-    if (name) return STEP_LABELS[name] ?? STEP_WORKING;
+    if (name !== null) return stepLabel(name);
   }
   return STEP_STARTING;
+}
+
+/**
+ * The fixed label for a tool's name: one of STEP_LABELS' own entries, else STEP_WORKING. Never a value inherited from
+ * Object.prototype (a tool named `__proto__`, `constructor` or `toString` would otherwise read as an object or a function).
+ */
+function stepLabel(name: string): string {
+  if (!Object.prototype.hasOwnProperty.call(STEP_LABELS, name)) return STEP_WORKING;
+  const label = STEP_LABELS[name];
+  return typeof label === 'string' ? label : STEP_WORKING;
 }

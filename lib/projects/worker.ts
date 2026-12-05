@@ -780,7 +780,8 @@ export class ProjectWorker {
   /**
    * At the stop: a last save, the video (if any) stored in place of the previous one, the outcome recorded.
    * `remakeOf` (REQ-PROD-69, a remake turn): no save (the workspace holds that earlier version: no new version is made of
-   * it), the video recorded under that version, and the kept undelivered final left alone (it is the latest film's).
+   * it), the video recorded under that version, and the kept undelivered final left alone (it is the latest film's),
+   * unless it is `reusedFinal`, the final the remake delivered.
    */
   private async finish(
     c: Claim,
@@ -790,7 +791,7 @@ export class ProjectWorker {
     outcome: RecordedOutcome,
     isLost: () => boolean,
     made: Provenance,
-    opts: { remakeOf?: number; renderRequest?: RenderArgs | null } = {},
+    opts: { remakeOf?: number; renderRequest?: RenderArgs | null; reusedFinal?: string | null } = {},
   ): Promise<RecordedOutcome['kind'] | 'lease_lost'> {
     const remake = opts.remakeOf !== undefined;
     try {
@@ -842,11 +843,16 @@ export class ProjectWorker {
             [fileId, c.projectId, videoKey, video.sha256, video.bytes, version, c.turnId, jsonOrNull(opts.renderRequest ?? made.renders.get(video.sha256))],
           );
           // P1: delivered, the kept final is no longer needed (REQ-PROD-69: the latest video only). A remake delivers an
-          // earlier version: the latest film's undelivered final stays kept.
+          // earlier version: the latest film's undelivered final stays kept, unless it is the final the remake delivered.
           if (!remake) {
             old.push(...(await tx.query(
               `update public.project_files set deleted_at = now() where project_id = $1 and kind = 'final_render' and deleted_at is null returning id, storage_key`,
               [c.projectId],
+            )).rows);
+          } else if (opts.reusedFinal) {
+            old.push(...(await tx.query(
+              `update public.project_files set deleted_at = now() where id = $2 and project_id = $1 and kind = 'final_render' and deleted_at is null returning id, storage_key`,
+              [c.projectId, opts.reusedFinal],
             )).rows);
           }
         }
@@ -894,8 +900,10 @@ export class ProjectWorker {
   /**
    * REQ-PROD-69: a remake turn. The version's saved files are put in a fresh workspace and rendered by the render tool
    * with what that version's video was rendered from (project_files.render_request), charged by the render tool as any
-   * render (kind `renderer`). The result is the project's latest video, recorded under that version. The agent is not
-   * involved: no conversation, no new code version. A stop, a lost lease, a refusal for credits behave as in any turn.
+   * render (kind `renderer`). The result is the project's latest video, recorded under that version. A render of that
+   * version already paid for and still kept is delivered instead, with nothing rendered or charged (paidRenderOf). The
+   * agent is not involved: no conversation, no new code version. A stop, a lost lease, a refusal for credits behave as in
+   * any turn.
    */
   private async remake(
     c: Claim,
@@ -908,6 +916,7 @@ export class ProjectWorker {
     const n = c.remake!.version;
     const made: Provenance = { videos: new Set(), voice: new Set(), final: null, keptFinal: null, finalFilm: null, renders: new Map() };
     let request: RenderArgs | null = null;
+    let reusedFinal: string | null = null;
     let outcome: RecordedOutcome;
     try {
       const v = (await this.o.pool.query(`select manifest from public.project_code_versions where project_id = $1 and version = $2`, [c.projectId, n])).rows[0];
@@ -917,8 +926,21 @@ export class ProjectWorker {
         [c.projectId, n],
       )).rows[0];
       request = fr ? renderArgsOf(fr.render_request) : null;
+      // "The customer never pays twice for one thing": a render of this version already paid for and still kept (the
+      // undelivered final, or the latest video itself) is delivered as it is: nothing is rendered or charged.
+      const paid = v && request ? await this.paidRenderOf(c, n, ws) : null;
       if (!v || !request) {
         outcome = { kind: 'failed', reason: `Version ${n} cannot be made again: it was never rendered as a video.`, ours: false };
+      } else if (paid && 'unreadable' in paid) {
+        // A storage error that may pass: rendering again would charge for what is already paid for. Nothing is charged;
+        // the creator may ask again (resume).
+        outcome = { kind: 'failed', reason: `remake of version ${n}: its paid render could not be read: ${paid.unreadable}`, ours: true };
+      } else if (paid) {
+        made.videos.add(paid.sha256);
+        reusedFinal = paid.finalId;
+        outcome = isStopped()
+          ? { kind: 'stopped' }
+          : { kind: 'video', mp4Path: FINAL_PATH, summary: `Version ${n} is the latest video again. It was already rendered, so nothing was charged.` };
       } else if (!this.o.renderer) {
         outcome = { kind: 'failed', reason: 'remake: this worker has no render tool (ProjectWorkerOptions.renderer)', ours: true };
       } else {
@@ -930,7 +952,7 @@ export class ProjectWorker {
           if (r.ok) {
             if (!/^[0-9a-f]{64}$/.test(r.sha256)) throw new ProjectsError('the render tool reported no valid hash', 'invalid');
             made.videos.add(r.sha256);
-            outcome = { kind: 'video', mp4Path: r.mp4Path, summary: `Version ${n} made again from its saved code.` };
+            outcome = { kind: 'video', mp4Path: r.mp4Path, summary: `Version ${n} was made again from its saved code.` };
           } else if (isStopped()) outcome = { kind: 'stopped' };
           else if (r.refused === 'credits') outcome = { kind: 'out_of_credits' };
           else {
@@ -943,7 +965,52 @@ export class ProjectWorker {
       if (isLost()) return 'lease_lost';
       outcome = isStopped() ? { kind: 'stopped' } : { kind: 'failed', reason: `remake of version ${n}: ${errText(e)}`, ours: true };
     }
-    return this.finish(c, ws, scratch, null, outcome, isLost, made, { remakeOf: n, renderRequest: request });
+    return this.finish(c, ws, scratch, null, outcome, isLost, made, { remakeOf: n, renderRequest: request, reusedFinal });
+  }
+
+  /**
+   * A render of version `n` already paid for and still kept, put at `renders/final.mp4` in the workspace and checked
+   * against its recorded hash: the undelivered final of that version, else the latest video if it is that version.
+   * Null when there is none, or when the one kept is known to be lost (missing, or not its recorded bytes or length: a
+   * lost final is dropped and raised as at a turn's start, and the version is rendered again). `unreadable` when a
+   * storage error says neither (it may pass): the caller then renders nothing.
+   */
+  private async paidRenderOf(c: Claim, n: number, ws: string): Promise<null | { sha256: string; finalId: string | null } | { unreadable: string }> {
+    const { rows } = await this.o.pool.query(
+      `select id, kind, storage_key, sha256, bytes, code_version from public.project_files
+        where project_id = $1 and kind in ('final_render', 'video') and deleted_at is null and code_version = $2
+        order by case kind when 'final_render' then 0 else 1 end limit 1`,
+      [c.projectId, n],
+    );
+    const f = rows[0];
+    if (!f) return null;
+    const dest = path.join(ws, ...FINAL_PATH.split('/'));
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    let why: string | null = null;
+    try {
+      await this.o.store.getToFile(f.storage_key, dest);
+      if (hashFile(dest) !== f.sha256) why = 'its stored bytes are not the ones recorded';
+    } catch (e) {
+      if (isMissingObject(e)) why = 'its object is missing from storage';
+      else {
+        try {
+          const size = await this.o.store.size(f.storage_key);
+          if (size !== int(f.bytes)) why = `its stored length is ${size} bytes, not the ${int(f.bytes)} recorded`;
+          else return { unreadable: errText(e) };
+        } catch (e2) {
+          if (isMissingObject(e2)) why = 'its object is missing from storage';
+          else return { unreadable: `${errText(e)}; ${errText(e2)}` };
+        }
+      }
+    }
+    if (why) {
+      fs.rmSync(dest, { force: true });
+      this.log({ event: 'remake.paid_render_lost', projectId: c.projectId, turnId: c.turnId, fileId: f.id, kind: f.kind, why });
+      if (f.kind === 'final_render') await this.dropLostFinal(c, f, why);
+      return null;
+    }
+    this.log({ event: 'remake.paid_render_reused', projectId: c.projectId, turnId: c.turnId, fileId: f.id, kind: f.kind });
+    return { sha256: f.sha256, finalId: f.kind === 'final_render' ? f.id : null };
   }
 
   /** Removes a replaced file's object and marks it removed. If this fails, purgeDeleted finds it later. */

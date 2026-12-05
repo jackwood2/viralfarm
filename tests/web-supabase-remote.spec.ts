@@ -105,6 +105,9 @@ async function removeRows(userIds: string[]): Promise<void> {
       `with i as (delete from public.project_inputs where project_id in ${P} or creator_id = any($1) returning 1)
        delete from public.projects where creator_id = any($1)`,
       `delete from public.credit_model_calls where creator_id = any($1)`,
+      `delete from public.container_runs where creator_id = any($1)`,
+      `delete from public.render_slot_claims where creator_id = any($1)`,
+      `delete from public.payments_creator_claims where creator_id = any($1)`,
       `delete from public.payments_grants where creator_id = any($1)`,
       `delete from public.payments_events where creator_id = any($1)`,
       `delete from public.payments_subscriptions where creator_id = any($1)`,

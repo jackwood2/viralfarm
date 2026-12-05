@@ -240,7 +240,17 @@ const NEVER_READABLE = [
   // supabase/migrations/20261205060000_project_stops_and_remakes.sql and 20261205060100_project_media_links.sql
   // (docs/handover/projects-web-wiring.md): the creators' stop requests and the links counted per creator, team-only
   'project_stop_requests', 'project_media_links',
+  // 20261205070000_payments_creator_claims.sql, 20261205080000_render_slots.sql, 20261205080100_container_runs.sql
+  // (docs/handover/migrations-and-projects-fixes.md): who may talk to Stripe for a creator, the shared count of render
+  // containers, and each job container's record with its provider price: team-only
+  ...['payments_creator_claims', 'render_slot_claims', 'container_runs'],
 ];
+/** Added by the three scripts above: no privilege of any kind for anon or authenticated; what service_role holds. */
+const TEAM_ONLY_SINCE_DAY_2: Record<string, string[]> = {
+  payments_creator_claims: ['INSERT', 'SELECT', 'UPDATE'],
+  render_slot_claims: ['DELETE', 'INSERT', 'SELECT', 'UPDATE'],
+  container_runs: ['INSERT', 'SELECT', 'UPDATE'],
+};
 /** Columns that hold a cost, a rate, a lease or internal detail: never readable by a creator. */
 const SECRET_COLUMNS: Record<string, string[]> = {
   credit_entries: ['provider_cost_usd_micros', 'credit_covers_usd_micros', 'credits_per_usd', 'rollover_cap_micro_credits', 'refund_by', 'idempotency_key'],
@@ -251,7 +261,7 @@ const SECRET_COLUMNS: Record<string, string[]> = {
   project_code_versions: ['turn_id'],
   payments_subscriptions: ['stripe_subscription_id', 'stripe_customer_id', 'price_id', 'fetched_at', 'canceled_at'],
 };
-const PRIVATE_SCHEMAS = ['ledger_private', 'jobs_private', 'ops_private', 'credits_private', 'credits_read', 'projects_private', 'payments_private', 'supabase_migrations'];
+const PRIVATE_SCHEMAS = ['ledger_private', 'jobs_private', 'ops_private', 'credits_private', 'credits_read', 'projects_private', 'payments_private', 'render_slots_private', 'container_runs_private', 'supabase_migrations'];
 
 async function ownKeys(table: string, creatorId: string): Promise<string[]> {
   const t = READABLE[table];
@@ -325,6 +335,9 @@ async function removeRows(creatorIds: string[]): Promise<void> {
       `with i as (delete from public.project_inputs where project_id in ${P} or creator_id = any($1) returning 1)
        delete from public.projects where creator_id = any($1)`,
       `delete from public.credit_model_calls where creator_id = any($1)`,
+      `delete from public.container_runs where creator_id = any($1)`,
+      `delete from public.render_slot_claims where creator_id = any($1)`,
+      `delete from public.payments_creator_claims where creator_id = any($1)`,
       `delete from public.credit_entries where creator_id = any($1)`,
       `delete from public.credit_accounts where creator_id = any($1)`,
       `delete from public.alerts where job_id in ${J}`,
@@ -607,6 +620,49 @@ describe.skipIf(!ON)('the real Supabase project: roles, row-level security and t
     }
     const rpc = await api(`/rest/v1/rpc/job_history`, { token: A.token }, { method: 'POST', body: { p_job: made.jobs[0] } });
     expect(rpc.status).toBe(404);
+  });
+
+  it('the tables added for payments claims, render slots and container records: RLS on, no policy, no privilege at all for anon or authenticated, only what their scripts give service_role', async () => {
+    const PRIVS = ['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER', 'MAINTAIN'];
+    for (const [table, serviceHas] of Object.entries(TEAM_ONLY_SINCE_DAY_2)) {
+      const { rows } = await admin.query(
+        `select c.relrowsecurity as rls, (select count(*)::int from pg_policies p where p.schemaname = 'public' and p.tablename = c.relname) as policies,
+                (select count(*)::int from pg_attribute a where a.attrelid = c.oid and a.attacl is not null) as column_grants
+           from pg_class c where c.oid = $1::regclass`,
+        [`public.${table}`],
+      );
+      expect({ table, ...rows[0] }).toEqual({ table, rls: true, policies: 0, column_grants: 0 });
+      for (const role of ['anon', 'authenticated', 'service_role']) {
+        const held: string[] = [];
+        for (const p of PRIVS) if ((await admin.query(`select has_table_privilege($1, $2::regclass, $3) as h`, [role, `public.${table}`, p])).rows[0].h) held.push(p);
+        expect({ table, role, held: held.sort() }).toEqual({ table, role, held: role === 'service_role' ? [...serviceHas].sort() : [] });
+      }
+      // A creator's write through the Data API and in SQL is refused, as is a visitor's.
+      expectDenied(await api(`/rest/v1/${table}`, { token: A.token }, { method: 'POST', body: {} }), `api insert ${table}`);
+      expectDenied(await api(`/rest/v1/${table}`, 'anon', { method: 'POST', body: {} }), `anon api insert ${table}`);
+      expect({ table, code: await sqlDenied('authenticated', A.authId, `delete from public.${table}`) }).toEqual({ table, code: '42501' });
+    }
+    // The render-slot sequence and functions: service_role only.
+    for (const role of ['anon', 'authenticated']) {
+      const { rows } = await admin.query(
+        `select has_sequence_privilege($1, 'public.render_slot_claims_id_seq', 'USAGE') as u, has_sequence_privilege($1, 'public.render_slot_claims_id_seq', 'SELECT') as s,
+                has_sequence_privilege($1, 'public.render_slot_claims_id_seq', 'UPDATE') as w`,
+        [role],
+      );
+      expect({ role, ...rows[0] }).toEqual({ role, u: false, s: false, w: false });
+    }
+    const { rows: fns } = await admin.query(
+      `select p.oid::regprocedure::text as sig, has_function_privilege('service_role', p.oid, 'EXECUTE') as service
+         from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname in ('render_slots_private', 'container_runs_private') order by 1`,
+    );
+    expect(fns).toEqual([
+      { sig: 'container_runs_private.guard()', service: false },
+      { sig: 'container_runs_private.refuse_truncate()', service: false },
+      { sig: 'render_slots_private.leave(uuid)', service: true },
+      { sig: 'render_slots_private.take(text,uuid,text,integer,integer,uuid,uuid,boolean)', service: true },
+    ]);
+    expect(await sqlDenied('authenticated', A.authId, `select * from render_slots_private.take('render', gen_random_uuid(), 'x', 1, 1)`)).toBe('42501');
+    expect(await sqlDenied('anon', null, `select render_slots_private.leave(gen_random_uuid())`)).toBe('42501');
   });
 
   it('anon reads nothing and writes nothing (Data API and SQL)', async () => {

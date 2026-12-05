@@ -21,6 +21,7 @@ import {
   type RenderArgs, type Runner, type RunTurnInput, type RunTurnResult, type TurnHooks, type VersionRenderer,
 } from '../lib/projects';
 import { ProjectWorker } from '../lib/projects';
+import { plainForCreator } from '../web/server/plain';
 import { addCredits, creatorWithCredits, fakeMp4, PROJECT_ENV, projectWorld, standInFrames, type ProjectWorld } from './helpers/projects-fakes';
 
 let w: ProjectWorld;
@@ -37,10 +38,10 @@ const until = async (f: () => Promise<boolean> | boolean, ms = 10_000) => {
   throw new Error('timed out');
 };
 /** A worker on the world's store and database, with a runner, a render tool and a stop poll of its own. */
-function workerWith(o: { runner?: Runner; renderer?: VersionRenderer; stopPollMs?: number } = {}): ProjectWorker {
+function workerWith(o: { runner?: Runner; renderer?: VersionRenderer; stopPollMs?: number; store?: ProjectWorld['store'] } = {}): ProjectWorker {
   const workerId = `w-${randomUUID().slice(0, 8)}`;
   return new ProjectWorker({
-    pool: w.t.pool, store: w.store, runner: o.runner ?? w.runner, sessions: w.sessions, workRoot: path.join(w.root, `work-${workerId}`), workerId,
+    pool: w.t.pool, store: o.store ?? w.store, runner: o.runner ?? w.runner, sessions: w.sessions, workRoot: path.join(w.root, `work-${workerId}`), workerId,
     frames: standInFrames, env: PROJECT_ENV, renderer: o.renderer ?? null, stopPollMs: o.stopPollMs ?? 50,
   });
 }
@@ -188,7 +189,10 @@ describe('requestStop (REQ-PROD-74)', () => {
 
 describe('currentStep (REQ-PROD-74)', () => {
   it('a fixed label from the last tool\'s name; never the agent\'s text, thinking, a tool\'s input or a path', async () => {
-    for (const [tool, label] of [...Object.entries(STEP_LABELS), ['some_new_tool', 'Working on it']] as [string, string][]) {
+    // A name that is a property of every object (`__proto__`, `constructor`, `toString`) is an unknown tool too: the label
+    // is always a string from the fixed set (tests/projects-verify7-stop-step-remake.spec.ts, its FAULT on currentStep).
+    const inherited = ['__proto__', 'constructor', 'hasOwnProperty', 'mcp__viralfarm__toString', 'valueOf'].map((t) => [t, 'Working on it']);
+    for (const [tool, label] of [...Object.entries(STEP_LABELS), ['some_new_tool', 'Working on it'], ...inherited] as [string, string][]) {
       const { creatorId } = await creatorWithCredits(w.t.pool, 50);
       const { projectId } = await createProject(w.t.pool, { creatorId });
       await w.send(projectId, creatorId, { kind: 'idea', text: 'step', wants: 'video' });
@@ -253,6 +257,30 @@ async function twoVersions(credits = 100) {
   return { creatorId, projectId };
 }
 
+/**
+ * twoVersions, then a third turn: film "three" saved as version 3, its FINAL rendered (charged by the render tool, as the
+ * real one does) and kept undelivered, and a question. Returns the kept final's row.
+ */
+async function threeVersionsWithKeptFinal() {
+  const { creatorId, projectId } = await twoVersions();
+  expect(await w.send(projectId, creatorId, { kind: 'notes', text: 'three', wants: 'video' })).toMatchObject({ ok: true });
+  const finalBytes = fakeMp4(`final three ${projectId}`);
+  w.runner.then(async (c) => {
+    c.write('film/film.js', 'film three'); await c.save('write');
+    await chargeUpfront(w.t.pool, { creatorId, projectId, kind: 'renderer', providerCostUsdMicros: 2000, idempotencyKey: `final3:${projectId}` }, { env: PROJECT_ENV });
+    await c.render('renders/final.mp4', finalBytes, ARGS(3)); await c.save('render_final');
+    return { kind: 'question', text: 'Deliver it?' };
+  });
+  expect(await w.worker().runOnce()).toMatchObject({ projectId, outcome: 'question' });
+  const kept = (await w.t.pool.query(`select id, storage_key, sha256, code_version from project_files where project_id = $1 and kind = 'final_render' and deleted_at is null`, [projectId])).rows;
+  expect(kept).toHaveLength(1);
+  expect(kept[0].code_version).toBe(3);
+  expect(kept[0].sha256).toBe(createHash('sha256').update(finalBytes).digest('hex'));
+  return { creatorId, projectId, final: kept[0] as { id: string; storage_key: string; sha256: string; code_version: number }, finalBytes };
+}
+const liveFinals = async (projectId: string) =>
+  (await w.t.pool.query(`select id from project_files where project_id = $1 and kind = 'final_render' and deleted_at is null`, [projectId])).rows.map((r) => r.id as string);
+
 const liveVideos = async (projectId: string) =>
   (await w.t.pool.query(`select id, code_version, render_request, sha256 from project_files where project_id = $1 and kind = 'video' and deleted_at is null`, [projectId])).rows;
 
@@ -291,7 +319,7 @@ describe('requestRemake (REQ-PROD-69, REQ-PROD-75)', () => {
     expect(live[0].id).not.toBe(v2.id);
     const s = await projectState(w.t.pool, { projectId, creatorId });
     expect(s).toMatchObject({ status: 'awaiting_input', latestCodeVersion: 2, latestVideo: { codeVersion: 1 } });
-    expect(s.lastOutcome).toEqual({ kind: 'video', summary: 'Version 1 made again from its saved code.' });
+    expect(s.lastOutcome).toEqual({ kind: 'video', summary: 'Version 1 was made again from its saved code.' });
     expect((await w.t.pool.query(`select count(*)::int as n from project_code_versions where project_id = $1`, [projectId])).rows[0].n).toBe(versionsBefore.rows[0].n);
     // the agent was not asked, and its conversation is the same one
     expect(w.runner.seen.length).toBe(seen);
@@ -299,7 +327,7 @@ describe('requestRemake (REQ-PROD-69, REQ-PROD-75)', () => {
     expect((await w.t.pool.query(`select runner_input_kind, session_id_in from project_turns where id = $1`, [turnId])).rows[0]).toEqual({ runner_input_kind: 'remake', session_id_in: null });
     const lines = await conversation(w.t.pool, { projectId, creatorId });
     expect(lines.at(-2)).toMatchObject({ from: 'creator', kind: 'remake', version: 1, text: null });
-    expect(lines.at(-1)).toMatchObject({ from: 'agent', outcome: 'video', summary: 'Version 1 made again from its saved code.', video: { live: true } });
+    expect(lines.at(-1)).toMatchObject({ from: 'agent', outcome: 'video', summary: 'Version 1 was made again from its saved code.', video: { live: true } });
     expect(await alerts(projectId)).toEqual([]);
 
     // asking again for what the latest video already is, or for a version never rendered, is refused
@@ -354,6 +382,92 @@ describe('requestRemake (REQ-PROD-69, REQ-PROD-75)', () => {
     expect((await projectState(w.t.pool, { projectId, creatorId })).status).toBe('awaiting_input');
   }, 60_000);
 
+  it('a remake of an earlier version keeps the latest film\'s undelivered, paid final: its row, its object and its bytes; the next turn gets it back and delivers it without paying again', async () => {
+    const { creatorId, projectId, final, finalBytes } = await threeVersionsWithKeptFinal();
+    const tool = new StandInRenderTool();
+    expect(await requestRemake({ db: w.t.pool }, { projectId, creatorId, version: 1 })).toMatchObject({ ok: true });
+    expect(await workerWith({ renderer: tool }).runOnce()).toMatchObject({ outcome: 'video' });
+    expect(tool.calls.map((x) => x.film)).toEqual(['film one']);
+    expect((await liveVideos(projectId))[0].code_version).toBe(1);
+    // the final of version 3 is still kept: the same row, its object in storage with its bytes
+    expect(await liveFinals(projectId)).toEqual([final.id]);
+    expect((await w.t.pool.query(`select purged_at from project_files where id = $1`, [final.id])).rows[0].purged_at).toBeNull();
+    expect(Buffer.compare(await w.store.get(final.storage_key), finalBytes)).toBe(0);
+    // the next agent turn starts from version 3 with that final restored, and delivers it: nothing rendered or charged
+    const n0 = (await entries(projectId)).length;
+    await w.send(projectId, creatorId, { kind: 'notes', text: 'deliver it', wants: 'video' });
+    let restored: unknown = null;
+    w.runner.then(async (c) => {
+      restored = c.input.restoredFinal;
+      return { kind: 'video', mp4Path: 'renders/final.mp4', summary: 'three' };
+    });
+    expect(await workerWith().runOnce()).toMatchObject({ outcome: 'video' });
+    expect(restored).toBe('renders/final.mp4');
+    const live = await liveVideos(projectId);
+    expect(live).toMatchObject([{ code_version: 3, sha256: final.sha256 }]);
+    // the screening of the message is the only charge since the remake
+    expect((await entries(projectId)).slice(n0).map((e) => e.split(':')[0])).toEqual(['screening']);
+  }, 60_000);
+
+  it('a remake of the version whose final is kept and paid delivers that final: nothing rendered, nothing charged; the final is then delivered (no longer kept apart)', async () => {
+    const { creatorId, projectId, final } = await threeVersionsWithKeptFinal();
+    expect(await remakeableVersions(w.t.pool, { projectId, creatorId })).toEqual([3, 2, 1]);
+    const tool = new StandInRenderTool();
+    const before = await balance(w.t.pool, creatorId);
+    const entriesBefore = (await entries(projectId)).length;
+    expect(await requestRemake({ db: w.t.pool }, { projectId, creatorId, version: 3 })).toMatchObject({ ok: true });
+    expect(await workerWith({ renderer: tool }).runOnce()).toMatchObject({ outcome: 'video' });
+    expect(tool.calls).toEqual([]);
+    expect(await balance(w.t.pool, creatorId)).toBe(before);
+    expect((await entries(projectId)).length).toBe(entriesBefore);
+    const live = await liveVideos(projectId);
+    expect(live).toMatchObject([{ code_version: 3, sha256: final.sha256, render_request: ARGS(3) }]);
+    expect(await liveFinals(projectId)).toEqual([]);
+    const s = await projectState(w.t.pool, { projectId, creatorId });
+    expect(s).toMatchObject({ status: 'awaiting_input', latestVideo: { codeVersion: 3 } });
+    expect(s.lastOutcome).toEqual({ kind: 'video', summary: 'Version 3 is the latest video again. It was already rendered, so nothing was charged.' });
+    expect(await alerts(projectId)).toEqual([]);
+    // what the latest video already is cannot be asked for again
+    expect(await requestRemake({ db: w.t.pool }, { projectId, creatorId, version: 3 })).toEqual({ ok: false, reason: 'already_latest' });
+  }, 60_000);
+
+  it('a paid final that is lost from storage is dropped and raised, and the version is rendered (and charged) again; a storage error that may pass renders and charges nothing', async () => {
+    // lost: its object removed behind our back
+    const lost = await threeVersionsWithKeptFinal();
+    await w.store.delete(lost.final.storage_key);
+    const tool = new StandInRenderTool();
+    await requestRemake({ db: w.t.pool }, { projectId: lost.projectId, creatorId: lost.creatorId, version: 3 });
+    expect(await workerWith({ renderer: tool }).runOnce()).toMatchObject({ outcome: 'video' });
+    expect(tool.calls.map((x) => x.film)).toEqual(['film three']);
+    expect(await liveFinals(lost.projectId)).toEqual([]);
+    expect(await alerts(lost.projectId)).toEqual(['kept_final_lost']);
+    expect((await liveVideos(lost.projectId))[0].code_version).toBe(3);
+
+    // a storage error that is neither "missing" nor a wrong length: nothing rendered, nothing charged, the final kept
+    const flaky = await threeVersionsWithKeptFinal();
+    const store = new Proxy(w.store, {
+      get(target, prop, receiver) {
+        if (prop === 'getToFile') return async () => { throw new Error('503 Service Unavailable'); };
+        const v = Reflect.get(target, prop, receiver);
+        return typeof v === 'function' ? v.bind(target) : v;
+      },
+    });
+    const tool2 = new StandInRenderTool();
+    const before = await balance(w.t.pool, flaky.creatorId);
+    await requestRemake({ db: w.t.pool }, { projectId: flaky.projectId, creatorId: flaky.creatorId, version: 3 });
+    expect(await workerWith({ renderer: tool2, store }).runOnce()).toMatchObject({ outcome: 'failed' });
+    expect(tool2.calls).toEqual([]);
+    expect(await balance(w.t.pool, flaky.creatorId)).toBe(before);
+    expect(await liveFinals(flaky.projectId)).toEqual([flaky.final.id]);
+    expect((await liveVideos(flaky.projectId))[0].code_version).toBe(2);
+    // once storage answers again, the creator's resume delivers the kept final, still without a charge
+    expect(await w.send(flaky.projectId, flaky.creatorId, { kind: 'resume' })).toMatchObject({ ok: true });
+    expect(await workerWith({ renderer: tool2 }).runOnce()).toMatchObject({ outcome: 'video' });
+    expect(tool2.calls).toEqual([]);
+    expect(await balance(w.t.pool, flaky.creatorId)).toBe(before);
+    expect(await liveVideos(flaky.projectId)).toMatchObject([{ code_version: 3, sha256: flaky.final.sha256 }]);
+  }, 90_000);
+
   it('a version whose video was rendered before render requests were recorded cannot be made again (refused before anything is charged)', async () => {
     const { creatorId } = await creatorWithCredits(w.t.pool, 50);
     const { projectId } = await createProject(w.t.pool, { creatorId });
@@ -366,5 +480,39 @@ describe('requestRemake (REQ-PROD-69, REQ-PROD-75)', () => {
     expect(await workerWith().runOnce()).toMatchObject({ outcome: 'video' });
     expect(await remakeableVersions(w.t.pool, { projectId, creatorId })).toEqual([]);
     expect(await requestRemake({ db: w.t.pool }, { projectId, creatorId, version: 1 })).toEqual({ ok: false, reason: 'not_remakeable' });
+  }, 30_000);
+});
+
+describe('what a creator is told when something cannot be done now (plain, grammatical; shown by the web app)', () => {
+  it('a send, a remake or a resume refused while the agent works, and a resume with nothing to resume, say so in plain words', async () => {
+    const { creatorId } = await creatorWithCredits(w.t.pool, 50);
+    const { projectId } = await createProject(w.t.pool, { creatorId });
+    const refusal = async (p: Promise<unknown>) => {
+      try { await p; return 'allowed'; } catch (e) { return `${(e as ProjectsError).code}: ${(e as Error).message}`; }
+    };
+    expect(await refusal(w.send(projectId, creatorId, { kind: 'resume' })))
+      .toBe('not_allowed: The work cannot be resumed now: it is not paused and did not fail.');
+    await w.send(projectId, creatorId, { kind: 'idea', text: 'words', wants: 'video' });
+    expect(await refusal(w.send(projectId, creatorId, { kind: 'answer', text: 'blue', wants: 'video' })))
+      .toBe('not_allowed: An answer cannot be sent while the work is waiting to start.');
+    const runner = waitingRunner();
+    const run = workerWith({ runner }).runOnce();
+    await until(() => runner.started);
+    const told = [
+      await refusal(w.send(projectId, creatorId, { kind: 'answer', text: 'blue', wants: 'video' })),
+      await refusal(w.send(projectId, creatorId, { kind: 'idea', text: 'another', wants: 'video' })),
+      await refusal(w.send(projectId, creatorId, { kind: 'notes', text: 'warmer', wants: 'video' })),
+      await refusal(requestRemake({ db: w.t.pool }, { projectId, creatorId, version: 1 })),
+    ];
+    expect(told).toEqual([
+      'not_allowed: An answer cannot be sent while the agent is working.',
+      'not_allowed: A new idea cannot be sent while the agent is working.',
+      'not_allowed: Notes cannot be sent while the agent is working.',
+      'not_allowed: An earlier version cannot be made again while the agent is working.',
+    ]);
+    // each passes the web app's check for words it may show a creator as they are
+    for (const t of told) expect(plainForCreator(t.replace(/^not_allowed: /, '')), t).toBe(true);
+    await requestStop(w.t.pool, { projectId, creatorId });
+    await run;
   }, 30_000);
 });

@@ -102,7 +102,7 @@ describe('REQ-PROD-75: the video', () => {
       await waitStatus(h, id, ['awaiting_input']);
       expect(await agentTurns()).toBe(turnsBefore);
       expect((await h.db.pool.query(`select outcome from public.project_turns where project_id = $1 and runner_input_kind = 'remake'`, [id])).rows).toEqual([{ outcome: 'video' }]);
-      await expect.poll(() => s.page.locator('[data-testid=conversation]').textContent(), { timeout: 15_000 }).toContain(`Version ${n} made again`);
+      await expect.poll(() => s.page.locator('[data-testid=conversation]').textContent(), { timeout: 15_000 }).toContain(`Version ${n} was made again`);
       // and it plays in the page
       await s.page.reload();
       await expect.poll(() => s.page.locator('[data-testid=video] video').evaluate((v: HTMLVideoElement) => v.readyState), { timeout: 15_000 }).toBeGreaterThanOrEqual(1);

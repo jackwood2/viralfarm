@@ -101,15 +101,15 @@ export async function addReference(
   const maxPixels = readProjectSetting('REFERENCE_MAX_PIXELS', env);
   const maxCount = readProjectSetting('REFERENCE_MAX_COUNT', env);
   const info = imageInfo(input.bytes);
-  if (!info) throw new ProjectsError('a reference must be a PNG, JPEG, GIF or WebP picture', 'refused_file');
+  if (!info) throw new ProjectsError('A reference must be a PNG, JPEG, GIF or WebP picture.', 'refused_file');
   await assertOwner(deps.db, input.projectId, input.creatorId);
   if ((await liveReferenceCount(deps.db, input.projectId)) >= maxCount) {
-    throw new ProjectsError(`the project already keeps ${maxCount} reference pictures (REFERENCE_MAX_COUNT)`, 'limit');
+    throw new ProjectsError(`This project already keeps ${referencePictures(maxCount)}, the most it may (REFERENCE_MAX_COUNT).`, 'limit');
   }
 
   // Checked before anything decodes it (P3 and the decompression bound of docs/verification/projects-runner-render-2026-12-04.md).
   if (info.width * info.height > MAX_DECODE_PIXELS) {
-    throw new ProjectsError(`the picture declares ${info.width} x ${info.height} pixels, more than the ${MAX_DECODE_PIXELS} decoded at all; nothing was stored`, 'refused_file');
+    throw new ProjectsError(`the picture declares ${info.width} x ${info.height} pixels, more than the ${MAX_DECODE_PIXELS} pixels we read at all. Nothing was stored.`, 'refused_file');
   }
   const fault = pictureStructureFault(input.bytes, info.format);
   if (fault) throw new ProjectsError(`not a well-formed picture (${fault}); nothing was stored`, 'refused_file');
@@ -151,7 +151,7 @@ export async function addReference(
       await lockProject(tx, input.projectId, input.creatorId);
       // Counted again under the project's lock, so two uploads at once cannot both take the last place.
       if ((await liveReferenceCount(tx, input.projectId)) >= maxCount) {
-        throw new ProjectsError(`the project already keeps ${maxCount} reference pictures (REFERENCE_MAX_COUNT)`, 'limit');
+        throw new ProjectsError(`This project already keeps ${referencePictures(maxCount)}, the most it may (REFERENCE_MAX_COUNT).`, 'limit');
       }
       await tx.query(
         `insert into public.project_files (id, project_id, kind, storage_key, sha256, bytes, width, height, original_width, original_height)
@@ -218,7 +218,7 @@ export async function sendInput(deps: SendDeps, input: { projectId: string; crea
     let marksVideoId: string | null = null;
     if (send.kind === 'notes' && send.frameMarks?.length) {
       const v = await tx.query(`select id from public.project_files where project_id = $1 and kind = 'video' and deleted_at is null`, [projectId]);
-      if (!v.rows.length) throw new ProjectsError('marks are made on a video, and this project has none yet', 'not_allowed');
+      if (!v.rows.length) throw new ProjectsError('Marks go on a video, and this project has no video yet.', 'not_allowed');
       marksVideoId = v.rows[0].id;
     }
     return { noCredits: false as const, refs, marksVideoId };
@@ -291,10 +291,10 @@ type Normalised = Exclude<SendInput, { kind: 'resume' }> | { kind: 'resume' };
 function normalise(raw: SendInput): Normalised {
   if (!raw || typeof raw !== 'object') throw new ProjectsError('an input must be an object', 'invalid');
   if (raw.kind === 'resume') return { kind: 'resume' };
-  if (!['idea', 'answer', 'notes'].includes(raw.kind)) throw new ProjectsError(`unknown input kind ${String((raw as { kind?: unknown }).kind)}`, 'invalid');
-  if (typeof raw.text !== 'string' || !raw.text.trim()) throw new ProjectsError('an input needs text', 'invalid');
+  if (!['idea', 'answer', 'notes'].includes(raw.kind)) throw new ProjectsError('That kind of message cannot be sent.', 'invalid');
+  if (typeof raw.text !== 'string' || !raw.text.trim()) throw new ProjectsError('A message needs text.', 'invalid');
   const wants = raw.wants as Wants;
-  if (wants !== 'video' && wants !== 'intermediate') throw new ProjectsError('say what is wanted back: video or intermediate', 'invalid');
+  if (wants !== 'video' && wants !== 'intermediate') throw new ProjectsError('Say what you want back: the video, or a plan first.', 'invalid');
   const refs = 'referenceIds' in raw && raw.referenceIds !== undefined ? raw.referenceIds : undefined;
   if (refs !== undefined && (!Array.isArray(refs) || refs.some((r) => !isUuid(r)))) throw new ProjectsError('referenceIds must be UUIDs', 'invalid');
   if (raw.kind === 'notes' && raw.frameMarks !== undefined) {
@@ -305,23 +305,48 @@ function normalise(raw: SendInput): Normalised {
 }
 
 function checkMark(m: FrameMark, i: number): void {
-  const bad = (why: string) => new ProjectsError(`mark ${i}: ${why}`, 'invalid');
-  if (!m || typeof m !== 'object') throw bad('not an object');
-  if (typeof m.seconds !== 'number' || !Number.isFinite(m.seconds) || m.seconds < 0) throw bad('seconds must be a time in the video');
-  if (m.verdict !== 'good' && m.verdict !== 'bad') throw bad('verdict must be good or bad');
-  if (m.note !== undefined && typeof m.note !== 'string') throw bad('note must be text');
+  const bad = (why: string) => new ProjectsError(`Mark ${i + 1}: ${why}.`, 'invalid');
+  if (!m || typeof m !== 'object') throw bad('it is not a mark');
+  if (typeof m.seconds !== 'number' || !Number.isFinite(m.seconds) || m.seconds < 0) throw bad('its time must be a point in the video');
+  if (m.verdict !== 'good' && m.verdict !== 'bad') throw bad('it must say good or bad');
+  if (m.note !== undefined && typeof m.note !== 'string') throw bad('its note must be text');
   if (m.referenceId !== undefined && !isUuid(m.referenceId)) throw bad('referenceId must be a UUID');
   if (m.region !== undefined) {
     // A region is given as fractions of the picture: 0 to 1 from its left and top edges.
     const { x, y, w, h } = m.region ?? ({} as Record<string, number>);
     const fin = [x, y, w, h].every((v) => typeof v === 'number' && Number.isFinite(v));
-    if (!fin || x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > 1 || y + h > 1) throw bad('region must lie within the picture, as fractions of it');
+    if (!fin || x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > 1 || y + h > 1) throw bad('its area must lie within the picture');
   }
+}
+
+/** What cannot be done, in the creator's words, by kind of send (allowed()'s refusal). */
+const REFUSED_SEND: Readonly<Record<string, string>> = {
+  idea: 'A new idea cannot be sent',
+  answer: 'An answer cannot be sent',
+  notes: 'Notes cannot be sent',
+  resume: 'The work cannot be resumed',
+  remake: 'An earlier version cannot be made again',
+};
+/** Why not, by the project's status. */
+const WHILE_STATUS: Readonly<Record<ProjectStatus, string>> = {
+  queued: 'while the work is waiting to start',
+  running: 'while the agent is working',
+  paused_no_credits: 'while the work is paused for credits. Add credits, then resume it',
+  awaiting_input: 'now: it is not paused and did not fail',
+  failed: 'now',
+};
+
+/** "1 reference picture", "5 reference pictures". */
+function referencePictures(n: number): string {
+  return `${n} reference ${n === 1 ? 'picture' : 'pictures'}`;
 }
 
 function allowed(status: ProjectStatus, kind: string): void {
   const ok = kind === 'resume' ? status === 'paused_no_credits' || status === 'failed' : status === 'awaiting_input' || status === 'failed';
-  if (!ok) throw new ProjectsError(`a ${kind} cannot be sent while the project is ${status}`, 'not_allowed');
+  if (ok) return;
+  const what = Object.prototype.hasOwnProperty.call(REFUSED_SEND, kind) ? REFUSED_SEND[kind] : 'That cannot be done';
+  const why = Object.prototype.hasOwnProperty.call(WHILE_STATUS, status) ? WHILE_STATUS[status] : 'now';
+  throw new ProjectsError(`${what} ${why}.`, 'not_allowed');
 }
 
 async function citedReferences(tx: Tx, projectId: string, send: Normalised): Promise<{ id: string; storage_key: string }[]> {
@@ -333,7 +358,7 @@ async function citedReferences(tx: Tx, projectId: string, send: Normalised): Pro
     `select id, storage_key from public.project_files where project_id = $1 and kind = 'reference' and deleted_at is null and id = any($2::uuid[])`,
     [projectId, [...ids]],
   );
-  if (rows.length !== ids.size) throw new ProjectsError('a reference picture cited is not one of this project\'s', 'invalid');
+  if (rows.length !== ids.size) throw new ProjectsError('A reference picture you chose is not one of this project\'s.', 'invalid');
   return rows;
 }
 
@@ -504,15 +529,16 @@ export type RemakeResult =
  * "An earlier version can be made again from its code, at the price of a render" (REQ-PROD-69). Queues a remake of
  * `version` (an input of kind `remake`, not screened: it carries nothing the creator wrote). A worker renders that
  * version's saved code with the render tool, exactly as its video was rendered then, charged as a render (kind
- * `renderer`, by the render tool), and makes the result the latest video (the previous one is not kept). The agent is not
- * asked and its conversation does not change; no new code version is made.
+ * `renderer`, by the render tool), and makes the result the latest video (the previous one is not kept). A render of that
+ * version already paid for and still kept (its undelivered final) is delivered instead: nothing is rendered or charged.
+ * The agent is not asked and its conversation does not change; no new code version is made.
  *
  * Allowed when a new message is (the project waits for the creator, or its last turn failed), with a balance above
  * zero. Refused: a version that was never rendered as a video (`not_remakeable`), the version the latest video already
  * is (`already_latest`).
  */
 export async function requestRemake(deps: { db: pg.Pool }, input: { projectId: string; creatorId: string; version: number }): Promise<RemakeResult> {
-  if (!Number.isSafeInteger(input.version) || input.version < 1) throw new ProjectsError('version must be a whole number of at least 1', 'invalid');
+  if (!Number.isSafeInteger(input.version) || input.version < 1) throw new ProjectsError('The version must be a whole number, 1 or more.', 'invalid');
   return atomically(deps.db, async (tx) => {
     const p = await lockProject(tx, input.projectId, input.creatorId);
     allowed(p.status, 'remake');
