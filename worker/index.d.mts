@@ -2,7 +2,7 @@
 
 export interface Config {
   DRAFT_SCALE: number; DRAFT_FPS: number; SYNC_TOLERANCE_MS: number; PAGE_READY_TIMEOUT: number; FRAME_TIMEOUT: number;
-  MIN_VIDEO_SECONDS: number; MAX_VIDEO_SECONDS: number; FINAL_FPS: number; ENCODE_QP: number; ENCODE_THREADS: number;
+  MIN_VIDEO_SECONDS: number; MAX_VIDEO_SECONDS: number; FINAL_FPS: number; ENCODE_QP: number; ENCODE_THREADS: number; FINAL_MAX_VIDEO_KBPS: number;
   TIME_CHECK_FRAMES: number; TIME_CHECK_RANDOM: number; TIME_CHECK_STRIDE: number; TIME_CHECK_SAMPLES: number;
   TIME_CHECK_MODE: 'sampled' | 'full';
   DRAFT_MATCH_MAX: number; DRAFT_MATCH_LOCAL_MAX: number; DRAFT_MATCH_FRAMES: number; MIN_FRAME_WIDTH: number; CUT_RATIO: number; CUT_NOISE_FLOOR: number; CONTINUOUS_CUT_RATIO: number;
@@ -55,11 +55,17 @@ export interface FilmRecord {
   kind: 'film'; version: number; film: string; filmHash: string; frames: number; fps: number; width: number; height: number;
   seconds: number; audioSeconds: number; videoSeconds: number; renderer: string; browser: string; mode: Mode;
   image: string; encoder: { ffmpeg: string; args: string[] }; segments: { file: string; first: number; count: number }[];
-  audio: string[]; audioStart: string; audioAdvanceSamples: number; sha256: string; file: string; [extra: string]: unknown;
+  audio: string[]; audioStart: string; audioAdvanceSamples: number; sha256: string; file: string;
+  /** REQ-TECH-95: the final's capped encode after the join; null when the joined pictures were kept as they are. */
+  videoCap?: { maxKbps: number; bufsizeKbits: number; crf: number; ffmpeg: string; args: string[]; videoBytesBefore: number; videoBytesAfter: number } | null;
+  bytes?: number;
+  [extra: string]: unknown;
 }
 export interface JoinOptions {
   segments: string[]; audio: string | string[]; out: string; lengthBounds?: { min: number; max: number } | null;
   expectFrames?: number | null; extra?: Record<string, unknown>;
+  /** REQ-TECH-95: encode the joined pictures once more at constant quality under this cap (kilobits per second). */
+  maxVideoKbps?: number | null;
 }
 export function join(opts: JoinOptions): Promise<FilmRecord>;
 export const MUST_MATCH: string[];
@@ -99,6 +105,7 @@ export function renderFilm(opts: RenderFilmOptions): Promise<{ file: string; rec
 
 export function encodeFrames(opts: { pattern: string; first: number; count: number; fps: number; scale: number; out: string; qp?: number; threads?: number; single?: boolean }): Promise<string[]>;
 export function encodeSettings(opts: { fps: number; qp: number; threads: number }): string[];
+export function cappedEncodeSettings(opts: { fps: number; crf: number; threads: number; maxKbps: number }): string[];
 export function sha256File(file: string): string;
 export function decodeProblems(file: string): Promise<string>;
 export function editLists(file: string): number;

@@ -24,6 +24,7 @@ import { createHash } from 'node:crypto';
 import { balance, purchaseCredits } from '../lib/credits';
 import { SupabaseProjectStore } from '../lib/projects';
 import { ensureBuilt, pageFetch, ROOT, SETTINGS, WEB } from './helpers/web-app';
+import { remoteSsl, remoteTlsEnv } from './helpers/remote-db';
 
 const ON = process.env.SUPABASE_REMOTE_TESTS === '1';
 const PREFIX = 'vf-web-remote-';
@@ -199,7 +200,7 @@ describe.skipIf(!ON)('the web app on the real Supabase project', () => {
   beforeAll(async () => {
     const c = cfg();
     if (!c.url || !c.publishable || !c.secret || !c.db) throw new Error('SUPABASE_REMOTE_TESTS=1 needs SUPABASE_URL, SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY, SUPABASE_DB_URL');
-    owner = new pg.Pool({ connectionString: c.db, ssl: { rejectUnauthorized: false }, max: 3 });
+    owner = new pg.Pool({ connectionString: c.db, ssl: remoteSsl(c.db), max: 3 });
     owner.on('error', () => {});
     await removeTestUsers(); // a run that died
     ensureBuilt();
@@ -213,7 +214,7 @@ describe.skipIf(!ON)('the web app on the real Supabase project', () => {
     bucketMade = true;
     const storeEnv = { PROJECT_STORE: 'supabase', PROJECT_STORE_BUCKET: BUCKET, SUPABASE_URL: c.url, SUPABASE_SERVICE_ROLE_KEY: c.secret, VIDEO_MAX_BYTES: String(50 * 1024 * 1024) };
     worker = spawn(process.execPath, ['--import', 'tsx', path.join(ROOT, 'tools', 'worker', 'run-worker.ts'), '--dry'], {
-      cwd: ROOT, env: { ...base, ...storeEnv, DATABASE_URL: c.db, PROJECT_STORE_DIR: storeDir, WORKER_DATA_DIR: path.join(tmp, 'worker'), SCREENING_SECRET: screeningSecret, SCREENING_PORT: '0', WORKER_DB_POOL_MAX: '6' },
+      cwd: ROOT, env: { ...base, ...storeEnv, DATABASE_URL: c.db, PROJECT_STORE_DIR: storeDir, WORKER_DATA_DIR: path.join(tmp, 'worker'), SCREENING_SECRET: screeningSecret, SCREENING_PORT: '0', WORKER_DB_POOL_MAX: '6', ...remoteTlsEnv() },
     });
     const port = Number((await waitFor(worker, /WORKER READY (\d+)/, 90_000, 'the worker', logs))[1]);
     const free = await new Promise<number>((resolve) => { const s = net.createServer(); s.listen(0, '127.0.0.1', () => { const p = (s.address() as net.AddressInfo).port; s.close(() => resolve(p)); }); });
@@ -222,7 +223,7 @@ describe.skipIf(!ON)('the web app on the real Supabase project', () => {
       cwd: WEB,
       env: {
         ...base, ...storeEnv, NEXT_TELEMETRY_DISABLED: '1', DATABASE_URL: c.db, SUPABASE_URL: c.url, SUPABASE_PUBLISHABLE_KEY: c.publishable, APP_ORIGIN: appUrl,
-        PROJECT_STORE_DIR: storeDir, SCREENING_URL: `http://127.0.0.1:${port}`, SCREENING_SECRET: screeningSecret, MEDIA_LINK_SECRET: randomBytes(24).toString('hex'), WEB_DB_POOL_MAX: '4',
+        PROJECT_STORE_DIR: storeDir, SCREENING_URL: `http://127.0.0.1:${port}`, SCREENING_SECRET: screeningSecret, MEDIA_LINK_SECRET: randomBytes(24).toString('hex'), WEB_DB_POOL_MAX: '4', ...remoteTlsEnv(),
       },
     });
     await waitFor(app, /Ready in|Local:/, 90_000, 'the web app', logs);

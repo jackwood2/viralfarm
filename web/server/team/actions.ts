@@ -3,6 +3,7 @@
 // gave it and why), optionally tied to an alert, which is then marked dealt with, by whom (alert_resolutions), in the
 // same transaction. supabase/migrations/20261205110300_team_actions.sql.
 import { atomically, refund } from '@backend/credits';
+import { blockCreator, unblockCreator } from '@backend/projects';
 import { pool } from '../db';
 import { HttpError } from '../http';
 import type { TeamMember } from './access';
@@ -90,5 +91,62 @@ export async function teamRefund(who: TeamMember, input: TeamRefundInput): Promi
       detail: { entryId: w.entry.id, microCredits, reason, projectId, alertResolved: alertId !== null },
     });
     return { entryId: w.entry.id, microCredits, duplicate: false, alertId };
+  });
+}
+
+function reasonOf(v: unknown): string {
+  const reason = typeof v === 'string' ? v.trim() : '';
+  if (reason.length < 3 || reason.length > 2000) throw new HttpError(400, 'Say why, in a few words (at most 2000 characters).');
+  return reason;
+}
+
+/**
+ * REQ-PROD-79 as amended (decision 121): blocks or unblocks the creator's account, with a reason (lib/projects
+ * blockCreator / unblockCreator: work in progress stopped, nothing taken), and records the action, in one transaction.
+ */
+export async function teamBlock(who: TeamMember, input: { creatorId: string; action: unknown; reason: unknown }): Promise<{ changed: boolean; unqueued: number; stopping: number }> {
+  if (!UUID.test(input.creatorId)) throw new HttpError(404, 'Not found.');
+  if (input.action !== 'block' && input.action !== 'unblock') throw new HttpError(400, 'Block or unblock?');
+  const reason = reasonOf(input.reason);
+  return atomically(pool(), async (tx) => {
+    const c = await tx.query(`select 1 from public.creators where id = $1`, [input.creatorId]);
+    if (!c.rows.length) throw new HttpError(404, 'Not found.');
+    const by = { userId: who.userId, email: who.email };
+    if (input.action === 'block') {
+      const r = await blockCreator(tx, { creatorId: input.creatorId, reason, by });
+      if (!r.already) await recordAction(tx, who, 'block', { creatorId: input.creatorId, detail: { reason, unqueued: r.unqueued, stopping: r.stopping } });
+      return { changed: !r.already, unqueued: r.unqueued.length, stopping: r.stopping.length };
+    }
+    const done = await unblockCreator(tx, { creatorId: input.creatorId, reason, by });
+    if (done) await recordAction(tx, who, 'unblock', { creatorId: input.creatorId, detail: { reason } });
+    return { changed: done, unqueued: 0, stopping: 0 };
+  });
+}
+
+/**
+ * An alert about the creator marked as dealt with WITHOUT a refund, with the stated reason (alert_resolutions with no
+ * refund entry; the reason as its note), by this person, and the action recorded. An alert already dealt with: refused.
+ */
+export async function teamResolveAlert(who: TeamMember, input: { creatorId: string; alertId: unknown; reason: unknown }): Promise<{ alertId: number }> {
+  if (!UUID.test(input.creatorId)) throw new HttpError(404, 'Not found.');
+  const alertId = Number(input.alertId);
+  if (!Number.isSafeInteger(alertId) || alertId < 1) throw new HttpError(400, 'Not an alert.');
+  const reason = reasonOf(input.reason);
+  return atomically(pool(), async (tx) => {
+    if (!(await alertIsAbout(tx, alertId, input.creatorId))) throw new HttpError(400, 'That alert is not about this creator.');
+    // (No row lock: service_role may not update this table. Two at once: the primary key refuses the second, 23505.)
+    const done = await tx.query(`select 1 from public.alert_resolutions where alert_id = $1`, [alertId]);
+    if (done.rows.length) throw new HttpError(409, 'That alert was already dealt with.');
+    try {
+      await tx.query(
+        `insert into public.alert_resolutions (alert_id, resolved_by_user_id, resolved_by_email, refund_entry_id, note) values ($1, $2, $3, null, $4)`,
+        [alertId, who.userId, who.email, reason],
+      );
+    } catch (e) {
+      if ((e as { code?: string }).code === '23505') throw new HttpError(409, 'That alert was already dealt with.');
+      throw e;
+    }
+    await recordAction(tx, who, 'resolve_alert', { creatorId: input.creatorId, alertId, detail: { reason, refund: false } });
+    return { alertId };
   });
 }

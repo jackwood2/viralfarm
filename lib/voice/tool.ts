@@ -18,6 +18,10 @@
 // 6. The charge is reconciled to what ElevenLabs reports it billed (`character-cost` × the rate), exactly, when the
 //    header is present.
 // 7. An alert that cannot be written (the database down) is retried in the background until it is.
+// 8. Every charge is recorded BEFORE it is taken as an attempt awaiting the provider's answer (./attempts.ts,
+//    public.voice_attempts) and settled once when its end is known (answered, returned, not charged, unconfirmed). If
+//    this process dies while a request is in flight, the attempt stays open and lib/ops' raise_voice_unconfirmed raises
+//    the one voice_unconfirmed alert later (REQ-PROD-80); an attempt the scheduler already raised is not raised again.
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -27,6 +31,7 @@ import { resolveInside } from '../runner/workspace';
 import { WORKSPACE } from '../projects/types';
 import { readVoiceConfig, type Env, type VoiceConfig } from './config';
 import { mp3Seconds, speakOnce, wavSeconds, type Attempt } from './elevenlabs';
+import { openVoiceAttempt, settleVoiceAttempt, type AttemptEnd } from './attempts';
 import { AlignmentError, estimateWords, groupWords, type Word } from './words';
 
 type Db = Parameters<typeof chargeUpfront>[0];
@@ -57,8 +62,8 @@ const sleep = (ms: number, signal: AbortSignal) => new Promise<void>((resolve) =
   signal.addEventListener('abort', done);
 });
 
-/** One charge taken before a request: the entry, the credits it took, the dollars it stands for. */
-interface Charge { entryId: number; microCredits: number; usdMicros: number }
+/** One charge taken before a request: the entry, the credits it took, the dollars it stands for, its key (and attempt's). */
+interface Charge { entryId: number; microCredits: number; usdMicros: number; key: string }
 
 /** Backoff of an alert's retries: the next turn of the event loop, then 1 ms, doubling, at most a minute apart. */
 const ALERT_RETRY_FIRST_MS = 0;
@@ -92,6 +97,21 @@ export class ElevenLabsVoice implements VoiceTool {
     const until = Date.now() + maxMs;
     while (this.pendingAlerts > 0 && Date.now() < until) await new Promise((r) => setTimeout(r, 5));
     return this.pendingAlerts === 0;
+  }
+
+  /**
+   * Settles the charge's attempt (./attempts.ts). True: settled now; false: it was already settled (the scheduler
+   * raised it); null: the database failed (logged; the scheduler will settle it, perhaps with an alert).
+   */
+  private async settle(key: string, end: AttemptEnd, ids: Record<string, unknown>): Promise<boolean | null> {
+    try {
+      const now = await settleVoiceAttempt(this.o.db, key, end);
+      if (!now) this.log({ level: 'warn', event: 'voice.attempt_already_settled', detail: { ...ids, end } });
+      return now;
+    } catch (e) {
+      this.log({ level: 'error', event: 'voice.attempt_unsettled', detail: { ...ids, end, error: String((e as Error)?.message ?? e).slice(0, 200) } });
+      return null;
+    }
   }
 
   /** The price of a text in millionths of a dollar, and its length in characters (code points). */
@@ -131,10 +151,13 @@ export class ElevenLabsVoice implements VoiceTool {
     const ids = { projectId: r.projectId, creatorId: r.creatorId, turnId: r.turnId, characters };
 
     // REQ-PROD-61: charged before the request.
+    // The attempt is recorded first (./attempts.ts): a death between the two leaves an open attempt, never a charge
+    // nobody knows about; one that cannot be recorded stops here, before anything is charged.
     const take = async (usd: number, key: string): Promise<Charge | { refused: true; balance: number; price: number }> => {
+      await openVoiceAttempt(this.o.db, { creatorId: r.creatorId, projectId: r.projectId, turnId: r.turnId, chargeKey: key, characters, usdMicros: usd });
       const w = await chargeUpfront(this.o.db, { creatorId: r.creatorId, projectId: r.projectId, kind: 'voice', providerCostUsdMicros: usd, idempotencyKey: key }, { env: this.env as CreditsEnv });
-      if (!w.ok) return { refused: true, balance: w.balanceMicroCredits, price: w.priceMicroCredits };
-      return { entryId: w.entry.id, microCredits: -w.entry.microCredits, usdMicros: usd };
+      if (!w.ok) { await this.settle(key, 'not_charged', ids); return { refused: true, balance: w.balanceMicroCredits, price: w.priceMicroCredits }; }
+      return { entryId: w.entry.id, microCredits: -w.entry.microCredits, usdMicros: usd, key };
     };
     const first = await take(usdMicros, `voice:${r.turnId}:${randomUUID()}`);
     if ('refused' in first) {
@@ -147,7 +170,8 @@ export class ElevenLabsVoice implements VoiceTool {
     let current: Charge | null = first;
     /** Gives a charge back; false (and raised, retried) if the database would not take it: the charge then stands. */
     const giveBack = async (ch: Charge): Promise<boolean> => {
-      try { await returnCharge(this.o.db, { entryId: ch.entryId }); return true; } catch (e) {
+      try { await returnCharge(this.o.db, { entryId: ch.entryId }); await this.settle(ch.key, 'returned', ids); return true; } catch (e) {
+        await this.settle(ch.key, 'return_failed', ids);
         this.log({ level: 'error', event: 'voice.return_failed', detail: { ...ids, entryId: ch.entryId, error: (e as Error)?.message } });
         await this.raise('voice_charge_not_returned', { ...ids, entryId: ch.entryId, microCredits: ch.microCredits, error: String((e as Error)?.message ?? e).slice(0, 300) });
         return false;
@@ -185,7 +209,7 @@ export class ElevenLabsVoice implements VoiceTool {
         a = { kind: 'unknown', why: 'the turn was stopped while the request was in flight', status: null, code: null, requestId: null };
         stopped = true;
       }
-      if (a.kind === 'ok') { ok = a; okCharge = current; current = null; break; }
+      if (a.kind === 'ok') { ok = a; okCharge = current; current = null; await this.settle(okCharge!.key, 'answered', ids); break; }
       const billed = a.kind === 'unknown' ? 'unknown' as const : 'no' as const;
       tries.push({ why: a.why, status: a.status, code: a.code, requestId: a.requestId, billed });
       this.log({ level: 'warn', event: `voice.try_${a.kind}`, detail: { ...ids, try: n + 1, why: a.why, requestId: a.requestId } });
@@ -195,7 +219,9 @@ export class ElevenLabsVoice implements VoiceTool {
         const ch = current!;
         current = null;
         stands += ch.microCredits;
-        await this.raise('voice_unconfirmed', { ...ids, entryId: ch.entryId, microCredits: ch.microCredits, providerCostUsdMicros: ch.usdMicros, why: a.why, status: a.status, requestId: a.requestId, try: n + 1 });
+        // the attempt settled as unconfirmed here; if the scheduler got there first it has raised it already
+        const mine = await this.settle(ch.key, 'unconfirmed', ids);
+        if (mine !== false) await this.raise('voice_unconfirmed', { ...ids, entryId: ch.entryId, microCredits: ch.microCredits, providerCostUsdMicros: ch.usdMicros, why: a.why, status: a.status, requestId: a.requestId, try: n + 1 });
         if (stopped) break;
         return {
           ok: false, refused: 'failed', costMicroCredits: stands,

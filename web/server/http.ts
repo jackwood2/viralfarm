@@ -15,7 +15,8 @@ import { API_CSP, NO_STORE, STATIC_SECURITY_HEADERS } from './headers';
 export { BODY } from './bodies';
 
 export class HttpError extends Error {
-  constructor(readonly status: number, message: string, readonly headers: Record<string, string> = {}) {
+  /** `extra`: plain fields added to the JSON answer beside `error` (never anything secret). */
+  constructor(readonly status: number, message: string, readonly headers: Record<string, string> = {}, readonly extra: Record<string, unknown> = {}) {
     super(message);
   }
 }
@@ -124,7 +125,7 @@ export function creatorMessage(e: ProjectsError, where: string): string {
 /** Maps an error to a status and a message a creator may see. Never the error's internals for a server fault. */
 export function errorResponse(e: unknown, where = 'web'): Response {
   if (e instanceof Unauthenticated) return json({ error: 'Please sign in.' }, 401);
-  if (e instanceof HttpError) return json({ error: e.message }, e.status, e.headers);
+  if (e instanceof HttpError) return json({ ...e.extra, error: e.message }, e.status, e.headers);
   if (e instanceof ProjectsError) {
     const status = ({ invalid: 400, not_found: 404, not_allowed: 409, limit: 409, refused_file: 400, no_credits: 409 } as Record<string, number>)[e.code];
     if (status === 404) return json({ error: 'Not found.' }, 404);

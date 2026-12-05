@@ -3,6 +3,8 @@
 // local runs, marked as such, to be set by Yesh/Jack (docs/DECISIONS-PENDING.md). ALERT_WEBHOOK_URL
 // has no default: without it alerts stay undelivered and the health report says so (REQ-TECH-63).
 
+import { PLACEHOLDER_VOICE_UNCONFIRMED_AFTER_SECONDS } from '../voice/attempts';
+
 export interface OpsConfig {
   /** REQ-TECH-61: an open reservation older than this is listed in the health report. */
   openReservationWarnSeconds: number;
@@ -115,8 +117,17 @@ export const PLACEHOLDER_EXPIRE_PURCHASES_INTERVAL_SECONDS = 5 * 60;
 /** Five minutes, against OPEN_MODEL_CALL_ALERT_MINUTES' 90: an open call is raised within minutes of going stale. */
 export const PLACEHOLDER_RAISE_OPEN_MODEL_CALLS_INTERVAL_SECONDS = 5 * 60;
 
+/** A minute: an attempt left open past VOICE_UNCONFIRMED_AFTER_SECONDS is raised within about a minute. */
+export const PLACEHOLDER_RAISE_VOICE_UNCONFIRMED_INTERVAL_SECONDS = 60;
+
 export interface CreditsTaskConfig {
-  intervals: { charge_pending_model_calls: number; expire_due_purchases: number; raise_open_model_calls: number };
+  intervals: { charge_pending_model_calls: number; expire_due_purchases: number; raise_open_model_calls: number; raise_voice_unconfirmed?: number };
+  /**
+   * REQ-PROD-80: VOICE_UNCONFIRMED_AFTER_SECONDS, how long a voice attempt may await the provider's answer before it is
+   * raised as voice_unconfirmed (lib/voice/attempts.ts). A placeholder, 15 minutes: longer than the tool can wait at the
+   * default settings. Absent (an older literal): the placeholder.
+   */
+  voiceUnconfirmedAfterSeconds?: number;
 }
 
 export function loadCreditsTaskConfig(env: Record<string, string | undefined> = process.env): CreditsTaskConfig {
@@ -125,7 +136,9 @@ export function loadCreditsTaskConfig(env: Record<string, string | undefined> = 
       charge_pending_model_calls: wholeNumber(env, 'CHARGE_PENDING_INTERVAL_SECONDS', 1) ?? PLACEHOLDER_CHARGE_PENDING_INTERVAL_SECONDS,
       expire_due_purchases: wholeNumber(env, 'EXPIRE_PURCHASES_INTERVAL_SECONDS', 1) ?? PLACEHOLDER_EXPIRE_PURCHASES_INTERVAL_SECONDS,
       raise_open_model_calls: wholeNumber(env, 'RAISE_OPEN_MODEL_CALLS_INTERVAL_SECONDS', 1) ?? PLACEHOLDER_RAISE_OPEN_MODEL_CALLS_INTERVAL_SECONDS,
+      raise_voice_unconfirmed: wholeNumber(env, 'RAISE_VOICE_UNCONFIRMED_INTERVAL_SECONDS', 1) ?? PLACEHOLDER_RAISE_VOICE_UNCONFIRMED_INTERVAL_SECONDS,
     },
+    voiceUnconfirmedAfterSeconds: wholeNumber(env, 'VOICE_UNCONFIRMED_AFTER_SECONDS', 1) ?? PLACEHOLDER_VOICE_UNCONFIRMED_AFTER_SECONDS,
   };
 }
 

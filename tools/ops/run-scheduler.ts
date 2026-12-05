@@ -28,8 +28,8 @@
 // Two copies at once are safe: each task runs under a per-task advisory lock (lib/ops/scheduler.ts), so a task due in
 // both runs in one, and the other logs it `busy`. Each copy needs its own pool of poolNeeded(tasks) connections.
 import type pg from 'pg';
-import { servicePool } from '../../lib/db';
-import { createLogger, createScheduler, creditsTasks, errorText, opsTasks, poolNeeded, projectsTasks, type RunOutcome, type ScheduledTask } from '../../lib/ops';
+import { servicePool, waitForDatabase } from '../../lib/db';
+import { createLogger, createScheduler, creditsTasks, errorText, loadWatchConfig, opsTasks, poolNeeded, projectsTasks, startHeartbeat, watchTasks, type RunOutcome, type ScheduledTask } from '../../lib/ops';
 import { LocalDirProjectStore, projectStoreFromEnv } from '../../lib/projects';
 
 function whole(name: string, d: number): number {
@@ -67,10 +67,13 @@ async function main(): Promise<number> {
   // it. Without it the six tasks above run alone.
   const storeDir = process.env.PROJECT_STORE_DIR?.trim();
   const store = process.env.PROJECT_STORE?.trim() ? projectStoreFromEnv(process.env).store : storeDir ? new LocalDirProjectStore(storeDir) : null;
-  const build = (db: pg.Pool): ScheduledTask[] => [...opsTasks(db, { log: logger.log }), ...creditsTasks(db), ...(store ? projectsTasks(db, store) : [])];
+  // watch_programs (chaos finding 5): the other programs' heartbeats, the queue and the model provider, as alerts.
+  const watchConfig = loadWatchConfig(process.env);
+  const build = (db: pg.Pool): ScheduledTask[] => [...opsTasks(db, { log: logger.log }), ...creditsTasks(db), ...(store ? projectsTasks(db, store) : []), ...watchTasks(db, watchConfig)];
   // lib/db's pool: every statement as service_role (`set local role`), never as the login (tests/service-pool.spec.ts).
-  const pool = servicePool(url, { max: poolNeeded(build({} as pg.Pool)) });
-  pool.on('error', (e) => line({ level: 'error', message: 'idle database connection failed', error: errorText(e) }));
+  // A connection that fails, idle or in use, is logged and never ends the process (lib/db's guardPool; chaos finding 1:
+  // a checked-out client's failure used to end the scheduler).
+  const pool = servicePool(url, { max: poolNeeded(build({} as pg.Pool)) + 1, onConnectionError: (e) => line({ level: 'error', message: 'database connection failed', error: errorText(e) }) });
   const ac = new AbortController();
   let stopping = false;
   const stop = (signal: string) => {
@@ -89,7 +92,19 @@ async function main(): Promise<number> {
   process.on('SIGTERM', () => stop('SIGTERM'));
   process.on('SIGINT', () => stop('SIGINT'));
 
+  // Started while the database is down: wait for it, saying so, instead of ending (chaos finding 1). A stop meanwhile
+  // ends the wait.
+  try {
+    await waitForDatabase(pool, { signal: ac.signal, log: (e) => line({ level: e.event === 'db_ready' ? 'info' : 'warn', message: e.event === 'db_ready' ? 'the database answers' : 'waiting for the database', attempt: e.attempt, waitedMs: e.waitedMs, nextTryMs: e.nextTryMs, error: e.error }) });
+  } catch {
+    await pool.end().catch(() => {});
+    line({ level: 'info', message: 'scheduler stopped before the database answered' });
+    return 0;
+  }
   const tasks = build(pool);
+  // The scheduler's own heartbeat (one more connection than the tasks need): the web app's /api/health reads it, so an
+  // outside monitor sees a scheduler that is down.
+  const beat = startHeartbeat(pool, { program: 'scheduler', log: (e) => line({ level: e.event === 'heartbeat_failed' ? 'error' : 'info', message: e.event, error: e.error }) });
   // Every task on its own loop with its own time limit (R-36 of docs/DECISIONS-REVIEW.md): a slow sweep never holds back
   // alert delivery or the charging of pending model calls. Each run's outcome is reported as it ends.
   let schedulerId = '';
@@ -99,6 +114,7 @@ async function main(): Promise<number> {
   try {
     await scheduler.run();
   } finally {
+    await beat.stop(true);
     await pool.end().catch(() => {});
   }
   line({ level: 'info', message: 'scheduler stopped', schedulerId: scheduler.id });

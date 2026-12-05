@@ -49,7 +49,8 @@ describe('retries with a limit', () => {
     api.failNext(1, 'http503', forKey(k));
     api.failNext(1, 'body500', forKey(k));
     await store.put(k, { bytes: Buffer.from('abc') });
-    expect(seen(k).map((r) => r.status)).toEqual([503, 400, 200]);
+    // the last 200 is the size read back after the write (chaos finding 6: a write counts once the store holds it)
+    expect(seen(k).map((r) => r.status)).toEqual([503, 400, 200, 200]);
     api.failNext(1, 'reset', forKey(k));
     api.failNext(1, 'slowdown', forKey(k));
     expect((await store.get(k)).toString()).toBe('abc');

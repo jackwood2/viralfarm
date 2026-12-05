@@ -68,7 +68,7 @@ describe('REQ-MON-12 / 14 each paid invoice starts its billing month', () => {
       renew(h, s.sub, '2027-02', { price: 'price_other' }),
     ];
     const upd = renew(h, s.sub, '2027-02');
-    upd.billing_reason = 'subscription_update';
+    upd.billing_reason = 'subscription_threshold'; // REQ-MON-16: subscription_update is now an upgrade's invoice (tests/req-mon-16.spec.ts)
     const manual = h.stripe.addInvoice({ customer: s.customer, subscription: null, amountPaid: 1900, currency: 'usd', billingReason: 'manual', lines: [{ price: PLAN_PRICE, periodStart: at('2027-02-05'), periodEnd: at('2027-03-05') }] });
     for (const inv of [...bad, upd, manual]) expect((await h.deliver('invoice.paid', inv.id)).body.outcome).toBe('alerted');
     expect(await grantsOf(creatorId)).toEqual(['2027-01']);

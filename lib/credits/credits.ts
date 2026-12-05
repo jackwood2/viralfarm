@@ -21,7 +21,9 @@ export type EntryKind =
   | 'plan_grant'
   | 'purchase'
   | 'rollover_expiry'
-  | 'purchase_expiry';
+  | 'purchase_expiry'
+  | 'free_allowance' // REQ-MON-15: the first accounts' free allowance, once per account
+  | 'plan_change'; // REQ-MON-16: the new plan's monthly credits at an upgrade (plan credits, no month, no trim)
 
 /** Charged after the fact, when the provider's reply has been read (REQ-PROD-61). */
 export type AfterKind = 'model' | 'screening';
@@ -232,7 +234,7 @@ export async function balance(db: Db, creatorId: string, opts: Options = {}): Pr
   );
   if (!rows[0].due) return int(rows[0].b);
   const b = derive(await loadEntries(db as Tx, creatorId, months));
-  return b.plan + b.lots.reduce((t, l) => t + l.remaining, 0) - b.deficit - dueUnexpired(b, rows[0].now as Date);
+  return b.plan + b.free + b.lots.reduce((t, l) => t + l.remaining, 0) - b.deficit - dueUnexpired(b, rows[0].now as Date);
 }
 
 /** REQ-PROD-62: may a model call be sent for this creator? Only while the balance (above) is above zero. */
@@ -695,6 +697,8 @@ export interface BalanceParts {
   planMicroCredits: number;
   /** What is left of purchases not past their expiry instant. */
   boughtMicroCredits: number;
+  /** What is left of the free allowance (REQ-MON-15): never trimmed or expired. */
+  freeMicroCredits: number;
   /** The deficit (0 or more): filled first by whatever arrives. */
   deficitMicroCredits: number;
   /** Every purchase, oldest first. */
@@ -703,7 +707,7 @@ export interface BalanceParts {
 
 /**
  * How the balance is made up (for the team and the payment side; the creator sees one number). Derived from the
- * entries in order (lib/credits/buckets.ts): balance = plan + bought - deficit.
+ * entries in order (lib/credits/buckets.ts): balance = plan + free + bought - deficit.
  */
 export async function balanceParts(db: Db, creatorId: string, opts: Options = {}): Promise<BalanceParts> {
   uuid(creatorId, 'creatorId');
@@ -712,5 +716,117 @@ export async function balanceParts(db: Db, creatorId: string, opts: Options = {}
   const d = derive(rows);
   // C3-2: a purchase past its expiry instant counts for nothing, before its expiry entry is written.
   const bought = d.lots.reduce((t, l) => t + l.remaining, 0) - dueUnexpired(d, at);
-  return { balanceMicroCredits: d.plan + bought - d.deficit, planMicroCredits: d.plan, boughtMicroCredits: bought, deficitMicroCredits: d.deficit, purchases: d.lots };
+  return { balanceMicroCredits: d.plan + d.free + bought - d.deficit, planMicroCredits: d.plan, boughtMicroCredits: bought, freeMicroCredits: d.free, deficitMicroCredits: d.deficit, purchases: d.lots };
+}
+
+// ----------------------------------------------------------------------------------------------
+// REQ-MON-15: the free allowance of the first accounts; REQ-MON-16: an upgrade's grant
+// ----------------------------------------------------------------------------------------------
+
+/** FREE_ALLOWANCE_ACCOUNTS (how many accounts may receive the free allowance): 0 when unset, so nobody receives it. */
+export function freeAllowanceAccounts(env: Env = process.env): number {
+  const raw = env.FREE_ALLOWANCE_ACCOUNTS;
+  if (raw === undefined || raw.trim() === '') return 0;
+  const s = raw.trim();
+  if (!/^\d+$/.test(s) || !Number.isSafeInteger(Number(s))) throw new CreditsError(`FREE_ALLOWANCE_ACCOUNTS must be a whole number of at least 0, got "${raw}"`, 'config');
+  return Number(s);
+}
+
+/** FREE_TIER_CREDITS as the free allowance's amount: 0 when unset (decision 83: no free credits unless the owner sets it). */
+function freeAllowanceCredits(env: Env): number {
+  const raw = env.FREE_TIER_CREDITS;
+  if (raw === undefined || raw.trim() === '') return 0;
+  return readSetting('FREE_TIER_CREDITS', env);
+}
+
+/** The advisory lock key every free-allowance grant takes (a fixed number; nothing else in the code base uses it). */
+const FREE_ALLOWANCE_LOCK = 7_015_015_015;
+
+export type FreeAllowanceResult =
+  | { given: true; seq: number; entry: CreditEntry; duplicate: boolean }
+  | { given: false; why: 'off' | 'count_reached' };
+
+/**
+ * REQ-MON-15: gives the free allowance (FREE_TIER_CREDITS whole credits, kind `free_allowance`) to a creator whose email
+ * the caller has seen confirmed, if fewer than FREE_ALLOWANCE_ACCOUNTS accounts have received it. At most once per
+ * account (free_allowance_grants.creator_id is unique; asked again it returns the first grant, `duplicate: true`), and
+ * the count is never passed: every grant takes one transaction-level advisory lock first, so grants happen one at a
+ * time and the count read under it is exact (free_allowance_grants.seq, unique, from 1, is the order of the accounts).
+ * Both settings at 0 (or unset): nothing is given. The caller must call it only for a confirmed account; it does not
+ * look at the email. The advisory lock is always taken before the creator's (the insert trigger's), so two grants cannot
+ * wait on each other. Called inside a caller's transaction, the lock is held until that transaction ends.
+ */
+export async function grantFreeAllowance(db: Db, input: { creatorId: string }, opts: Options = {}): Promise<FreeAllowanceResult> {
+  const creatorId = uuid(input.creatorId, 'creatorId');
+  const env = opts.env ?? process.env;
+  const accounts = freeAllowanceAccounts(env);
+  const credits = freeAllowanceCredits(env);
+  return atomically(db, async (tx) => {
+    // One grant at a time, across every creator (an advisory lock: service_role holds no UPDATE on the table, which a
+    // table lock in this mode would need). Released at the transaction's end.
+    await tx.query(`select pg_advisory_xact_lock($1)`, [FREE_ALLOWANCE_LOCK]);
+    const had = await tx.query(`select seq, credit_entry_id from public.free_allowance_grants where creator_id = $1`, [creatorId]);
+    if (had.rows.length) {
+      const e = (await tx.query(`select * from credit_entries where id = $1`, [had.rows[0].credit_entry_id])).rows[0];
+      return { given: true as const, seq: int(had.rows[0].seq), entry: toEntry(e), duplicate: true };
+    }
+    if (accounts <= 0 || credits <= 0) return { given: false as const, why: 'off' as const };
+    const n = int((await tx.query(`select count(*) as n from public.free_allowance_grants`)).rows[0].n);
+    if (n >= accounts) return { given: false as const, why: 'count_reached' as const };
+    const amount = microCreditsOf(credits, 'FREE_TIER_CREDITS');
+    const w = await insertOnce(tx, { creatorId, projectId: null, kind: 'free_allowance', microCredits: amount, idempotencyKey: `free_allowance:${creatorId}` }, () => true);
+    await tx.query(
+      `insert into public.free_allowance_grants (seq, creator_id, credit_entry_id, micro_credits) values ($1, $2, $3, $4)`,
+      [n + 1, creatorId, w.entry.id, amount],
+    );
+    return { given: true as const, seq: n + 1, entry: w.entry, duplicate: w.duplicate };
+  });
+}
+
+/**
+ * REQ-PROD-38 (decision 115) with REQ-MON-15: the server has seen this creator's email confirmed by Supabase Auth (the
+ * user's `email_confirmed_at`, from Auth itself, never from the browser). In one transaction: creators.email_confirmed_at
+ * is recorded if it was not (`first`), and the free allowance is given if the account is among the first
+ * FREE_ALLOWANCE_ACCOUNTS (grantFreeAllowance: once, never past the count). Safe to repeat and to call many at once.
+ */
+export async function noteEmailConfirmed(
+  db: Db,
+  input: { creatorId: string; confirmedAt: Date },
+  opts: Options = {},
+): Promise<{ first: boolean; allowance: FreeAllowanceResult }> {
+  const creatorId = uuid(input.creatorId, 'creatorId');
+  if (!(input.confirmedAt instanceof Date) || Number.isNaN(input.confirmedAt.getTime())) throw new CreditsError('confirmedAt must be a date', 'invalid');
+  return atomically(db, async (tx) => {
+    const set = await tx.query(
+      `update public.creators set email_confirmed_at = $2 where id = $1 and email_confirmed_at is null returning id`,
+      [creatorId, input.confirmedAt],
+    );
+    if (!set.rows.length && !(await tx.query(`select 1 from public.creators where id = $1`, [creatorId])).rows.length) {
+      throw new CreditsError(`no creator ${creatorId}`, 'not_found');
+    }
+    return { first: set.rows.length > 0, allowance: await grantFreeAllowance(tx, { creatorId }, opts) };
+  });
+}
+
+/** Who received the free allowance, in order (for the team's page: REQ-MON-15 "how many have been given and to whom"). */
+export async function freeAllowanceGrants(db: Db): Promise<{ seq: number; creatorId: string; microCredits: number; at: Date }[]> {
+  const { rows } = await db.query(`select seq, creator_id, micro_credits, granted_at from public.free_allowance_grants order by seq`);
+  return rows.map((r) => ({ seq: int(r.seq), creatorId: r.creator_id as string, microCredits: int(r.micro_credits), at: r.granted_at as Date }));
+}
+
+/**
+ * REQ-MON-16, an upgrade: the new plan's monthly credits (`monthlyCredits`, whole credits) added as plan credits, kind
+ * `plan_change`, keyed by the paid invoice (`sourceKey`), with NO trim of what the creator holds (the row: "the trim to
+ * the rollover cap of REQ-MON-14 is not applied at an upgrade") and no billing month (the next regular month's turn trims
+ * them like any plan credits). Idempotent by the key. The caller (lib/payments) decides that the invoice is a paid
+ * upgrade of a configured plan.
+ */
+export async function grantPlanChange(db: Db, input: { creatorId: string; monthlyCredits: number; sourceKey: string }): Promise<Written> {
+  const creatorId = uuid(input.creatorId, 'creatorId');
+  const amount = microCreditsOf(wholeAtLeast(input.monthlyCredits, 0, 'monthlyCredits'), 'monthlyCredits');
+  const key = idemKey(`plan_change:${idemKey(input.sourceKey)}`);
+  return atomically(db, async (tx) => {
+    await lockCreator(tx, creatorId);
+    return insertOnce(tx, { creatorId, projectId: null, kind: 'plan_change', microCredits: amount, idempotencyKey: key }, (x) => x.microCredits === amount);
+  });
 }

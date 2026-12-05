@@ -7,7 +7,8 @@
 //   APP_ORIGIN                           this app's own address, e.g. http://localhost:3000 (origin checks, links)
 //   PROJECT_STORE (local | supabase), PROJECT_STORE_DIR or PROJECT_STORE_BUCKET with SUPABASE_SERVICE_ROLE_KEY
 //                                        lib/projects' store, the same as the worker's (store.ts)
-//   SCREENING_URL, SCREENING_SECRET      the worker's screening service (tools/worker/run-worker.ts)
+//   SCREENING_URL, SCREENING_SECRET      the workers' screening services (tools/worker/run-worker.ts): one address, or
+//                                        several separated by commas (server/screener.ts tries the next one)
 //   MEDIA_LINK_SECONDS                   how long a link to a video works (lib/projects: at most 900; 300 if unset)
 //   MEDIA_LINK_SECRET                    PROJECT_STORE=local only: signs this app's own links (store.ts)
 //   STRIPE_* and lib/payments' settings, lib/credits' and lib/projects' settings: read by those modules

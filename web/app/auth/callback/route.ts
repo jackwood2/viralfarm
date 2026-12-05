@@ -9,6 +9,8 @@ import { supabaseServer } from '@/server/supabase';
 import { safeNext } from '@/server/auth';
 import { ensureCreator } from '@/server/session';
 import { config } from '@/server/config';
+import { noteEmailConfirmed } from '@backend/credits';
+import { pool } from '@/server/db';
 
 const OTP_TYPES = new Set(['signup', 'recovery', 'email', 'invite', 'magiclink', 'email_change']);
 
@@ -26,19 +28,26 @@ export async function GET(request: NextRequest): Promise<Response> {
     const tokenHash = q.get('token_hash');
     const type = q.get('type');
     let userId: string | null = null;
+    let confirmedAt: string | null = null;
     if (code) {
       const { data, error } = await supabase.auth.exchangeCodeForSession(code);
       if (error || !data.user) return fail(error?.code ?? 'link_invalid');
       userId = data.user.id;
+      confirmedAt = data.user.email_confirmed_at ?? null;
     } else if (tokenHash && type && OTP_TYPES.has(type)) {
       const { data, error } = await supabase.auth.verifyOtp({ type: type as EmailOtpType, token_hash: tokenHash });
       if (error || !data.user) return fail(error?.code ?? 'link_invalid');
       userId = data.user.id;
+      confirmedAt = data.user.email_confirmed_at ?? null;
     } else {
       // Nothing in the query: an error may be in the fragment, which only the browser sees.
       return NextResponse.redirect(new URL('/auth/error', origin), 303);
     }
-    await ensureCreator(userId);
+    const creatorId = await ensureCreator(userId);
+    // REQ-PROD-38 (decision 115), REQ-MON-15: the account first seen confirmed (Auth's own record of the user who just
+    // signed in): recorded, and the free allowance given if it is among the first accounts. A failure here does not stop
+    // the sign-in: the next guarded request records it (web/server/guard.ts).
+    if (confirmedAt) await noteEmailConfirmed(pool(), { creatorId, confirmedAt: new Date(confirmedAt) }).catch(() => {});
     const to = new URL(type === 'recovery' ? '/reset-password' : next, origin);
     return NextResponse.redirect(to.origin === origin ? to : new URL('/', origin), 303);
   } catch {

@@ -274,6 +274,7 @@ unless `skipSync: true` is passed.
 | `MIN_VIDEO_SECONDS`, `MAX_VIDEO_SECONDS` | 15, 90 | proposed, the same names and defaults as `lib/agent/timeline.ts`; inside every platform limit in `docs/evidence/platform-upload-limits.md` |
 | `FINAL_FPS` | 30 | |
 | `ENCODE_QP`, `ENCODE_THREADS` | 23, 4 | see below |
+| `FINAL_MAX_VIDEO_KBPS` | 6000 | the final's video bitrate cap, kilobits per second, with a buffer of the same size (`REQ-TECH-95`, decision 119: 6000 for now, about 8000 on Supabase's paid plan); 0: no cap. Never applied to a draft. See below |
 | `TIME_CHECK_MODE` | `sampled` | `sampled` or `full`: how a render shows its frames depend only on their time (`REQ-TECH-33`; above) |
 | `TIME_CHECK_SAMPLES` | 6 | `sampled`: frames per segment the sampled page draws: the last, the first and the rest at random (at least 2) |
 | `TIME_CHECK_FRAMES` | 1 | `full`: sampled frames per segment drawn again fresh, on top of the grid frames and the next chunk's first |
@@ -304,6 +305,24 @@ longer than its frames. Presentation times are not changed.
 The cost: at QP 23 the sample film's fast, grainy stretch is about 30 Mbps, against YouTube's guide of about
 8 Mbps for 1080p (a QP of 26 gave about 20 Mbps). The platforms re-encode uploads; whether the size matters
 is open.
+
+**The final's bitrate cap (`REQ-TECH-95`, decision 119).** A final of the longest length must fit the store's
+per-file limit (50 MB on Supabase's Free plan: `docs/evidence/production-choices.md` sections 2 and 4). x264 applies a
+maximum rate (`-maxrate`, `-bufsize`) only under rate control (CRF or a bitrate), never under the constant quantiser the
+segments use, and CRF in the segments would break what the join relies on (above). So the segments and their join are
+unchanged, and a FINAL's joined pictures are then encoded once more, in one piece, at constant quality under the cap
+(`cappedEncodeSettings`: `-crf ENCODE_QP -maxrate <cap>k -bufsize <cap>k`, the segments' GOP, B-frames, thread count and
+time scale) before the audio is attached by the same mux as before. The record carries `videoCap` (the settings, and the
+pictures' bytes before and after) and `bytes`; a draft's `videoCap` is null. The joined pictures before this pass are
+what `REQ-TECH-34` compares with the film drawn in one piece; the delivered final is one encode further from the drawn
+frames. Under the cap a final of `s` seconds holds at most (cap × s + one buffer) / 8 bytes of pictures (the buffer
+starts nearly full), plus 192 kbit/s of audio: 60 s at 6000 is at most 45.75 MB of pictures and 1.44 MB of audio.
+Measured (`tests/req-tech-95.spec.ts`, this machine's browser, ffmpeg 6.1.1): a deliberately busy 3-second film (random
+tiles every frame, a fast sweep) is 2.61 MB capped against 10.50 MB without the cap. The sample film (7 s, the same
+segments joined both ways): 5.12 MB capped (about 5.9 Mbit/s overall) against 15.36 MB without (about 17.6 Mbit/s); its
+draft against the final (lib/render `draftAgainstFinal`, limits 3 and 30 at scale 0.5) reports nothing either way, the
+worst frame measuring mean 2.18 and local 15.56 capped against 1.70 and 15.33 uncapped. The lib/render tool refuses a
+final over `VIDEO_MAX_BYTES` as a backstop.
 
 A draft is drawn at the draft size: the engine's `scale` option draws the canvas, the finishing pass and
 the lettering smaller with the same composition (`engine/README.md`). Measured on 2026-12-04, frames 75 to 89

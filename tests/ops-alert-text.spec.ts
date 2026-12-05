@@ -25,6 +25,7 @@ const NOT_KINDS: Record<string, string> = {
   operation_timeout: 'lib/jobs: a reason passed with provider_calls_unconfirmed',
   deliver_alerts: 'lib/ops/scheduler: a task name',
   raise_open_model_calls: 'lib/ops/scheduler: a task name',
+  raise_voice_unconfirmed: 'lib/ops/scheduler: a task name (it raises voice_unconfirmed)',
   duplicate_event: 'lib/payments: an outcome of handling a notice',
   awaiting_payment: 'lib/payments: an outcome of handling a notice',
   refused_livemode: 'lib/payments: an outcome of handling a notice',

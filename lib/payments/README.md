@@ -34,14 +34,9 @@ old plan keeps it only if its price id is in the list (give it the key you like)
 owner sets prices (R-13 of `docs/DECISIONS-REVIEW.md`). The web app must pass the plan's key to `startPlanCheckout`
 (see "Not built here").
 
-**Changing plans is not built** (upgrade, downgrade, proration): a creator with an active or trialing plan who asks
-for any plan is refused (`already_subscribed`) with "You already have the <key> plan. Changing plans is not available
-yet, so nothing was opened and nothing was charged." A requirement for it must decide: when the change takes effect
-(at once, or at the next renewal); whether Stripe prorates (its default) and so what a proration invoice
-(`billing_reason` `subscription_update`, today raised and not granted) grants; what happens to the month's plan
-credits on an upgrade (top up the difference at once, or wait for the next month) and on a downgrade (keep them, or
-trim to the lower cap at once; decision 84 already says the lower cap applies at the next turn); whether a downgrade
-waits for the period's end; and whether the Stripe portal may offer the change itself.
+**Changing plan** (`REQ-MON-16`, decision 106: as ElevenLabs does it) is `changePlan` (`change.ts`, below). A creator
+with an active plan who asks for the plan page is still refused (`already_subscribed`: "To move to another plan, use
+\"Change plan\" on the credits page"): a second subscription is never opened.
 
 Set-up, once per Stripe account (idempotent; prints ids, never the key):
 
@@ -67,6 +62,24 @@ Set-up, once per Stripe account (idempotent; prints ids, never the key):
 - `startPackCheckout(deps, {creatorId, packKey})`: a pack's hosted page, payment mode, quantity one. Refused
   (`no_paid_plan`) without an active plan (`REQ-MON-13`). The pack's credits and price are recorded with the page.
 - `startPortal(deps, {creatorId})` → `{url}`: Stripe's customer portal (cancel, change card, pay an open invoice).
+- `changePlan(deps, {creatorId, planKey})` → `{kind: 'upgrade' | 'downgrade' | 'downgrade_cancelled' | 'unchanged', from, to,
+  payment?, takesEffectAt?}` (`REQ-MON-16`; `change.ts` quotes the Stripe pages it rests on). The plan paid for now is the
+  price on the subscription's latest PAID invoice (asked of Stripe). **Dearer** (by `priceCents`): one request, the one
+  item's price with `billing_cycle_anchor[type]=now`, `proration_behavior=none`, `payment_behavior=pending_if_incomplete`:
+  Stripe invoices the new price IN FULL now (`billing_reason` `subscription_update`) and a new billing period starts
+  today; if the payment fails nothing changes (Stripe keeps it pending). **Cheaper or equal**: the item's price with
+  `proration_behavior=none` and no anchor reset: nothing is invoiced now; the next renewal (`subscription_cycle`) is at
+  the new price, and its notice turns the month with the NEW plan's cap and grants the new plan's credits. **The paid plan
+  again** while a downgrade waits: the item's price set back, nothing charged. One subscription throughout: two plans are
+  never held. Subscription schedules were not used (two requests and a phase list to carry whole for what one price
+  change does). Measured in test mode with a test clock (`tests/req-mon-16-stripe-test-mode.spec.ts`).
+- What an upgrade's invoice grants (the receiver): only a `paid` invoice, `billing_reason` `subscription_update`, exactly
+  one line of a plan's price, quantity one, `amount_paid` = that plan's FULL price: lib/credits' `grantPlanChange` (the
+  new plan's monthly credits ADDED, no trim), recorded in `payments_grants` as kind `plan_change` with its `price_id`.
+  Anything else (a proration amount, two lines, a price not on sale) is raised and grants nothing. Its notice arriving
+  after a later month already started is raised (`payment_late_invoice`), not granted. Every plan grant now records the
+  price it was paid at (`payments_grants.price_id`), so `planFor` tells the plan paid for (`paidPlanKey`) and when a
+  waiting downgrade takes effect (`changesAt`).
 - `ensureCustomer`, `customerOf`: the creator's Stripe customer, made once (Stripe idempotency key per creator), no
   name or email sent.
 - `planFor(db, creatorId, {dbRole?, env?})` → `{active, status, renewsAt, cancelAtPeriodEnd, planKey}` (`planKey`: our

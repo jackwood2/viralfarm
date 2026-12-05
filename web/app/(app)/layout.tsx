@@ -7,6 +7,8 @@ import { requireCreator, type Creator } from '@/server/session';
 import { balanceView } from '@/server/views';
 import { BalanceBadge } from '@/components/BalanceBadge';
 import { BALANCE_POLL_MS } from '@/server/constants';
+import { accountState } from '@/server/guard';
+import { AccountNote } from '@/components/AccountNote';
 
 export const dynamic = 'force-dynamic';
 
@@ -18,6 +20,7 @@ export default async function AppLayout({ children }: { children: ReactNode }) {
     redirect('/sign-in');
   }
   const b = await balanceView(c.creatorId);
+  const account = await accountState(c); // REQ-PROD-38, 79: the note shown when unconfirmed or blocked
   return (
     <>
       <header className="top">
@@ -29,7 +32,10 @@ export default async function AppLayout({ children }: { children: ReactNode }) {
         <span className="muted">{c.email}</span>
         <form method="post" action="/auth/signout"><button type="submit">Sign out</button></form>
       </header>
-      <main>{children}</main>
+      <main>
+        <AccountNote confirmed={account.confirmed} blocked={account.blocked} email={c.email} />
+        {children}
+      </main>
     </>
   );
 }

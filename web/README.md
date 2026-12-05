@@ -90,6 +90,34 @@ Finding a creator by email uses Supabase Auth's admin API with `SUPABASE_SERVICE
 team's code (`server/team/`, `components/team/`, `app/vfteam/`, `app/api/team/`) is imported by no creator route; the
 proxy imports only the list check (`server/team/members.ts`).
 
+## Unconfirmed and blocked accounts (`REQ-PROD-38`, `REQ-PROD-79` as amended)
+
+`server/guard.ts` `requireCanWork(creator)` runs on every route that starts, continues, re-makes or buys (`POST
+/api/projects`, `/api/projects/:id/send` (idea, answer, notes, resume, remake), `/api/projects/:id/references`,
+`/api/payments/checkout`, `/api/payments/change`): 403 with a plain note (`accountBlocked`, or `needsConfirmation` with
+`resend: '/auth/resend'`). Reading, stopping, deleting and the portal stay allowed. Confirmation is Supabase Auth's own
+`email_confirmed_at` of the session's user (`supabase.auth.getUser()`, the session's own token), recorded once on
+`creators.email_confirmed_at` with lib/credits' `noteEmailConfirmed` (which gives the free allowance, `REQ-MON-15`); the
+sign-in callback records it too. Every signed-in page shows `components/AccountNote.tsx` (the note, and "Send the link
+again"); `/api/me` answers `account: {confirmed, blocked}`.
+
+## Changing plan (`REQ-MON-16`)
+
+The credits page lists the plans (`PLANS`) and, on an active plan, a button per other plan (`POST /api/payments/change
+{plan}`: lib/payments' `changePlan`); it shows a waiting downgrade ("It changes to ... on ...") with "Keep <plan>". Without
+a plan and with several on sale: one subscribe button per plan (`{kind: 'plan', plan}`).
+
+## The team's page: added for `REQ-PROD-79` as amended
+
+On `/team/creators/:id`: the account (email confirmed, free allowance, blocked or not, the last block or unblock with who
+and why) and the block / unblock form (`POST /api/team/block {creatorId, action, reason}`: lib/projects' block, recorded
+as `block` / `unblock`); "Mark an alert as dealt with, without a refund" (`POST /api/team/alert {creatorId, alertId,
+reason}`: `alert_resolutions` with no refund entry, recorded as `resolve_alert`); the latest 500 log lines of the creator's
+projects WITHOUT content (`team_logs.log_lines`, the database's one definition, shared with the agents' door); and per
+project a link to `/team/creators/:id/projects/:projectId`: that project's log lines WITH content, what the creator sent
+and the conversation's record (recorded as `view_project_detail`). On `/team`: how many accounts received the free
+allowance, of how many allowed, and which.
+
 ## Tests
 
 `tests/req-prod-38` ... `41`, `73` ... `77`, `tests/req-tech-91`, `92`, `tests/web-fix-surface` (each its own vitest

@@ -23,7 +23,8 @@ neither reads nor writes. Tables: `supabase/migrations/20261204060000_credits.sq
 | `BOUGHT_CREDITS_MONTHS` | Months after purchase at which what is left of a purchase expires (`REQ-MON-14` as amended); default 12. **Read when a purchase is made and recorded on it** (`expires_after_months`): a later change re-dates nothing already bought | months, ≥ 1 |
 | `OPEN_MODEL_CALL_ALERT_MINUTES` | A model call open longer than this is raised to the team (`raiseOpenModelCalls`, the health report); default 90, longer than the gateway's `providerMaxMs` and its close retries | minutes, ≥ 1 |
 
-`FREE_TIER_CREDITS` stays a setting at 0 (`DECISIONS-PENDING` 83): nothing is built for a free tier.
+`FREE_TIER_CREDITS` is the free allowance's amount (`REQ-MON-15`, below); `FREE_ALLOWANCE_ACCOUNTS` (0 when unset) how
+many accounts may receive it. Both 0 (or unset): nobody receives anything (decision 83 stands until the owner sets them).
 
 An unset (without a default) or malformed setting throws `CreditsError` (`code: 'config'`) naming it, before anything is
 written. Because they are read on each call, a change takes effect without a code change.
@@ -139,6 +140,28 @@ direct SQL writer alike; through a pool the loser is refused for lack of cover.
 - `formatCredits(microCredits, decimals = 0)` — for display only: rounded **down**, so a balance never
   shows as more than it is (12.99 → "12", −0.4 → "−1").
 
+## The free allowance (`REQ-MON-15`) and an upgrade's grant (`REQ-MON-16`)
+
+- `noteEmailConfirmed(db, {creatorId, confirmedAt})` → `{first, allowance}`: the web app calls it when it first sees the
+  creator's email confirmed by Supabase Auth (`REQ-PROD-38` as amended: web/server/guard.ts, the sign-in callback). In
+  one transaction: `creators.email_confirmed_at` recorded (fixed once set: a trigger), and `grantFreeAllowance`.
+- `grantFreeAllowance(db, {creatorId})` → `{given: true, seq, entry, duplicate}` or `{given: false, why: 'off' | 'count_reached'}`:
+  `FREE_TIER_CREDITS` whole credits as an entry of kind **`free_allowance`**, to the first `FREE_ALLOWANCE_ACCOUNTS`
+  accounts, in the order they were seen confirmed (`free_allowance_grants.seq`, 1, 2, ...). **At most once per account**
+  (unique creator in `free_allowance_grants`, and a unique index on the kind per creator in `credit_entries`, whoever
+  writes); **the count is never passed**: every grant takes one transaction-level advisory lock (`7015015015`) before it
+  counts, so grants happen one at a time (twenty at once with a count of 3: exactly three; `tests/req-mon-15.spec.ts`).
+  The caller must only call it for a confirmed account. `freeAllowanceGrants(db)`: who received it, in order (the team's
+  page). Tables: `supabase/migrations/20261205130000_free_allowance_and_plan_change.sql`.
+- **Spending order and expiry of the free credits: the Orchestrator's proposal, awaiting the owner** (the row: "spent
+  after plan credits and before bought ones, and do not expire"): a charge draws plan credits, then free credits, then
+  the oldest purchase; the month's turn (`rollover`, `startBillingMonth`) and a plan's end (`endPlan`) take plan credits
+  only, so free credits are never trimmed; they never expire. `balanceParts` reports them (`freeMicroCredits`).
+- `grantPlanChange(db, {creatorId, monthlyCredits, sourceKey})`: an upgrade's grant (lib/payments, from the paid
+  invoice): the new plan's monthly credits as **plan credits**, kind **`plan_change`**, keyed `plan_change:<invoice>`,
+  with no billing month and **no trim** of what the creator holds; the next regular month's turn trims them like any plan
+  credits.
+
 ## Plan credits and bought credits (`buckets.ts`)
 
 The balance is one number, the sum of the entries. Which part of it is plan credits, what is left of each
@@ -148,8 +171,10 @@ order (exact, append-only; checked against the sum every time):
 - **Arriving credits fill the deficit first** (`REQ-PROD-62`, `REQ-MON-13`): a grant or a refund, then the
   rest is plan credits; a purchase, then the rest is that purchase's lot; a voice return, then the rest goes
   back to the purchase lots its voice charge drew from (if not past their expiry), then plan credits.
-- **A charge draws plan credits first, then the oldest purchase** not yet past its expiry time, then becomes
-  a deficit (`DECISIONS-PENDING` 82: what expires soonest is used first).
+- **A charge draws plan credits first, then the free allowance's credits (`REQ-MON-15`), then the oldest purchase** not
+  yet past its expiry time, then becomes a deficit (`DECISIONS-PENDING` 82, 106). A `plan_change` arrives as plan
+  credits, a `free_allowance` as free credits; a voice return goes back to its purchase lots, then to the free credits
+  its charge drew, then to plan credits. `credits_read.due_unexpired` (the SQL port) was replaced with the same rules.
 - **A `rollover_expiry` takes plan credits only.** A **`purchase_expiry`** takes what is left of its lot.
 - Refunds are plan credits (the cap counts them; they expire at the turn of a creator without a plan).
 

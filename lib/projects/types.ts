@@ -100,6 +100,13 @@ export interface VersionRenderer {
 export interface SessionRecordStore { // backs the SDK's SessionStore; lib/projects implements it on Postgres
   append(projectId: string, sessionId: string, entries: unknown[]): Promise<void>;
   load(projectId: string, sessionId: string): Promise<unknown[] | null>;
+  /**
+   * Optional (chaos finding 2): waits up to `timeoutMs` for every batch of the project still being retried to be
+   * written; what is still unwritten then is given up and the record marked incomplete. True: all written.
+   */
+  flush?(projectId: string, timeoutMs: number): Promise<boolean>;
+  /** Optional: gives up the project's unwritten batches WITHOUT marking (the lease was lost: another worker owns the record). */
+  drop?(projectId: string, why: string): void;
 }
 
 /**

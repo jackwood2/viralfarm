@@ -6,7 +6,8 @@
 // entries, projects, alerts and payment records directly (no read function for them exists in lib/credits, lib/ops or
 // lib/payments; lib/ops is not changed here). Alerts are about a creator when their detail names the creator
 // (`creatorId`, or `creator` in lib/payments' alerts) or one of the creator's projects (`projectId`).
-import { balanceParts, creatorReport, projectReport, COST_KINDS, type CostKind } from '@backend/credits';
+import { balanceParts, creatorReport, freeAllowanceAccounts, freeAllowanceGrants, projectReport, COST_KINDS, type CostKind } from '@backend/credits';
+import { blockState } from '@backend/projects';
 import { planFor } from '@backend/payments';
 import { pool, DB_ROLE } from '../db';
 import { emailOfUser, userIdByEmail } from './auth-admin';
@@ -137,7 +138,7 @@ export interface TeamEntry {
 
 export async function creatorOverview(creatorId: string) {
   const db = pool();
-  const c = (await db.query(`select id, user_id, created_at from public.creators where id = $1`, [creatorId])).rows[0];
+  const c = (await db.query(`select id, user_id, created_at, email_confirmed_at from public.creators where id = $1`, [creatorId])).rows[0];
   if (!c) return null;
   const parts = await balanceParts(db, creatorId);
   const entries = (await db.query(
@@ -191,7 +192,14 @@ export async function creatorOverview(creatorId: string) {
   )).rows.map((g) => ({ kind: g.kind as string, billingMonth: g.billing_month as string | null, at: (g.created_at as Date).toISOString(), entryId: Number(g.credit_entry_id) }));
   const customer = (await db.query(`select 1 from public.payments_customers where creator_id = $1`, [creatorId])).rows.length > 0;
   return {
-    creator: { id: c.id as string, userId: c.user_id as string, createdAt: (c.created_at as Date).toISOString(), email: await emailOfUser(c.user_id).catch(() => null) },
+    creator: {
+      id: c.id as string, userId: c.user_id as string, createdAt: (c.created_at as Date).toISOString(), email: await emailOfUser(c.user_id).catch(() => null),
+      emailConfirmedAt: c.email_confirmed_at ? (c.email_confirmed_at as Date).toISOString() : null,
+    },
+    block: await blockState(db, creatorId),
+    freeAllowance: (await db.query(`select seq, micro_credits, granted_at from public.free_allowance_grants where creator_id = $1`, [creatorId])).rows
+      .map((r) => ({ seq: Number(r.seq), microCredits: Number(r.micro_credits), at: (r.granted_at as Date).toISOString() }))[0] ?? null,
+    logs: await logLines(creatorId, null, false, 500),
     balance: parts,
     entries,
     projects,
@@ -202,3 +210,55 @@ export async function creatorOverview(creatorId: string) {
 }
 
 export type CreatorOverview = NonNullable<Awaited<ReturnType<typeof creatorOverview>>>;
+
+export interface LogLine {
+  at: string;
+  projectId: string | null;
+  turnId: string | null;
+  kind: string;
+  name: string | null;
+  durationMs: number | null;
+  outcome: string | null;
+  detail: Record<string, unknown>;
+}
+
+/**
+ * REQ-PROD-79 as amended: the log lines of a creator's projects (each turn, each tool used with its duration and
+ * outcome, each command, container and model call, each error and alert), from the database's one definition
+ * (team_logs.log_lines, supabase/migrations/20261205130200_team_agent_reads.sql). Without `content`, no film content,
+ * tool input, command text or what the creator was shown; with it (one project's detail, on asking), all of them.
+ * The newest `limit` lines, oldest first.
+ */
+export async function logLines(creatorId: string, projectId: string | null, content: boolean, limit = 500): Promise<LogLine[]> {
+  const { rows } = await pool().query(
+    `select * from (select * from team_logs.log_lines($1::uuid, $2::uuid, $3::boolean) l order by l.at desc limit $4) x order by x.at, x.kind`,
+    [creatorId, projectId, content, limit],
+  );
+  return rows.map((r) => ({
+    at: (r.at as Date).toISOString(), projectId: r.project_id, turnId: r.turn_id, kind: r.kind, name: r.name,
+    durationMs: r.duration_ms === null ? null : Number(r.duration_ms), outcome: r.outcome, detail: (r.detail ?? {}) as Record<string, unknown>,
+  }));
+}
+
+/** One project of the creator, with its content (asked for by a person: recorded by the page). Null when not theirs. */
+export async function projectDetail(creatorId: string, projectId: string) {
+  const db = pool();
+  const p = (await db.query(`select id, title, status, created_at, deleted_at, content_removed_at from public.projects where id = $1 and creator_id = $2`, [projectId, creatorId])).rows[0];
+  if (!p) return null;
+  const inputs = (await db.query(`select id, kind, wants, payload, screening, refusal_reason, created_at from public.project_inputs where project_id = $1 order by created_at`, [projectId])).rows;
+  const record = (await db.query(`select seq, created_at, entry from public.project_session_entries where project_id = $1 order by seq limit 2000`, [projectId])).rows;
+  return {
+    project: { id: p.id as string, title: p.title as string | null, status: p.status as string, createdAt: (p.created_at as Date).toISOString(), deletedAt: p.deleted_at ? (p.deleted_at as Date).toISOString() : null },
+    inputs: inputs.map((i) => ({ id: i.id as string, kind: i.kind as string, wants: i.wants as string | null, payload: i.payload, screening: i.screening as string, refusal: i.refusal_reason as string | null, at: (i.created_at as Date).toISOString() })),
+    record: record.map((e) => ({ seq: Number(e.seq), at: (e.created_at as Date).toISOString(), entry: e.entry })),
+    logs: await logLines(creatorId, projectId, true, 2000),
+  };
+}
+
+/** REQ-MON-15: how many accounts received the free allowance, of how many allowed, and to whom (in order). */
+export async function freeAllowanceSummary() {
+  const grants = await freeAllowanceGrants(pool());
+  let allowed: number | null = null;
+  try { allowed = freeAllowanceAccounts(); } catch { allowed = null; }
+  return { allowed, given: grants.map((g) => ({ seq: g.seq, creatorId: g.creatorId, microCredits: g.microCredits, at: g.at.toISOString() })) };
+}

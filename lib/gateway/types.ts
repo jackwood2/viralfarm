@@ -103,6 +103,17 @@ export interface GatewayLogEntry {
   ms?: number;
 }
 
+/** What the gateway saw of the provider over a recent window (providerHealth; chaos finding 5). */
+export interface ProviderHealth {
+  windowMs: number;
+  /** Requests whose fate was known in the window (headers received, or cut before them). */
+  requests: number;
+  /** Of them: answered 429, 5xx or 529, or not answered at all (unreachable, cut, stalled before the headers). */
+  failed: number;
+  /** Of them: headers later than providerSlowMs. */
+  slow: number;
+}
+
 export interface GatewayOptions {
   /** Where requests go: https://api.anthropic.com in production, a stand-in in tests. */
   upstreamBaseUrl: string;
@@ -158,6 +169,22 @@ export interface GatewayOptions {
    * until it is complete.
    */
   providerStallMs?: number;
+  /**
+   * Chaos finding 3: for a request asking for a STREAMED reply (`"stream": true`, as the Agent SDK sends), the longest
+   * the provider may take to send the reply's headers, and the longest it may then send nothing. A streamed reply's
+   * headers come before the model's work (the reply is written as it is made), and the stream carries `ping` events
+   * through pauses, so a hung provider is told apart in about a minute, not in providerStallMs (meant for a non-streamed
+   * reply, which sends nothing until it is complete). Defaults 60,000 and 120,000 ms: PLACEHOLDERS (no measurement of
+   * the provider's time to first byte is in docs/evidence; set from the deployed system's own timings). Past either, the
+   * call is cut and abandoned (raised, charged nothing: the provider sent no reply), and the Agent SDK tries again.
+   */
+  providerFirstByteMs?: number;
+  providerStreamStallMs?: number;
+  /**
+   * Chaos finding 5: a reply whose headers took longer than this is counted as slow in providerHealth(). Default
+   * 20,000 ms (a PLACEHOLDER).
+   */
+  providerSlowMs?: number;
   /**
    * The longest a reply may take from forwarding to its end, however steadily it arrives. Default 60 minutes: the
    * largest reply is 128,000 output tokens (evidence provider-prices 1.2), which at an assumed 40 tokens a second

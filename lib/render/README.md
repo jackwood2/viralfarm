@@ -86,7 +86,11 @@ the check limits) and lib/host's (`JOB_RENDER_CPUS`, `JOB_RENDER_MEMORY_MB`, ...
 7. **Checks are reports; only technical faults refuse** (`./checks.ts`, lib/pipeline's measurements, its thresholds,
    not copies). Refused (`technical`, with each fault named): the video does not play; the wrong size; the wrong
    length (frame count, frame rate, `MIN_VIDEO_SECONDS` / `MAX_VIDEO_SECONDS`); no sound or a silent track (the film
-   always declares the voice); frames that depend on what was drawn before (REQ-TECH-33, the worker's time check).
+   always declares the voice); frames that depend on what was drawn before (REQ-TECH-33, the worker's time check);
+   a final larger than `VIDEO_MAX_BYTES` (`file_too_large`, REQ-TECH-95; checked only when that setting is set, which
+   lib/projects requires anyway), with its size and bitrate told to the agent and that its rendering time was charged
+   like any render's (decision 72). A draft is never refused for its size. The final's bitrate itself is capped by the
+   worker (`FINAL_MAX_VIDEO_KBPS`, worker/README.md), so this refusal is the backstop for a cap set too high.
    Reported with where and how much: blank or unchanging picture, bands, still stretches, clipped sound, frame
    geometry, a beat's subject out of frame, no hook text, a shot out of sync with its first word, a declared cut not
    seen, a cut no shot declares, the draft against a full-size render of the same frames, and on a final, the draft

@@ -63,17 +63,19 @@ const here = (): string => (typeof __dirname === 'string' ? __dirname : path.dir
 /**
  * ./instructions.md, then the engine's guide (the whole engine API the agent may use). instructions.md holds two
  * alternative passages, `<!-- commands -->...<!-- /commands -->` and `<!-- no commands -->...<!-- /no commands -->`:
- * the first is kept when the turn offers run_command (REQ-PROD-72), the second otherwise; the markers never reach the model.
+ * the first is kept when the turn offers run_command (REQ-PROD-72), the second otherwise; and one passage
+ * `<!-- report -->...<!-- /report -->`, kept only when the agent has report_problem (REQ-PROD-81). The markers never
+ * reach the model.
  */
-export function defaultSystemPrompt(o: { commands?: boolean } = {}): string {
+export function defaultSystemPrompt(o: { commands?: boolean; report?: boolean } = {}): string {
   const dir = here();
   const raw = fs.readFileSync(path.join(dir, 'instructions.md'), 'utf8').trimEnd();
-  const keep = o.commands ? 'commands' : 'no commands';
-  const drop = o.commands ? 'no commands' : 'commands';
-  const instructions = raw
-    .replace(new RegExp(`<!-- ${drop} -->[\\s\\S]*?<!-- /${drop} -->\\n?`, 'g'), '')
-    .replace(new RegExp(`<!-- /?${keep} -->\\n?`, 'g'), '')
-    .replace(/\n{3,}/g, '\n\n');
+  const keep = [o.commands ? 'commands' : 'no commands', ...(o.report ? ['report'] : [])];
+  const drop = [o.commands ? 'no commands' : 'commands', ...(o.report ? [] : ['report'])];
+  let instructions = raw;
+  for (const d of drop) instructions = instructions.replace(new RegExp(`<!-- ${d} -->[\\s\\S]*?<!-- /${d} -->\\n?`, 'g'), '');
+  for (const k of keep) instructions = instructions.replace(new RegExp(`<!-- /?${k} -->\\n?`, 'g'), '');
+  instructions = instructions.replace(/\n{3,}/g, '\n\n');
   const guide = fs.readFileSync(path.resolve(dir, '../../engine/GUIDE.md'), 'utf8').trim();
   return `${instructions}\n\n${guide}\n`;
 }
@@ -132,7 +134,7 @@ function checkInput(i: RunTurnInput): string | null {
 }
 
 export function createSdkRunner(o: SdkRunnerOptions): Runner {
-  const prompts = new Map<boolean, string>();
+  const prompts = new Map<string, string>();
   const log = (e: RunnerLogEntry) => { try { o.log?.(e); } catch { /* a logger's fault is not the turn's */ } };
   return {
     async runTurn(input: RunTurnInput, hooks: TurnHooks): Promise<RunTurnResult> {
@@ -143,8 +145,10 @@ export function createSdkRunner(o: SdkRunnerOptions): Runner {
       try { cfg = readRunnerConfig(o.settings ?? process.env); } catch (e) { return fail(`configuration: ${(e as Error).message}`); }
       if (input.signal.aborted) return fail('aborted');
       const withCommands = !!input.commands;
-      let prompt = o.systemPrompt ?? prompts.get(withCommands);
-      if (prompt === undefined) { prompt = defaultSystemPrompt({ commands: withCommands }); prompts.set(withCommands, prompt); }
+      const withReport = !!o.tools.reporter;
+      const promptKey = `${withCommands}:${withReport}`;
+      let prompt = o.systemPrompt ?? prompts.get(promptKey);
+      if (prompt === undefined) { prompt = defaultSystemPrompt({ commands: withCommands, report: withReport }); prompts.set(promptKey, prompt); }
       return runOne(input, hooks, cfg, prompt);
     },
   };
@@ -177,6 +181,8 @@ export function createSdkRunner(o: SdkRunnerOptions): Runner {
         ENABLE_TOOL_SEARCH: 'false',
         ...(cfg.maxOutputTokens ? { CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(cfg.maxOutputTokens) } : {}),
         ...(cfg.promptCache1h ? { ENABLE_PROMPT_CACHING_1H: '1' } : {}),
+        // AGENT_THINKING=disabled: the CLI's own switch (measured: the SDK's thinking option alone did not stop it)
+        ...(cfg.thinking?.type === 'disabled' ? { CLAUDE_CODE_DISABLE_THINKING: '1' } : {}),
       });
       o.onAgentEnvironment?.({ ...env });
 
@@ -185,6 +191,7 @@ export function createSdkRunner(o: SdkRunnerOptions): Runner {
         restoredFinal: input.restoredFinal ?? null,
         checkWrite: hooks.checkWrite ? (p: string, b: number) => hooks.checkWrite!(p, b) : undefined,
         commands: input.commands ?? null,
+        reportsPerTurn: cfg.reportsPerTurn,
         signal: ac.signal, tools: o.tools, lowCreditsThresholdMicroCredits: cfg.lowCreditsThresholdMicroCredits,
         onSavePoint: (label: string) => hooks.onSavePoint(label),
         onToolOutput: (out: Parameters<TurnHooks['onToolOutput']>[0]) => (hooks.onToolOutput ? hooks.onToolOutput(out) : Promise.reject(new Error('the host takes no tool outputs'))),
@@ -230,6 +237,8 @@ export function createSdkRunner(o: SdkRunnerOptions): Runner {
           sessionStoreFlush: 'eager',
           maxTurns: cfg.maxTurns,
           ...(cfg.effort ? { effort: cfg.effort } : {}),
+          // AGENT_THINKING (./config.ts): unset passes nothing, so the SDK's own default holds, as before
+          ...(cfg.thinking ? { thinking: cfg.thinking } : {}),
           ...(input.sessionId ? { resume: input.sessionId } : {}),
           ...(o.pathToClaudeCodeExecutable ? { pathToClaudeCodeExecutable: o.pathToClaudeCodeExecutable } : {}),
           ...(o.spawnClaudeCodeProcess ? { spawnClaudeCodeProcess: o.spawnClaudeCodeProcess } : {}),

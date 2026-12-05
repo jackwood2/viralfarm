@@ -32,7 +32,7 @@ export { health, type HealthReport, type HealthOptions, type FailureShare, type 
 export { jobHistory, type JobHistory, type HistoryEvent, type HistoryEventKind } from './history';
 export { costReport, type CostReport, type CostFigures, type StageCost, type FinishedJobsSummary, type ProviderCallsLine } from './costs';
 export { reconcileProviderTotals, type ReconcileInput, type ReconcileResult } from './reconcile';
-export { deliverAlerts, alertPayload, backoffSeconds, ALERT_SENTENCES, type AlertPayload, type SafeValue, type DeliverOptions, type DeliverResult } from './alerts';
+export { deliverAlerts, alertPayload, backoffSeconds, ALERT_SENTENCES, AGENT_REPORT_ALERT, alertingProblemReporter, type AlertPayload, type SafeValue, type DeliverOptions, type DeliverResult } from './alerts';
 export {
   createScheduler,
   runScheduler,
@@ -49,3 +49,6 @@ export {
   type RunOutcome,
   type TaskSummary,
 } from './scheduler';
+// Chaos finding 5: heartbeats of every program, and the scheduler's watch over them.
+export { startHeartbeat, heartbeatEveryMs, type Heartbeat, type HeartbeatOptions } from './heartbeat';
+export { watchTasks, watchPrograms, loadWatchConfig, WATCH_DEFAULTS, type WatchConfig } from './watch';

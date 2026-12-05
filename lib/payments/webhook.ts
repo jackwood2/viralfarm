@@ -13,8 +13,9 @@
 //     event's own record) is made in ONE database transaction. A crash before the commit leaves nothing, and
 //     Stripe's next delivery does it all; after the commit, a delivery again does nothing.
 //
-// What a payment grants is decided from our own settings and records, never from the notice: a plan invoice grants
-// its plan's monthly credits (the plan found by the line's price id in the list of plans, decision 103) through
+// What a payment grants is decided from our own settings and records, never from the notice: an upgrade's paid invoice
+// (billing_reason subscription_update, REQ-MON-16) adds its plan's monthly credits with no trim (lib/credits
+// grantPlanChange); any other plan invoice grants its plan's monthly credits (the plan found by the line's price id in the list of plans, decision 103) through
 // lib/credits' startBillingMonth, with that plan's cap, for the billing month its plan line's period starts in (UTC),
 // and only if the invoice is paid, quantity one, at that plan's price and currency.
 //
@@ -28,7 +29,7 @@
 // taken back (the owner decides; DECISIONS-PENDING 92: "refunds and disputes are handled by hand for the pilot").
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type pg from 'pg';
-import { endPlan, purchaseCredits, startBillingMonth } from '../credits';
+import { endPlan, grantPlanChange, purchaseCredits, startBillingMonth } from '../credits';
 import { MICRO_CREDITS_PER_CREDIT } from '../credits/money';
 import type { Tx } from '../credits/db';
 import { planOfPrice, readPlans, readWebhookSecret, type Env, type PlanSetting } from './config';
@@ -427,6 +428,8 @@ const alertOnly = (kind: string, creatorId: string | null, detail: Record<string
 };
 
 const GRANTING_REASONS = new Set(['subscription_create', 'subscription_cycle']);
+/** REQ-MON-16: an upgrade's invoice (the item's price changed with the billing cycle reset now: lib/payments/change.ts). */
+const UPGRADE_REASON = 'subscription_update';
 
 /** Stripe statuses of a subscription whose plan has ended (decision 102). `unpaid`: lapsed after Stripe's retries. */
 export const ENDED_STATUSES = ['canceled', 'incomplete_expired', 'unpaid'] as const;
@@ -472,7 +475,8 @@ async function prepareInvoicePaid(deps: WebhookDeps, invoiceId: string, env: Env
   if (inv.status !== 'paid') return alertOnly('payment_invoice_not_paid', creatorId, { invoice: inv.id, status: inv.status });
   const subscriptionId = invoiceSubscription(inv);
   if (!subscriptionId) return alertOnly('payment_unexpected_invoice', creatorId, { invoice: inv.id, why: 'not a subscription invoice' });
-  if (!GRANTING_REASONS.has(String(inv.billing_reason))) {
+  const upgrade = inv.billing_reason === UPGRADE_REASON;
+  if (!GRANTING_REASONS.has(String(inv.billing_reason)) && !upgrade) {
     return alertOnly('payment_unexpected_invoice', creatorId, { invoice: inv.id, why: `billing_reason ${String(inv.billing_reason)}` });
   }
   const lines: any[] = Array.isArray(inv.lines?.data) ? inv.lines.data : [];
@@ -522,8 +526,9 @@ async function prepareInvoicePaid(deps: WebhookDeps, invoiceId: string, env: Env
     const others = await otherActiveSubscriptions(tx, creatorId, subscriptionId);
     if (others.length) await ctx.alert('payment_second_subscription', { creator: creatorId, ...detail, others });
     // A month already started (a second subscription, or a new subscription in the month a cancelled one was paid
-    // for): the payment is not turned into a second grant of the month; the team decides (a refund by hand).
-    const started = await tx.query(
+    // for): the payment is not turned into a second grant of the month; the team decides (a refund by hand). Not for an
+    // upgrade: it starts a billing month of its own within the calendar month already granted (REQ-MON-16).
+    const started = upgrade ? { rows: [] } : await tx.query(
       `select 1 from public.credit_entries where creator_id = $1 and kind = 'plan_grant' and billing_month = $2`,
       [creatorId, billingMonth],
     );
@@ -541,6 +546,18 @@ async function prepareInvoicePaid(deps: WebhookDeps, invoiceId: string, env: Env
       await ctx.alert('payment_late_invoice', { creator: creatorId, ...detail, laterMonth: later.rows[0].billing_month });
       return { outcome: 'alerted', creatorId, detail: { ...detail, reason: 'payment_late_invoice' } };
     }
+    // REQ-MON-16, an upgrade: paid in full, a new billing month from the change; the new plan's monthly credits are
+    // ADDED to what the creator holds, with no trim (lib/credits grantPlanChange), keyed by the invoice. The next
+    // regular month's turn trims them like any plan credits.
+    if (upgrade) {
+      const w = await grantPlanChange(tx, { creatorId, monthlyCredits: plan.monthlyCredits, sourceKey: inv.id });
+      await tx.query(
+        `insert into public.payments_grants (kind, creator_id, source_id, event_id, credit_entry_id, price_id) values ('plan_change', $1, $2, $3, $4, $5)`,
+        [creatorId, inv.id, ctx.event.id, w.entry.id, plan.priceId],
+      );
+      const planEnd = endedSub ? await endPlanIn(tx, ctx, creatorId, endedSub, runsAtStripe) : null;
+      return { outcome: 'granted', creatorId, detail: { ...detail, plan: plan.key, upgrade: true, creditEntryId: w.entry.id, ...(planEnd ? { planEnd } : {}) } };
+    }
     const r = await startBillingMonth(
       tx,
       { creatorId, billingMonth, hasPaidPlan: true, monthlyCredits: plan.monthlyCredits, capCredits: plan.rolloverCapCredits },
@@ -551,8 +568,8 @@ async function prepareInvoicePaid(deps: WebhookDeps, invoiceId: string, env: Env
       return { outcome: 'alerted', creatorId, detail: { ...detail, reason: 'payment_month_already_started' } };
     }
     await tx.query(
-      `insert into public.payments_grants (kind, creator_id, source_id, event_id, billing_month, credit_entry_id) values ('plan_month', $1, $2, $3, $4, $5)`,
-      [creatorId, inv.id, ctx.event.id, billingMonth, r.grant.entry.id],
+      `insert into public.payments_grants (kind, creator_id, source_id, event_id, billing_month, credit_entry_id, price_id) values ('plan_month', $1, $2, $3, $4, $5, $6)`,
+      [creatorId, inv.id, ctx.event.id, billingMonth, r.grant.entry.id, plan.priceId],
     );
     const planEnd = endedSub ? await endPlanIn(tx, ctx, creatorId, endedSub, runsAtStripe) : null;
     return { outcome: 'granted', creatorId, detail: { ...detail, plan: plan.key, creditEntryId: r.grant.entry.id, turned: r.turn !== null, ...(planEnd ? { planEnd } : {}) } };

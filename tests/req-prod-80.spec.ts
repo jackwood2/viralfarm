@@ -4,15 +4,22 @@
 //
 // Against the local ElevenLabs stand-in (tests/helpers/voice-elevenlabs.ts) or a stand-in fetch, and the real
 // lib/credits on Postgres. Every setting is a test value.
+//
+// The last block covers "our process died": a child process (tests/helpers/voice-attempt-child.ts) is killed with
+// SIGKILL while its request waits on a stand-in that never answers; the attempt it recorded before charging stays
+// awaiting the provider's answer, and lib/ops' scheduled task raise_voice_unconfirmed raises it once
+// (lib/voice/attempts.ts, supabase/migrations/20261205140000_voice_attempts.sql).
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import { balance } from '../lib/credits';
-import { ElevenLabsVoice, readVoiceConfig } from '../lib/voice';
+import { creditsTasks, loadCreditsTaskConfig, alertPayload } from '../lib/ops';
+import { ElevenLabsVoice, readVoiceConfig, raiseUnansweredVoiceAttempts } from '../lib/voice';
 import type { VoiceRequest } from '../lib/runner';
 import { createLedgerTestDb, type LedgerTestDb } from './helpers/ledger-db';
 import { ENV as CREDITS_ENV, expectedMicroCredits } from './helpers/credits-db';
@@ -168,5 +175,95 @@ describe('REQ-PROD-80: an attempt of unknown outcome is charged once, raised onc
     expect(readVoiceConfig({ ...base, VOICE_REQUEST_TIMEOUT_MS: '1500' }).requestTimeoutMs).toBe(1500);
     expect(() => readVoiceConfig({ ...base, VOICE_REQUEST_TIMEOUT_MS: '0' })).toThrow(/VOICE_REQUEST_TIMEOUT_MS/);
     expect(() => readVoiceConfig({ ...base, VOICE_REQUEST_TIMEOUT_MS: 'soon' })).toThrow(/VOICE_REQUEST_TIMEOUT_MS/);
+  });
+});
+
+describe('REQ-PROD-80: our process dies during the request', () => {
+  const attempts = async (creatorId: string) => (await t.pool.query(`select id, state, settled_by, charge_key, characters, provider_cost_usd_micros::bigint as usd from voice_attempts where creator_id = $1 order by id`, [creatorId])).rows;
+
+  it('every charge is recorded first as an attempt and settled when its end is known: answered, returned, unconfirmed, not charged', async () => {
+    const s = await setup({ VOICE_RETRIES: '1' });
+    el.plans.push({ kind: 'speak' });
+    expect((await s.tool.speak(s.req('Made.'))).ok).toBe(true);
+    el.plans.push({ kind: 'drop' });
+    await s.tool.speak(s.req('Lost.'));
+    el.plans.push({ kind: 'error', status: 500, code: 'internal_error' }, { kind: 'error', status: 500, code: 'internal_error' });
+    await s.tool.speak(s.req('Refused twice.'));
+    expect((await attempts(s.creatorId)).map((a) => [a.state, a.settled_by])).toEqual([['answered', 'tool'], ['unconfirmed', 'tool'], ['returned', 'tool']]);
+    // the scheduler finds nothing open and raises nothing more
+    expect((await raiseUnansweredVoiceAttempts(t.pool, { afterSeconds: 0 })).raised.filter((x) => x.creatorId === s.creatorId)).toEqual([]);
+    expect((await s.alerts()).map((x) => x.kind)).toEqual(['voice_unconfirmed', 'voice_failed']);
+
+    // a balance that does not cover it: the attempt was recorded, nothing was taken, it is settled as not charged
+    const { creatorId: poorId } = await creatorWithCredits(t.pool, 0);
+    const r = await s.tool.speak({ ...s.req('Too dear.'), creatorId: poorId });
+    expect(r).toMatchObject({ ok: false, refused: 'credits' });
+    expect((await attempts(poorId)).map((a) => [a.state, a.settled_by])).toEqual([['not_charged', 'tool']]);
+  });
+
+  it('killed mid-request: the charge stands, the attempt stays open, and the scheduled task raises ONE voice_unconfirmed naming the creator, the project and the amount', async () => {
+    const s = await setup({ VOICE_RETRIES: '3', ELEVENLABS_BASE_URL: silentUrl, VOICE_REQUEST_TIMEOUT_MS: '600000' });
+    const text = 'Killed while waiting.';
+    const sentBefore = silentRequests;
+    const ws = fs.mkdtempSync(path.join(root, 'ws-kill-'));
+    let child: ChildProcess | null = null;
+    try {
+      child = spawn(process.execPath, ['--import', 'tsx', path.join(__dirname, 'helpers', 'voice-attempt-child.ts'), JSON.stringify({
+        dbUrl: t.url, env: env({ VOICE_RETRIES: '3', ELEVENLABS_BASE_URL: silentUrl, VOICE_REQUEST_TIMEOUT_MS: '600000' }),
+        creatorId: s.creatorId, projectId: s.projectId, turnId: 'turn-killed', workspaceDir: ws, text,
+      })], { stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = '';
+      child.stdout!.on('data', (d) => { out += String(d); });
+      child.stderr!.on('data', (d) => { out += String(d); });
+      // the request has reached the provider (the stand-in counts it when its body has arrived) and the charge is written
+      const until = Date.now() + 60_000;
+      while ((!out.includes('CHARGED') || silentRequests - sentBefore < 1) && Date.now() < until) await new Promise((r) => setTimeout(r, 25));
+      expect(out).toContain('CHARGED');
+      expect(silentRequests - sentBefore).toBe(1);
+      child.kill('SIGKILL');
+      await new Promise<void>((r) => (child!.exitCode !== null || child!.signalCode !== null ? r() : child!.once('exit', () => r())));
+      expect(out).not.toContain('ENDED');
+    } finally {
+      if (child && child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    }
+    expect(silentRequests - sentBefore).toBe(1); // one request, never repeated
+
+    // the charge stands; no alert yet; the attempt awaits the provider's answer
+    expect(await s.charged()).toBe(priceOf([...text].length));
+    expect(await s.alerts()).toEqual([]);
+    expect((await attempts(s.creatorId)).map((a) => a.state)).toEqual(['awaiting_answer']);
+
+    // not yet past the time limit: nothing raised
+    const young = creditsTasks(t.pool, { env: CREDITS_ENV, config: { ...loadCreditsTaskConfig({}), voiceUnconfirmedAfterSeconds: 3600 } }).find((x) => x.name === 'raise_voice_unconfirmed')!;
+    await young.run();
+    expect(await s.alerts()).toEqual([]);
+
+    // past it (VOICE_UNCONFIRMED_AFTER_SECONDS read from the settings, a test value of 1 s): one alert, from the scheduler's own task list
+    await new Promise((r) => setTimeout(r, 1_100));
+    const cfg = loadCreditsTaskConfig({ VOICE_UNCONFIRMED_AFTER_SECONDS: '1' });
+    expect(cfg.voiceUnconfirmedAfterSeconds).toBe(1);
+    const task = creditsTasks(t.pool, { env: CREDITS_ENV, config: cfg }).find((x) => x.name === 'raise_voice_unconfirmed')!;
+    const summary = await task.run();
+    expect(summary).toMatchObject({ raised: expect.any(Number) });
+    const [entry] = await s.entries();
+    const a = await s.alerts();
+    expect(a.map((x) => x.kind)).toEqual(['voice_unconfirmed']);
+    expect(a[0].detail).toMatchObject({ creatorId: s.creatorId, projectId: s.projectId, turnId: 'turn-killed', entryId: Number(entry.id), microCredits: priceOf([...text].length), providerCostUsdMicros: [...text].length * PER_CHAR, raisedBy: 'scheduler' });
+    expect((await attempts(s.creatorId)).map((x) => [x.state, x.settled_by])).toEqual([['unconfirmed', 'scheduler']]);
+    // what the team reads names them and the cost
+    const p = alertPayload({ id: 1, kind: 'voice_unconfirmed', job_id: null, created_at: new Date(), detail: a[0].detail });
+    expect(p).toMatchObject({ creatorId: s.creatorId, projectId: s.projectId });
+    expect(p.cost).toMatch(/credits/);
+
+    // exactly once: run again, and from two schedulers at once
+    await Promise.all([task.run(), task.run(), raiseUnansweredVoiceAttempts(t.pool, { afterSeconds: 0 })]);
+    expect((await s.alerts()).length).toBe(1);
+    // the charge still stands (the team gives it back by hand)
+    expect(await s.charged()).toBe(priceOf([...text].length));
+  }, 120_000);
+
+  it('VOICE_UNCONFIRMED_AFTER_SECONDS: a whole number of at least 1, placeholder 900', () => {
+    expect(loadCreditsTaskConfig({}).voiceUnconfirmedAfterSeconds).toBe(900);
+    expect(() => loadCreditsTaskConfig({ VOICE_UNCONFIRMED_AFTER_SECONDS: 'soon' })).toThrow(/VOICE_UNCONFIRMED_AFTER_SECONDS/);
   });
 });

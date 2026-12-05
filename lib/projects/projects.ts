@@ -238,6 +238,18 @@ export type SendResult =
  * the taking of the project for this message are one step under the project's row lock (`sending_input_id`), released
  * when the message is queued, refused or failed, and lapsing by itself after SEND_HOLD_SECONDS.
  */
+/**
+ * REQ-PROD-79 (decision 121): a blocked creator starts and continues nothing. Checked here, before any screening request
+ * (so nothing is charged); the database refuses the queueing anyway (20261205130100_creator_blocks.sql).
+ */
+async function notBlocked(tx: Tx, creatorId: string): Promise<void> {
+  const { rows } = await tx.query(`select action from public.creator_blocks where creator_id = $1 order by id desc limit 1`, [creatorId]);
+  if (rows[0]?.action === 'block') throw new ProjectsError(BLOCKED_MESSAGE, 'not_allowed');
+}
+
+/** What a blocked creator is told when they try to start or continue work. */
+export const BLOCKED_MESSAGE = 'Your account has been paused by our team, so work cannot be started or continued. Please contact us.';
+
 export async function sendInput(deps: SendDeps, input: { projectId: string; creatorId: string; input: SendInput }): Promise<SendResult> {
   const send = normalise(input.input);
   const { projectId, creatorId } = input;
@@ -249,6 +261,7 @@ export async function sendInput(deps: SendDeps, input: { projectId: string; crea
     const p = await lockProject(tx, projectId, creatorId);
     allowed(p.status, send.kind);
     notHeld(p);
+    await notBlocked(tx, creatorId);
     if ((await balance(tx, creatorId)) <= 0) return { noCredits: true as const };
     const refs = await citedReferences(tx, projectId, send);
     let marksVideoId: string | null = null;
@@ -598,6 +611,7 @@ export async function requestRemake(deps: { db: pg.Pool }, input: { projectId: s
     const p = await lockProject(tx, input.projectId, input.creatorId);
     allowed(p.status, 'remake');
     notHeld(p);
+    await notBlocked(tx, input.creatorId);
     if ((await balance(tx, input.creatorId)) <= 0) return { ok: false as const, reason: 'no_credits' as const };
     const rendered = (await tx.query(
       `select 1 from public.project_files where project_id = $1 and kind in ('video', 'final_render') and code_version = $2 and render_request is not null limit 1`,

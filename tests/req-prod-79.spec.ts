@@ -1,3 +1,8 @@
+// REQ-PROD-79 as amended (decision 121) adds, tested below: the log lines of a creator's projects without content, one
+// project's detail with its content on asking, an alert marked dealt with without a refund (with a reason), blocking and
+// unblocking an account (the web side; the back end's: tests/req-prod-79-block.spec.ts), and the free allowance's list
+// (REQ-MON-15).
+//
 // REQ-PROD-79 (docs/RTM.md): a named team member sees a creator's entries in order, spending per project, the alerts
 // with their cost, the plan state and the provider's cost beside each charge; a refund with a reason appears as its own
 // entry and marks the alert as dealt with; a creator and a visitor get nothing from any admin route.
@@ -9,7 +14,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { balance, projectReport, refund, COST_KINDS } from '../lib/credits';
+import pg from 'pg';
+import { balance, grantFreeAllowance, projectReport, refund, COST_KINDS } from '../lib/credits';
+import { teamFixture, MARK } from './helpers/team-fixture';
 import { STANDIN_SERVICE_KEY } from './helpers/auth-standin';
 import { pageFetch, startProject, startWebApp, waitStatus, WEB, type WebApp } from './helpers/web-app';
 
@@ -119,8 +126,8 @@ describe('REQ-PROD-79: the team\'s page', () => {
     const before = await balance(h.db.pool, creator.creatorId);
     await team.page.getByRole('combobox', { name: /For the alert/ }).selectOption(String(crashAlert));
     expect(await team.page.getByRole('textbox', { name: 'Credits' }).inputValue()).toBe('8.000000'); // offered: the lost work's cost
-    await team.page.getByRole('textbox', { name: 'Reason' }).fill('Our worker crashed during this turn.');
     const form = team.page.getByRole('form', { name: 'Give credits back' });
+    await form.getByRole('textbox', { name: 'Reason' }).fill('Our worker crashed during this turn.');
     const token = await team.page.evaluate(() => document.querySelector('form[aria-label="Give credits back"]')?.getAttribute('data-token'));
     await form.getByRole('button', { name: 'Give the credits back' }).click();
     await expect.poll(() => team.page.getByRole('status').textContent(), { timeout: 15_000 }).toBe('Given.');
@@ -177,6 +184,104 @@ describe('REQ-PROD-79: the team\'s page', () => {
     expect(await byId.page.getByRole('heading', { name: 'The team\'s page' }).count()).toBe(1);
   });
 
+  it('the log lines of the creator\'s projects, without content; one project\'s detail WITH content only on asking; both recorded', async () => {
+    const owner = new pg.Client({ connectionString: h.db.url });
+    await owner.connect();
+    let fx: Awaited<ReturnType<typeof teamFixture>>;
+    try { fx = await teamFixture(owner, creator.creatorId); } finally { await owner.end(); }
+    await team.page.goto(`/team/creators/${creator.creatorId}`);
+    const kinds = await team.page.locator('[data-testid="logs"] tbody tr').evaluateAll((trs) => trs.map((tr) => tr.getAttribute('data-kind')));
+    for (const k of ['turn', 'tool', 'command', 'model_call', 'alert']) expect(kinds, k).toContain(k);
+    const logsText = (await team.page.getByTestId('logs').textContent()) ?? '';
+    expect(logsText).toContain('write_file');
+    expect(logsText).toContain('render tool: ffmpeg exited 1'); // the worker's error
+    const page = await team.page.content();
+    for (const m of Object.values(MARK)) expect(page, m).not.toContain(m);
+    // One project's detail, asked for: its content.
+    await team.page.locator(`a[href="/team/creators/${creator.creatorId}/projects/${fx.projectId}"]`).click();
+    await team.page.waitForURL(new RegExp(`/projects/${fx.projectId}$`));
+    const detail = await team.page.content();
+    for (const m of Object.values(MARK)) expect(detail, m).toContain(m);
+    const acts = (await h.db.pool.query(`select action, detail from team_actions where action = 'view_project_detail' and creator_id = $1`, [creator.creatorId])).rows;
+    expect(acts.length).toBeGreaterThan(0);
+    expect(acts[0].detail).toMatchObject({ projectId: fx.projectId });
+    // Another creator's project under this creator's address: not found.
+    const other = await h.signedIn();
+    const { projectId: theirs } = (await h.db.pool.query(`insert into projects (creator_id, title) values ($1, 'theirs') returning id as "projectId"`, [other.creatorId])).rows[0];
+    const r = await team.page.goto(`/team/creators/${creator.creatorId}/projects/${theirs}`);
+    expect(r?.status()).toBe(404);
+  });
+
+  it('an alert marked as dealt with WITHOUT a refund, with a reason, by whom; nothing given', async () => {
+    const refundsBefore = (await h.db.pool.query(`select count(*)::int as n from credit_entries where creator_id = $1 and kind = 'refund'`, [creator.creatorId])).rows[0].n;
+    await team.page.goto(`/team/creators/${creator.creatorId}`);
+    const form = team.page.getByTestId('resolve-alert-form');
+    await form.getByRole('combobox', { name: 'Alert' }).selectOption(String(voiceAlert));
+    await form.getByRole('textbox', { name: 'Reason' }).fill('ElevenLabs confirmed the request was never billed.');
+    await form.getByRole('button', { name: 'Mark as dealt with' }).click();
+    await expect.poll(() => form.getByRole('status').textContent(), { timeout: 15_000 }).toBe('Marked as dealt with.');
+    const res = (await h.db.pool.query(`select resolved_by_user_id, resolved_by_email, refund_entry_id, note from alert_resolutions where alert_id = $1`, [voiceAlert])).rows;
+    expect(res).toEqual([{ resolved_by_user_id: team.userId, resolved_by_email: TEAM_EMAIL, refund_entry_id: null, note: 'ElevenLabs confirmed the request was never billed.' }]);
+    expect((await h.db.pool.query(`select count(*)::int as n from credit_entries where creator_id = $1 and kind = 'refund'`, [creator.creatorId])).rows[0].n).toBe(refundsBefore);
+    await team.page.reload();
+    expect(await team.page.getByTestId(`alert-${voiceAlert}-dealt`).textContent()).toMatch(/no refund: ElevenLabs confirmed/);
+    // Twice, or with no reason, or another creator's alert: refused.
+    expect((await pageFetch(team.page, '/api/team/alert', { json: { creatorId: creator.creatorId, alertId: voiceAlert, reason: 'again' } })).status).toBe(409);
+    expect((await pageFetch(team.page, '/api/team/alert', { json: { creatorId: creator.creatorId, alertId: payAlert, reason: '' } })).status).toBe(400);
+    const recorded = (await h.db.pool.query(`select detail from team_actions where action = 'resolve_alert' and alert_id = $1`, [voiceAlert])).rows;
+    expect(recorded).toHaveLength(1);
+    expect(recorded[0].detail).toMatchObject({ refund: false });
+  });
+
+  it('blocking an account with a reason: the creator signs in and reads, cannot start, continue or buy; unblocking restores; both recorded', async () => {
+    const balanceBefore = await balance(h.db.pool, creator.creatorId);
+    await team.page.goto(`/team/creators/${creator.creatorId}`);
+    const form = team.page.getByTestId('block-form');
+    await form.getByRole('textbox', { name: 'Reason' }).fill('Chargeback opened on the last payment.');
+    await form.getByRole('button', { name: /^Block/ }).click();
+    await expect.poll(() => form.getByRole('status').textContent(), { timeout: 15_000 }).toMatch(/^Blocked\./);
+    await team.page.reload();
+    expect(await team.page.getByTestId('block-state').textContent()).toMatch(/^BLOCKED \(last: block by team-lead@example\.com at .*: Chargeback opened/);
+    // The creator: reads, sees the note; every route that starts, continues, re-makes or buys refuses.
+    await creator.page.goto('/');
+    expect(await creator.page.getByTestId('account-blocked').count()).toBe(1);
+    expect((await pageFetch(creator.page, '/api/projects')).status).toBe(200);
+    expect((await pageFetch(creator.page, '/api/credits')).status).toBe(200);
+    for (const [url, json] of [
+      [`/api/projects/${live}/send`, { kind: 'answer', text: 'go on', wants: 'video' }],
+      [`/api/projects/${live}/send`, { kind: 'remake', version: 1 }],
+      ['/api/payments/checkout', { kind: 'pack', pack: 'small' }],
+      ['/api/payments/change', { plan: 'plan' }],
+    ] as const) {
+      const r = await pageFetch(creator.page, url, { json });
+      expect({ url, status: r.status, blocked: r.json?.accountBlocked }).toEqual({ url, status: 403, blocked: true });
+    }
+    const made = await creator.page.evaluate(async () => {
+      const f = new FormData(); f.set('description', 'a new film'); f.set('wants', 'video');
+      const r = await fetch('/api/projects', { method: 'POST', body: f }); return { status: r.status, body: await r.json() };
+    });
+    expect(made).toMatchObject({ status: 403, body: { accountBlocked: true } });
+    expect(await balance(h.db.pool, creator.creatorId)).toBe(balanceBefore);
+    // Unblocking restores.
+    await team.page.getByTestId('block-form').getByRole('textbox', { name: 'Reason' }).fill('Chargeback withdrawn.');
+    await team.page.getByTestId('block-form').getByRole('button', { name: 'Unblock' }).click();
+    await expect.poll(() => team.page.getByTestId('block-form').getByRole('status').textContent(), { timeout: 15_000 }).toBe('Unblocked.');
+    const again = await startProject(creator.page, h, { text: 'After the unblock.', wants: 'plan' });
+    expect(again).toMatch(/^[0-9a-f-]{36}$/);
+    await waitStatus(h, again, ['awaiting_input'], 90_000); // the dry worker's charges land before the next test counts entries
+    const acts = (await h.db.pool.query(`select action, detail from team_actions where creator_id = $1 and action in ('block', 'unblock') order by id`, [creator.creatorId])).rows;
+    expect(acts.map((a) => [a.action, a.detail.reason])).toEqual([['block', 'Chargeback opened on the last payment.'], ['unblock', 'Chargeback withdrawn.']]);
+  });
+
+  it('REQ-MON-15: the team sees how many accounts received the free allowance, and which', async () => {
+    const g = await grantFreeAllowance(h.db.pool, { creatorId: creator.creatorId }, { env: { FREE_ALLOWANCE_ACCOUNTS: '5', FREE_TIER_CREDITS: '100' } });
+    expect(g.given).toBe(true);
+    await team.page.goto('/team');
+    const text = (await team.page.getByTestId('free-allowance').textContent()) ?? '';
+    expect(text).toContain('Given to 1 account');
+    expect(text).toContain(creator.creatorId);
+  });
+
   it('a creator and a visitor get nothing from any admin route: exactly what an address that does not exist gives; nothing is written', async () => {
     const entriesBefore = (await h.db.pool.query(`select count(*)::int as n from credit_entries`)).rows[0].n;
     const actionsBefore = (await h.db.pool.query(`select count(*)::int as n from team_actions`)).rows[0].n;
@@ -187,7 +292,7 @@ describe('REQ-PROD-79: the team\'s page', () => {
     for (const [who, page] of [['creator', creator.page], ['visitor', visitor]] as const) {
       const body = { creatorId: creator.creatorId, token: randomUUID(), credits: '1000', reason: 'a creator giving themselves credits' };
       await page.goto(who === 'visitor' ? '/sign-in' : '/');
-      for (const [admin, unknown] of [['/api/team/refund', '/api/no-such-route-79'], ['/api/team', '/api/no-such-route-79']]) {
+      for (const [admin, unknown] of [['/api/team/refund', '/api/no-such-route-79'], ['/api/team', '/api/no-such-route-79'], ['/api/team/block', '/api/no-such-route-79'], ['/api/team/alert', '/api/no-such-route-79']]) {
         for (const init of [{ json: body }, {}, { method: 'DELETE' }, { method: 'PUT', json: body }]) {
           const a = await pageFetch(page, admin, init);
           const u = await pageFetch(page, unknown, init);
@@ -195,7 +300,8 @@ describe('REQ-PROD-79: the team\'s page', () => {
           same({ who, admin, init: Object.keys(init), diff: 'body' }, firstDiff(normal(a.text).split(admin).join(''), normal(u.text).split(unknown).join('')), '');
         }
       }
-      for (const [admin, unknown] of [['/team', '/nosuchpage79'], [`/team/creators/${creator.creatorId}`, `/nosuchpage79/nowhereatall/${creator.creatorId}`]]) {
+      for (const [admin, unknown] of [['/team', '/nosuchpage79'], [`/team/creators/${creator.creatorId}`, `/nosuchpage79/nowhereatall/${creator.creatorId}`],
+        [`/team/creators/${creator.creatorId}/projects/${live}`, `/nosuchpage79/nowhereatall/${creator.creatorId}/elsewhere/${live}`]]) {
         // the server's own answer (the page's DOM changes as its scripts run, at their own pace)
         const a = await page.goto(admin);
         const aBody = normal((await a?.text()) ?? '');

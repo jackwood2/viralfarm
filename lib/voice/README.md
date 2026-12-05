@@ -51,8 +51,21 @@ only when it is KNOWN the attempt was not billed.
   from the agent is a new request with its own upfront charge. `tests/req-prod-80.spec.ts` proves a dropped
   connection, a time limit and a reset each leave one charge, one alert and one request.
 - Every try failed, each known not billed: alert `voice_failed`; the agent told (`failed`); the charge returned.
-- **Not covered:** our process dying while a request is in flight leaves the charge standing with no
-  `voice_unconfirmed` alert (nothing is alive to raise it); REQ-PROD-80 names that case too.
+- **Our process dying while a request is in flight** (`./attempts.ts`, migration
+  `supabase/migrations/20261205140000_voice_attempts.sql`): every charge is first recorded, BEFORE it is taken, as an
+  attempt **awaiting the provider's answer** (`public.voice_attempts`, keyed by the charge's idempotency key), and
+  settled once when its end is known: `answered`, `returned`, `not_charged`, `unconfirmed` (the tool raised it), or
+  `return_failed`. An attempt still awaiting after `VOICE_UNCONFIRMED_AFTER_SECONDS` (lib/ops, default 900, a
+  placeholder) is settled by lib/ops' scheduled task `raise_voice_unconfirmed` (in `creditsTasks`, every
+  `RAISE_VOICE_UNCONFIRMED_INTERVAL_SECONDS`, default 60): with no charge under its key, quietly (`not_charged`); with
+  the charge given back, quietly (`returned`); otherwise ONE `voice_unconfirmed` alert (creatorId, projectId, turnId,
+  entryId, microCredits, providerCostUsdMicros, characters, attemptId, `raisedBy: scheduler`) written in the same
+  transaction as the settling, under a row lock, so exactly once. An attempt the scheduler raised first is not raised
+  again by the tool. An attempt that cannot be recorded stops `speak` before anything is charged. Proven in
+  `tests/req-prod-80.spec.ts` by killing a child process (SIGKILL) while its request waits on a stand-in that never
+  answers. The limit must be longer than the tool can legitimately wait under one charge (VOICE_REQUEST_TIMEOUT_MS
+  times the tries a charge carries, plus the backoffs), or a slow attempt is raised while still waiting (the alert is
+  then a false alarm, logged by the tool as `voice.attempt_already_settled`).
 - **A 200 with audio is never retried and never returned.** Its words come from `alignment`; if that
   cannot be read, from `normalized_alignment`; if neither, they are ESTIMATED (below). With no audio
   length to estimate from: `failed`, the charge kept, alert `voice_timings_unusable`, and the agent told
@@ -108,6 +121,7 @@ and the renderer read only `w`, `s` and `e`, so the extra key changes nothing fo
 | `VOICE_OUTPUT_FORMAT` | `wav_<rate>` or `mp3_<rate>_<kbps>` | `wav_48000` (the 48 kHz wanted for the film; the free plan gave it) |
 | `ELEVENLABS_API_KEY` | the key | none |
 | `ELEVENLABS_BASE_URL` | the API host | `https://api.elevenlabs.io` |
+| `VOICE_UNCONFIRMED_AFTER_SECONDS` (read by lib/ops) | how long an attempt may await the provider's answer before the scheduler raises it as `voice_unconfirmed` | 900 (a placeholder) |
 
 PCM formats are refused: the evidence does not state their sample layout (the real call's WAV was
 16-bit little-endian mono, but that is one observation).

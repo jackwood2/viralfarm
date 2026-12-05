@@ -66,6 +66,15 @@ At a balance of zero or below, nothing is screened or queued and only `add_credi
   removed (for a later job; nothing schedules it). The database allows the removal only for a project marked deleted and
   only in a transaction that sets `viralfarm.remove_project_content` to its id
   (`supabase/migrations/20261205110000_project_deletion.sql`).
+- `blockCreator(db, {creatorId, reason, by})`, `unblockCreator(...)`, `blockState(db, creatorId)`, `isBlocked`
+  (`REQ-PROD-79` as amended, decision 121; `block.ts`): the team blocks an account with a reason. In one transaction (the
+  creator's projects locked, then the creator's row): a `block` row in `creator_blocks` (who, why, when; append-only),
+  queued work taken off the queue (the project waits), a running turn asked to stop (the existing stop: charges stay,
+  files saved). No credit entry. While blocked: `sendInput` and `requestRemake` refuse (`not_allowed`, `BLOCKED_MESSAGE`)
+  BEFORE any screening request (nothing charged); the database refuses to queue or claim the creator's projects, whoever
+  writes (`supabase/migrations/20261205130100_creator_blocks.sql`: a guard that waits for a block being written); the
+  worker's claim skips their queued work; tools/worker's resume sweep skips their paused projects. `unblockCreator`
+  writes an `unblock` row: everything works again. Tested: `tests/req-prod-79-block.spec.ts`.
 - `projectState(db, {projectId, creatorId})` — status, what the agent last showed (or the pause / failure
   message), the last refusal, the latest video's storage key, the latest code version, references, the
   balance, and `mayDo`.

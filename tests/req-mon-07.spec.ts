@@ -92,7 +92,7 @@ describe('REQ-MON-07 the plan: one recurring price, per creator', () => {
 
   it('what a creator may read: status and renewal date, no Stripe id; through the view, only their own', async () => {
     const creatorId = await h.creator();
-    expect(await planFor(h.t.pool, creatorId)).toEqual({ active: false, status: null, renewsAt: null, cancelAtPeriodEnd: false, planKey: null });
+    expect(await planFor(h.t.pool, creatorId)).toEqual({ active: false, status: null, renewsAt: null, cancelAtPeriodEnd: false, planKey: null, paidPlanKey: null, changesAt: null }); // REQ-MON-16 added the last two
     const s = await subscribe(h, creatorId, '2027-02');
     await h.deliver('invoice.paid', s.inv.id);
     const p = await planFor(h.t.pool, creatorId, { env: h.env });

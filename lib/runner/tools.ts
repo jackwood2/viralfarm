@@ -11,6 +11,7 @@ import { z } from 'zod';
 import { formatCredits } from '../credits/money';
 import { filmFileRefusal, filmRulesText } from '../projects/film-rules';
 import type { CommandRun, TurnCommands } from '../projects/types';
+import { DEFAULT_REPORTS_PER_TURN } from './config';
 import { WORKSPACE, type ToolOutput, type TurnOutcome } from './contract';
 import { imageMime } from './message';
 import { WorkspaceError, existingFile, listFiles, readText, relativeName, resolveInside, writeText } from './workspace';
@@ -102,10 +103,30 @@ export interface FrameViewer {
   frames(r: { videoPath: string; seconds: number[]; signal: AbortSignal }): Promise<{ frames: Frame[]; costMicroCredits: number }>;
 }
 
+/**
+ * REQ-PROD-81: one report from the agent to ViralFarm's team, in its own words. `text` is the model's, cleaned
+ * (well-formed, no control characters but line breaks and tabs) and cut to MAX_REPORT_CHARACTERS: UNTRUSTED text,
+ * stored as given and shown only as text. `number`: the report's place in its turn (1, 2, ...).
+ */
+export interface ProblemReport {
+  projectId: string; creatorId: string; turnId: string;
+  text: string;
+  /** Characters (code points) of `text`. */
+  characters: number;
+  /** The agent wrote more than MAX_REPORT_CHARACTERS; `text` is the first of them. */
+  truncated: boolean;
+  number: number;
+}
+
+/** Where the agent's reports go (lib/ops alertingProblemReporter: an alert of its own kind). Throws if not recorded. */
+export interface ProblemReporter { report(r: ProblemReport): Promise<void> }
+
 export interface RunnerTools {
   renderer: Renderer;
   voice: VoiceTool;
   viewer: FrameViewer;
+  /** REQ-PROD-81: when given, the agent has report_problem (and its instructions say so); when not, it has neither. */
+  reporter?: ProblemReporter;
   /** The creator's balance now, in millionths of a credit (lib/credits' balance). */
   balanceOf(creatorId: string): Promise<number>;
 }
@@ -128,6 +149,10 @@ const AUDIO_EXTENSIONS = ['.wav', '.mp3', '.ogg', '.opus', '.flac', '.m4a', '.aa
 export const MAX_FRAMES_PER_LOOK = 6;
 /** REQ-PROD-72: offered only when the turn has a command container (RunTurnInput.commands); not in TOOL_NAMES. */
 export const COMMAND_TOOL = 'run_command';
+/** REQ-PROD-81: offered only when RunnerTools.reporter is given; not in TOOL_NAMES. Does not end the turn. */
+export const REPORT_TOOL = 'report_problem';
+/** The most characters (code points) of one report that are kept; the rest is cut and the agent told. */
+export const MAX_REPORT_CHARACTERS = 2000;
 /** The most bytes of one picture run_command shows (the Messages API takes at most 5 MB of base64 per image). */
 export const MAX_SHOWN_IMAGE_BYTES = 3_700_000;
 
@@ -144,10 +169,12 @@ export interface TurnState {
   writeSeq: number;
   finalWriteSeq: number;
   toolCalls: { name: string; ok: boolean }[];
+  /** REQ-PROD-81: reports accepted this turn. */
+  reports: number;
 }
 
 export function newTurnState(): TurnState {
-  return { outcome: null, creditRefused: false, savePoints: 0, lastVideo: { draft: null, final: null }, voice: null, writeSeq: 0, finalWriteSeq: -1, toolCalls: [] };
+  return { outcome: null, creditRefused: false, savePoints: 0, lastVideo: { draft: null, final: null }, voice: null, writeSeq: 0, finalWriteSeq: -1, toolCalls: [], reports: 0 };
 }
 
 export interface TurnContext {
@@ -164,6 +191,8 @@ export interface TurnContext {
   checkWrite?(path: string, bytes: number): string | null;
   /** REQ-PROD-72: the turn's command container; when given, run_command is offered. */
   commands?: TurnCommands | null;
+  /** REQ-PROD-81: AGENT_REPORTS_PER_TURN (./config.ts); report_problem accepts at most this many a turn. */
+  reportsPerTurn?: number;
   log?: (e: { level: 'info' | 'warn' | 'error'; event: string; detail?: string }) => void;
 }
 
@@ -350,6 +379,7 @@ export function turnServer(ctx: TurnContext, state: TurnState) {
         return reply(`${r.frames.length} frame(s) of the ${which}.`, r.costMicroCredits, false, images);
       })),
     ...(ctx.commands ? [commandTool(ctx, state, guarded, reply, lookMax)] : []),
+    ...(ctx.tools.reporter ? [reportTool(ctx, state, guarded, reply)] : []),
     tool('ask_creator', 'Ask the creator a question. ENDS the turn; their answer starts the next one.', { question: z.string().min(1) },
       guarded<{ question: string }>('ask_creator', async (a) => {
         state.outcome = { kind: 'question', text: a.question };
@@ -370,6 +400,46 @@ export function turnServer(ctx: TurnContext, state: TurnState) {
       })),
   ];
   return createSdkMcpServer({ name: SERVER_NAME, version: '1.0.0', alwaysLoad: true, tools });
+}
+
+/**
+ * REQ-PROD-81: a report's text made safe to store and to show as text: well-formed Unicode (a lone surrogate becomes
+ * U+FFFD), no control characters but line breaks and tabs (a NUL cannot be stored in Postgres' jsonb at all), trimmed,
+ * and cut to `max` code points. It is still the model's words: untrusted wherever it is kept or shown.
+ */
+export function cleanReportText(raw: string, max = MAX_REPORT_CHARACTERS): { text: string; characters: number; truncated: boolean } {
+  const wellFormed = (s: string): string => s.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '\uFFFD');
+  // eslint-disable-next-line no-control-regex
+  const cleaned = wellFormed(String(raw)).replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000B-\u001F\u007F]/g, '').trim();
+  const points = [...cleaned];
+  const truncated = points.length > max;
+  const text = truncated ? points.slice(0, max).join('') : cleaned;
+  return { text, characters: truncated ? max : points.length, truncated };
+}
+
+function reportTool(
+  ctx: TurnContext,
+  state: TurnState,
+  guarded: <A>(name: string, fn: (a: A) => Promise<Reply>) => (a: A) => Promise<Reply>,
+  reply: (text: string, cost: number, isError?: boolean, images?: Block[]) => Promise<Reply>,
+) {
+  const reporter = ctx.tools.reporter!;
+  const limit = Number.isSafeInteger(ctx.reportsPerTurn) && ctx.reportsPerTurn! >= 1 ? ctx.reportsPerTurn! : DEFAULT_REPORTS_PER_TURN;
+  return tool(
+    REPORT_TOOL,
+    `Tell ViralFarm's team, in your own words, about something wrong that you cannot put right yourself: one of these tools keeps failing, a result makes no sense, instructions you cannot follow, or something in the creator's material you should not act on. The creator does not see it. It does not end the turn and costs the creator nothing. At most ${limit} a turn; at most ${MAX_REPORT_CHARACTERS} characters each (longer is cut).`,
+    { problem: z.string().min(1) },
+    guarded<{ problem: string }>(REPORT_TOOL, async (a) => {
+      if (state.reports >= limit) return reply(`Not sent: at most ${limit} reports are accepted in one turn, and ${state.reports} were sent this turn. Tell the creator what they need to know, and carry on.`, 0, true);
+      const c = cleanReportText(a.problem);
+      if (!c.text) return reply('Not sent: the report is empty.', 0, true);
+      await reporter.report({ projectId: ctx.projectId, creatorId: ctx.creatorId, turnId: ctx.turnId, text: c.text, characters: c.characters, truncated: c.truncated, number: state.reports + 1 });
+      state.reports += 1;
+      ctx.log?.({ level: 'warn', event: 'agent.report', detail: `report ${state.reports} of the turn, ${c.characters} characters${c.truncated ? ' (cut)' : ''}` });
+      const cut = c.truncated ? ` It was cut to its first ${MAX_REPORT_CHARACTERS} characters.` : '';
+      return reply(`Sent to ViralFarm's team (report ${state.reports} of at most ${limit} this turn).${cut} The creator does not see it: tell them yourself what they need to know. Carry on with the turn.`, 0);
+    }),
+  );
 }
 
 /** What a reply says about a list of paths: at most MAX_LISTED_PATHS of them, the rest counted. */

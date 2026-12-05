@@ -118,7 +118,7 @@ describe('two plans on sale', () => {
     await h.deliver('invoice.paid', b.inv.id);
     const before = h.stripe.sessions.size;
     await expect(startPlanCheckout(h.deps, { creatorId, planKey: 'pro' })).rejects.toMatchObject({
-      code: 'already_subscribed', message: expect.stringMatching(/already have the basic plan.*Changing plans is not available yet/),
+      code: 'already_subscribed', message: expect.stringMatching(/already have the basic plan.*Change plan/) /* REQ-MON-16: the change is changePlan's */,
     });
     await expect(startPlanCheckout(h.deps, { creatorId, planKey: 'basic' })).rejects.toMatchObject({ code: 'already_subscribed', message: expect.stringMatching(/already have the basic plan/) });
     expect(h.stripe.sessions.size).toBe(before);

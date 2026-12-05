@@ -12,6 +12,6 @@ export type BodyVerdict =
   | { verdict: 'shape' }
   | { verdict: 'odd_key'; key: string }
   | { verdict: 'duplicate'; path: string; model: string }
-  | { verdict: 'ok'; model: string; check: Record<string, unknown> };
+  | { verdict: 'ok'; model: string; check: Record<string, unknown>; stream?: boolean };
 
 export declare function checkBody(bytes: Uint8Array, limits?: JsonLimits): BodyVerdict;

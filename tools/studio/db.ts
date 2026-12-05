@@ -24,6 +24,7 @@ export async function ensureDatabase(url: string, log: (e: Record<string, unknow
   const admin = new URL(url);
   admin.pathname = '/postgres';
   const a = new pg.Client({ connectionString: admin.toString() });
+  a.on('error', () => {}); // a connection that fails mid-use fails its statement; it never ends the process
   await a.connect();
   let created = false;
   try {
@@ -36,6 +37,7 @@ export async function ensureDatabase(url: string, log: (e: Record<string, unknow
     await a.end();
   }
   const c = new pg.Client({ connectionString: url });
+  c.on('error', () => {}); // as above
   await c.connect();
   try {
     if (created) {

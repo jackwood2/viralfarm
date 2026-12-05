@@ -128,7 +128,9 @@ export async function renderFilm(opts = {}) {
     }), concurrency);
 
     // 3. joined, with the audio
-    const record = await join({ segments, audio, out: outAbs, lengthBounds, expectFrames: frames, extra: { draft, scale, sync } });
+    // REQ-TECH-95: a final's pictures are capped at FINAL_MAX_VIDEO_KBPS (0: no cap); a draft never is
+    const maxVideoKbps = !draft && c.FINAL_MAX_VIDEO_KBPS > 0 ? c.FINAL_MAX_VIDEO_KBPS : null;
+    const record = await join({ segments, audio, out: outAbs, lengthBounds, expectFrames: frames, extra: { draft, scale, sync }, maxVideoKbps });
     // the film's folder hashed again now every chunk is drawn: a film changed while its chunks were drawn (by
     // anything else running where they were drawn) gives chunks of two versions under one hash
     if (filmHash(film, inputs) !== hash) {

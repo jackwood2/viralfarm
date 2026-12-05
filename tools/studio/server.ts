@@ -13,6 +13,7 @@ import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import pg from 'pg';
 import { balance, creatorReport, CreditsCharger, CreditsError, formatCredits, projectReport } from '../../lib/credits';
+import { guardPool } from '../../lib/db';
 import { createGateway } from '../../lib/gateway';
 import {
   addReference, createProject, crashReports, FfmpegMedia, LocalDirProjectStore, PostgresSessionRecordStore, ProjectsError,
@@ -71,7 +72,8 @@ async function main(): Promise<void> {
   const env = cfg.env;
   const book = new SpendBook(path.join(cfg.dataDir, 'spend.json'), cfg.spendLimitUsdMicros);
   // The pool connects only when first used: the tools (the renderer above all) are checked before the database is.
-  const pool = new pg.Pool({ connectionString: cfg.databaseUrl, max: 16 });
+  // guardPool: a connection that fails, idle or in use, is logged and never ends the process (chaos finding 1).
+  const pool = guardPool(new pg.Pool({ connectionString: cfg.databaseUrl, max: 16 }), (e) => log({ event: 'studio.db_connection_failed', error: e.message }));
   pool.on('error', (e) => log({ event: 'studio.db_error', error: e.message }));
   let tools: Awaited<ReturnType<typeof buildTools>>;
   try {

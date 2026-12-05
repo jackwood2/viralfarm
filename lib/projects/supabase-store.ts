@@ -31,7 +31,7 @@ import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { ReadableStream as WebReadableStream } from 'node:stream/web';
 import { ProjectsError } from './errors';
-import { LocalDirProjectStore, MissingObjectError, assertKey, type MediaLink, type MediaLinkSigner, type ProjectStore } from './store';
+import { LocalDirProjectStore, MissingObjectError, assertKey, isMissingObject, type MediaLink, type MediaLinkSigner, type ProjectStore } from './store';
 import { readProjectSetting, type Env } from './config';
 
 export interface SupabaseProjectStoreOptions {
@@ -132,8 +132,20 @@ export class SupabaseProjectStore implements ProjectStore, MediaLinkSigner {
     if ('path' in source) fs.statSync(source.path); // a missing source file is the caller's error, not a retry
     const headers = { 'content-type': type, 'x-upsert': 'true', 'cache-control': 'no-cache' };
     const body = 'bytes' in source ? { bytes: source.bytes } : { file: source.path };
-    const res = await this.request(`put ${key}`, { method: 'POST', path: this.objectPath('', key), headers, ...body, timeoutMs: this.transferTimeoutMs }, key);
-    await drain(res);
+    const want = 'bytes' in source ? source.bytes.length : fs.statSync(source.path).size;
+    // Chaos finding 6 (store-lie_upload): a store that answers "stored" and has not stored it would have the file
+    // recorded as saved and missing. The object's size is read back; a mismatch (or no object) is written again, up to
+    // `retries` more times, then the put fails loudly: nothing is recorded as saved.
+    let got: number | null = null;
+    for (let attempt = 0; ; attempt++) {
+      const res = await this.request(`put ${key}`, { method: 'POST', path: this.objectPath('', key), headers, ...body, timeoutMs: this.transferTimeoutMs }, key);
+      await drain(res);
+      try { got = await this.size(key); } catch (e) { if (!isMissingObject(e)) throw e; got = null; }
+      if (got === want) return;
+      if (attempt >= this.retries) break;
+      await this.sleep(this.retryBaseMs * 2 ** attempt);
+    }
+    throw new StorageRequestError(`put ${key}: Storage answered "stored" but does not hold it (read back ${got === null ? 'no object' : `${got} bytes`}, wrote ${want})`, 0, null, false);
   }
 
   async get(key: string): Promise<Buffer> {

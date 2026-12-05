@@ -8,11 +8,15 @@ import { StripeClient, PaymentsError, type StripeObject } from '../../lib/paymen
 
 export interface SetupInput {
   plan: { amountCents: number; currency: string };
+  /** More plans (decision 103, REQ-MON-16): each its own monthly price on the same product, made the same way. */
+  extraPlans?: { amountCents: number; currency: string }[];
   packs: { key: string; credits: number; priceCents: number; currency: string }[];
 }
 
 export interface SetupResult {
   planPriceId: string;
+  /** The extra plans' price ids, in the order asked. */
+  extraPlanPriceIds: string[];
   /** CREDIT_PACKS as lib/payments reads it, with each pack's price id. */
   packs: { key: string; credits: number; priceCents: number; currency: string; priceId: string }[];
   /** Objects made by this run (empty on a run that found everything). */
@@ -59,6 +63,13 @@ export async function setupStripe(stripe: StripeClient, input: SetupInput): Prom
     lookupKey: `viralfarm_plan_monthly_${input.plan.amountCents}_${input.plan.currency}`, product: PLAN_PRODUCT_ID,
     amountCents: input.plan.amountCents, currency: input.plan.currency, monthly: true, nickname: 'ViralFarm monthly plan',
   }, created);
+  const extraPlanPriceIds: string[] = [];
+  for (const p of input.extraPlans ?? []) {
+    extraPlanPriceIds.push(await price(stripe, {
+      lookupKey: `viralfarm_plan_monthly_${p.amountCents}_${p.currency}`, product: PLAN_PRODUCT_ID,
+      amountCents: p.amountCents, currency: p.currency, monthly: true, nickname: 'ViralFarm monthly plan',
+    }, created));
+  }
   const packs: SetupResult['packs'] = [];
   if (input.packs.length) await product(stripe, PACK_PRODUCT_ID, 'ViralFarm extra credits', created);
   for (const p of input.packs) {
@@ -68,5 +79,5 @@ export async function setupStripe(stripe: StripeClient, input: SetupInput): Prom
     }, created);
     packs.push({ key: p.key, credits: p.credits, priceCents: p.priceCents, currency: p.currency, priceId });
   }
-  return { planPriceId, packs, created };
+  return { planPriceId, extraPlanPriceIds, packs, created };
 }

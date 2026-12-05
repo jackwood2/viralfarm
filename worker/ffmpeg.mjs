@@ -57,6 +57,21 @@ export function encodeSettings({ fps, qp, threads }) {
 }
 
 /**
+ * REQ-TECH-95: the settings of the final's capped encode, after the join. The same picture structure as a segment's
+ * (size untouched, GOP, closed GOPs, two B-frames, the fixed B-frame pattern and thread count, the time scale), but at
+ * constant quality (-crf) with an upper limit on the rate: -maxrate and -bufsize, both `maxKbps` kilobits (a buffer
+ * of one second at the cap). x264 applies a maximum rate only under a rate-controlled mode (CRF or a bitrate), not
+ * under the constant quantiser the segments use (-qp), which is why the cap is a pass of its own (worker/README.md).
+ */
+export function cappedEncodeSettings({ fps, crf, threads, maxKbps }) {
+  if (!(Number.isInteger(maxKbps) && maxKbps > 0)) throw new RenderError('bad-input', `the bitrate cap must be a whole number of kilobits per second, not ${maxKbps}`);
+  const g = gopFor(fps);
+  return ['-c:v', 'libx264', '-preset', 'medium', '-crf', String(crf), '-maxrate', `${maxKbps}k`, '-bufsize', `${maxKbps}k`, '-threads', String(threads),
+    '-pix_fmt', 'yuv420p', '-profile:v', 'high', '-g', String(g), '-keyint_min', String(g), '-sc_threshold', '0',
+    '-bf', '2', '-b_strategy', '0', '-flags', '+cgop', '-video_track_timescale', '15360', '-an'];
+}
+
+/**
  * Encodes numbered PNGs (`pattern` like dir/%06d.png, numbered with the film's frame numbers) into one
  * video-only MP4 holding exactly `count` frames. With `single`, `pattern` is one PNG file.
  */

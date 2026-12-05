@@ -10,6 +10,8 @@ import { requireTeamPage } from '@/server/team/access';
 import { recordAction } from '@/server/team/actions';
 import { creatorOverview, exact } from '@/server/team/read';
 import { RefundForm } from '@/components/team/RefundForm';
+import { TeamActionForm } from '@/components/team/TeamActionForm';
+import Link from 'next/link';
 
 export const dynamic = 'force-dynamic';
 
@@ -43,12 +45,35 @@ export default async function CreatorForTeam({ params }: { params: Promise<{ id:
         </p>
       </div>
 
+      <div className="card" data-testid="account">
+        <h2>Account</h2>
+        <p>Email {v.creator.emailConfirmedAt ? `confirmed (seen ${v.creator.emailConfirmedAt})` : 'not seen confirmed yet'}.
+          {' '}Free allowance: {v.freeAllowance ? `${exact(v.freeAllowance.microCredits)} credits, account number ${v.freeAllowance.seq}, given ${v.freeAllowance.at}` : 'none'}.</p>
+        <p data-testid="block-state">
+          {v.block.blocked ? 'BLOCKED' : 'Not blocked'}
+          {v.block.last ? ` (last: ${v.block.last.action} by ${v.block.last.by} at ${new Date(v.block.last.at).toISOString()}: ${v.block.last.reason})` : ''}
+        </p>
+        <TeamActionForm
+          url="/api/team/block" testId="block-form"
+          title={v.block.blocked ? 'Unblock this account' : 'Block this account'}
+          label={v.block.blocked ? 'Unblock' : 'Block (stops work in progress; nothing is taken from the balance)'}
+          fields={{ creatorId: v.creator.id, action: v.block.blocked ? 'unblock' : 'block' }}
+        />
+      </div>
+
       <RefundForm
         creatorId={v.creator.id}
         token={randomUUID()}
         alerts={open.map((a) => ({ id: a.id, label: alertLabel(a), suggested: a.costMicroCredits !== null && a.costMicroCredits > 0 ? exact(a.costMicroCredits) : '' }))}
         projects={v.projects.map((p) => ({ id: p.id, label: `${p.title ?? 'Untitled'}${p.deleted ? ' (deleted)' : ''} ${p.id.slice(0, 8)}` }))}
       />
+
+      {open.length > 0 && (
+        <TeamActionForm
+          url="/api/team/alert" testId="resolve-alert-form" title="Mark an alert as dealt with, without a refund" label="Mark as dealt with"
+          fields={{ creatorId: v.creator.id }} alerts={open.map((a) => ({ id: a.id, label: alertLabel(a) }))}
+        />
+      )}
 
       <h2>Alerts about this creator</h2>
       {v.alerts.length === 0 ? (
@@ -68,7 +93,7 @@ export default async function CreatorForTeam({ params }: { params: Promise<{ id:
                 <td>{a.costMicroCredits === null ? '' : exact(a.costMicroCredits)}</td>
                 <td data-testid={`alert-${a.id}-dealt`}>
                   {a.resolved
-                    ? `Dealt with by ${a.resolved.by} at ${a.resolved.at}${a.resolved.refundEntryId !== null ? `, refund entry ${a.resolved.refundEntryId}` : ''}`
+                    ? `Dealt with by ${a.resolved.by} at ${a.resolved.at}${a.resolved.refundEntryId !== null ? `, refund entry ${a.resolved.refundEntryId}` : `, no refund${a.resolved.note ? `: ${a.resolved.note}` : ''}`}`
                     : 'Open'}
                 </td>
                 <td><pre className="detail">{JSON.stringify(a.detail)}</pre></td>
@@ -93,7 +118,8 @@ export default async function CreatorForTeam({ params }: { params: Promise<{ id:
           <tbody>
             {v.projects.map((p) => (
               <tr key={p.id} data-project={p.id}>
-                <td>{p.title ?? 'Untitled'} <span className="muted">{p.id}</span></td>
+                <td>{p.title ?? 'Untitled'} <span className="muted">{p.id}</span>{' '}
+                  <Link href={`/team/creators/${v.creator.id}/projects/${p.id}`}>Detail, with its content</Link></td>
                 <td>{p.deleted ? `Deleted ${p.deleted.at} by ${p.deleted.by}${p.deleted.contentRemovedAt ? ', content removed' : ''}` : p.status}</td>
                 {COST_KINDS.map((k) => <td key={k}>{exact(p.byKind[k].microCredits)} / {usd(p.byKind[k].providerCostUsdMicros)}</td>)}
                 <td>{exact(p.total.microCredits)} / {usd(p.total.providerCostUsdMicros)}</td>
@@ -102,6 +128,19 @@ export default async function CreatorForTeam({ params }: { params: Promise<{ id:
               </tr>
             ))}
           </tbody>
+        </table>
+      )}
+
+      <h2>Log lines of this creator&apos;s projects (latest {v.logs.length}, without content)</h2>
+      {v.logs.length === 0 ? <p className="muted">None.</p> : (
+        <table data-testid="logs">
+          <thead><tr><th>When</th><th>Project</th><th>Turn</th><th>What</th><th>Name</th><th>Took (ms)</th><th>Outcome</th><th>Detail</th></tr></thead>
+          <tbody>{v.logs.map((l, i) => (
+            <tr key={i} data-kind={l.kind}>
+              <td>{l.at}</td><td>{l.projectId?.slice(0, 8) ?? ''}</td><td>{l.turnId?.slice(0, 8) ?? ''}</td><td>{l.kind}</td><td>{l.name ?? ''}</td>
+              <td>{l.durationMs ?? ''}</td><td>{l.outcome ?? ''}</td><td><pre className="detail">{JSON.stringify(l.detail)}</pre></td>
+            </tr>
+          ))}</tbody>
         </table>
       )}
 

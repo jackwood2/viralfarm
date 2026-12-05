@@ -79,6 +79,12 @@ export interface RenderConfig {
   maxUnconfirmedSeconds?: number;
   /** Set in sandbox-gpu mode only. */
   gpu: GpuRenderConfig | null;
+  /**
+   * REQ-TECH-95: VIDEO_MAX_BYTES (lib/projects' limit on a stored video) when set: a final larger than it is refused by
+   * the render tool before it reaches renders/, with its size told to the agent. Unset (or absent): not checked here,
+   * and lib/projects still refuses to store it.
+   */
+  videoMaxBytes?: number | null;
   blockSeconds: number;
   /** RENDER_USD_MICROS_PER_SECOND; null when the host is Modal and it is not set. */
   usdMicrosPerSecond: number | null;
@@ -188,5 +194,6 @@ export function readRenderConfig(env: Env = process.env): RenderConfig {
   }
   let maxUnconfirmedSeconds: number;
   try { maxUnconfirmedSeconds = readMaxUnconfirmedSeconds(env); } catch (e) { throw new RenderConfigError((e as Error).message); }
-  return { mode, maxUnconfirmedSeconds, gpu, blockSeconds, usdMicrosPerSecond, blockUsdMicros: price.blockUsdMicros, price, lookMaxFrames, maxConcurrent, slots, pipeline, worker };
+  const videoMaxBytes = (env.VIDEO_MAX_BYTES ?? '').trim() === '' ? null : whole(env, 'VIDEO_MAX_BYTES', 1);
+  return { mode, maxUnconfirmedSeconds, gpu, videoMaxBytes, blockSeconds, usdMicrosPerSecond, blockUsdMicros: price.blockUsdMicros, price, lookMaxFrames, maxConcurrent, slots, pipeline, worker };
 }

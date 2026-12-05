@@ -24,6 +24,7 @@ import { ProjectsError, readVideo, removeProjectFiles, SupabaseProjectStore, vid
 import { projectStoreSuite } from './helpers/project-store-suite';
 import { projectWorld, PROJECT_ENV, type ProjectWorld } from './helpers/projects-fakes';
 import { workedProject, type WorkedProject } from './helpers/projects-on-store';
+import { remoteSsl } from './helpers/remote-db';
 
 const ON = process.env.SUPABASE_REMOTE_TESTS === '1';
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
@@ -214,7 +215,7 @@ describe.skipIf(!ON)('REQ-TECH-90 on the real Supabase project', () => {
   it('no storage policy grants anon, authenticated or PUBLIC anything (read from the catalog)', scrubbed('policies', async () => {
     const c = cfg();
     if (!c.db) throw new Error('SUPABASE_DB_URL is needed for this check');
-    const client = new pg.Client({ connectionString: c.db, ssl: { rejectUnauthorized: false } });
+    const client = new pg.Client({ connectionString: c.db, ssl: remoteSsl(c.db) });
     await client.connect();
     try {
       const { rows } = await client.query(`select tablename, policyname, roles::text[] as roles, cmd from pg_policies where schemaname = 'storage'`);

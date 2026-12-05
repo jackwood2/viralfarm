@@ -109,6 +109,10 @@ export class LocalDirProjectStore implements ProjectStore {
     try {
       if ('bytes' in source) fs.writeFileSync(tmp, source.bytes);
       else fs.copyFileSync(source.path, tmp);
+      // read back before it counts as saved (chaos finding 6)
+      const want = 'bytes' in source ? source.bytes.length : fs.statSync(source.path).size;
+      const got = fs.statSync(tmp).size;
+      if (got !== want) throw new Error(`put ${key}: the folder holds ${got} bytes, ${want} were written`);
       fs.renameSync(tmp, dest);
     } catch (e) {
       fs.rmSync(tmp, { force: true });

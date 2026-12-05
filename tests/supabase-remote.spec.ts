@@ -27,6 +27,9 @@ import {
 } from '../lib/projects';
 import { expectedMicroCredits } from './helpers/credits-db';
 import { fakeMp4, PROJECT_ENV, ScriptedRunner, StandInScreener, standInFrames, tempDir } from './helpers/projects-fakes';
+import { remoteSsl } from './helpers/remote-db';
+import { issueAccess, revokeAccess } from '../tools/support/access';
+import { runRead } from '../tools/support/reads';
 
 const ON = process.env.SUPABASE_REMOTE_TESTS === '1';
 const EMAIL_PREFIX = 'vf-remote-test-';
@@ -169,7 +172,7 @@ let admin: pg.Pool;
 let service: pg.Pool;
 
 function pool(role: 'postgres' | 'service_role', max: number): pg.Pool {
-  const p = new pg.Pool({ connectionString: cfg().db, ssl: { rejectUnauthorized: false }, max });
+  const p = new pg.Pool({ connectionString: cfg().db, ssl: remoteSsl(cfg().db), max });
   p.on('error', () => {});
   // The session pooler ignores a startup option such as `-c role=service_role` (the connection stays postgres), so
   // the role is set on each new connection; pg runs it before any query the pool hands that connection to.
@@ -248,6 +251,9 @@ const NEVER_READABLE = [
   ...['payments_creator_claims', 'render_slot_claims', 'container_runs'],
   // 20261205110300_team_actions.sql (docs/handover/delete-and-team-page.md): what the team did, and alerts dealt with
   ...['team_actions', 'alert_resolutions'],
+  // 20261205130000_free_allowance_and_plan_change.sql, 20261205130100_creator_blocks.sql
+  // (docs/handover/accounts-plans-team.md): who received the free allowance, and every block and unblock
+  ...['free_allowance_grants', 'creator_blocks'],
 ];
 /** Added by the three scripts above: no privilege of any kind for anon or authenticated; what service_role holds. */
 const TEAM_ONLY_SINCE_DAY_2: Record<string, string[]> = {
@@ -256,6 +262,8 @@ const TEAM_ONLY_SINCE_DAY_2: Record<string, string[]> = {
   container_runs: ['INSERT', 'SELECT', 'UPDATE'],
   team_actions: ['INSERT', 'SELECT'],
   alert_resolutions: ['INSERT', 'SELECT'],
+  free_allowance_grants: ['INSERT', 'SELECT'],
+  creator_blocks: ['INSERT', 'SELECT'],
 };
 /** Columns that hold a cost, a rate, a lease or internal detail: never readable by a creator. */
 const SECRET_COLUMNS: Record<string, string[]> = {
@@ -267,7 +275,12 @@ const SECRET_COLUMNS: Record<string, string[]> = {
   project_code_versions: ['turn_id'],
   payments_subscriptions: ['stripe_subscription_id', 'stripe_customer_id', 'price_id', 'fetched_at', 'canceled_at'],
 };
-const PRIVATE_SCHEMAS = ['ledger_private', 'jobs_private', 'ops_private', 'credits_private', 'credits_read', 'projects_private', 'payments_private', 'render_slots_private', 'container_runs_private', 'team_private', 'supabase_migrations'];
+const PRIVATE_SCHEMAS = ['ledger_private', 'jobs_private', 'ops_private', 'credits_private', 'credits_read', 'projects_private', 'payments_private', 'render_slots_private', 'container_runs_private', 'team_private', 'supabase_migrations',
+  // 20261205130000 to 130200 (docs/handover/accounts-plans-team.md); team_reads, the agents' SECURITY DEFINER door, is
+  // checked apart (its own test below), so the rule "no SECURITY DEFINER" still holds for every other private schema.
+  'accounts_private', 'team_logs', 'team_reads'];
+/** The private schemas whose functions must all be SECURITY INVOKER (every one but the agents' door). */
+const INVOKER_SCHEMAS = PRIVATE_SCHEMAS.filter((x) => x !== 'team_reads');
 
 async function ownKeys(table: string, creatorId: string): Promise<string[]> {
   const t = READABLE[table];
@@ -341,6 +354,8 @@ async function removeRows(creatorIds: string[]): Promise<void> {
       `with i as (delete from public.project_inputs where project_id in ${P} or creator_id = any($1) returning 1)
        delete from public.projects where creator_id = any($1)`,
       `delete from public.team_actions where creator_id = any($1)`,
+      `delete from public.free_allowance_grants where creator_id = any($1)`,
+      `delete from public.creator_blocks where creator_id = any($1)`,
       `delete from public.alert_resolutions where refund_entry_id in (select id from public.credit_entries where creator_id = any($1))`,
       `delete from public.credit_model_calls where creator_id = any($1)`,
       `delete from public.container_runs where creator_id = any($1)`,
@@ -612,7 +627,7 @@ describe.skipIf(!ON)('the real Supabase project: roles, row-level security and t
       `select n.nspname, p.proname, p.oid::regprocedure::text as sig, p.prosecdef, pg_get_userbyid(p.proowner) as owner,
               has_function_privilege('anon', p.oid, 'EXECUTE') as anon, has_function_privilege('authenticated', p.oid, 'EXECUTE') as authn
          from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = any($1)`,
-      [PRIVATE_SCHEMAS],
+      [INVOKER_SCHEMAS],
     );
     expect(fns.length).toBeGreaterThan(10);
     for (const f of fns) {
@@ -629,6 +644,74 @@ describe.skipIf(!ON)('the real Supabase project: roles, row-level security and t
     const rpc = await api(`/rest/v1/rpc/job_history`, { token: A.token }, { method: 'POST', body: { p_job: made.jobs[0] } });
     expect(rpc.status).toBe(404);
   });
+
+  it('REQ-TECH-94 on the real project: the agents\' door works for an issued credential, through the pooler; the login reads no table, no Auth or vault secret, writes nothing; every read recorded; revoked, it cannot sign in', async () => {
+    // The door's functions: SECURITY DEFINER, owned by postgres, empty search_path; executable by the reading group only.
+    const { rows: door } = await admin.query(
+      `select p.proname, p.prosecdef, pg_get_userbyid(p.proowner) as owner, p.proconfig,
+              has_function_privilege('anon', p.oid, 'EXECUTE') as anon, has_function_privilege('authenticated', p.oid, 'EXECUTE') as authn,
+              has_function_privilege('service_role', p.oid, 'EXECUTE') as service, has_function_privilege('viralfarm_team_reader', p.oid, 'EXECUTE') as reader
+         from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'team_reads' order by 1`,
+    );
+    expect(door.map((f) => f.proname)).toEqual(['alerts', 'charges', 'find_creator', 'logs', 'project_content', 'record', 'reports']);
+    for (const f of door) {
+      expect({ f: f.proname, secdef: f.prosecdef, owner: f.owner, path: f.proconfig, anon: f.anon, authn: f.authn, service: f.service })
+        .toEqual({ f: f.proname, secdef: true, owner: 'postgres', path: ['search_path=""'], anon: false, authn: false, service: false });
+      expect({ f: f.proname, reader: f.reader }).toEqual({ f: f.proname, reader: f.proname !== 'record' });
+    }
+    const { rows: group } = await admin.query(`select rolcanlogin, rolsuper, rolbypassrls, rolcreaterole from pg_roles where rolname = 'viralfarm_team_reader'`);
+    expect(group).toEqual([{ rolcanlogin: false, rolsuper: false, rolbypassrls: false, rolcreaterole: false }]);
+
+    const name = `remote_${randomBytes(3).toString('hex')}`;
+    const ownerClient = await admin.connect();
+    let issued: { roleName: string; password: string };
+    try {
+      issued = await issueAccess(ownerClient as unknown as pg.Client, { name, memberUserId: B.authId, memberEmail: B.email, issuedBy: 'tests/supabase-remote.spec.ts' });
+    } finally {
+      ownerClient.release();
+    }
+    try {
+      const u = new URL(cfg().db);
+      const login = decodeURIComponent(u.username);
+      u.username = encodeURIComponent(`${issued.roleName}${login.includes('.') ? login.slice(login.indexOf('.')) : ''}`);
+      u.password = encodeURIComponent(issued.password);
+      const url = u.toString();
+      // Reads work, through the session pooler, with the certificate checked.
+      const alerts = await runRead(url, { what: 'alerts', creator: A.creatorId });
+      expect(Array.isArray(alerts)).toBe(true);
+      const logs = await runRead(url, { what: 'logs', creator: A.creatorId });
+      expect(logs.some((l) => l.kind === 'turn')).toBe(true);
+      // Recorded: who (the team member it was issued to), what, about whom, when.
+      const rec = await admin.query(`select actor_user_id, action, detail from public.team_actions where actor_user_id = $1 order by id`, [B.authId]);
+      expect(rec.rows.map((r) => r.action)).toEqual(['agent_alerts', 'agent_logs']);
+      expect(rec.rows[0].detail).toMatchObject({ via: 'agent', role: issued.roleName });
+      // As that login: no table of ours, no Auth user, no vault secret, no storage object, no credential; no write.
+      const c = new pg.Client({ connectionString: url, ssl: remoteSsl(url) });
+      await c.connect();
+      const code = (q: string) => c.query(q).then(() => 'ok', (e) => (e as { code?: string }).code);
+      try {
+        for (const q of ['select 1 from public.credit_entries limit 1', 'select 1 from public.creators limit 1', 'select 1 from public.team_actions limit 1',
+          'select 1 from public.payments_customers limit 1', 'select 1 from team_private.agent_credentials limit 1', 'select 1 from auth.users limit 1',
+          'select 1 from vault.decrypted_secrets limit 1', 'select 1 from vault.secrets limit 1', 'select 1 from storage.objects limit 1', 'select 1 from pg_authid limit 1',
+          `insert into public.alerts (kind) values ('x')`, `delete from public.creators where false`, `create table public.x_agent (a int)`,
+          `select team_reads.record('x', null, '{}')`, `select * from team_logs.log_lines('${A.creatorId}')`, 'set role service_role', 'set role postgres']) {
+          expect({ q, code: await code(q) }).toEqual({ q, code: '42501' });
+        }
+      } finally {
+        await c.end().catch(() => {});
+      }
+    } finally {
+      const oc = await admin.connect();
+      try {
+        const r = await revokeAccess(oc as unknown as pg.Client, { name });
+        expect(r).toMatchObject({ revoked: true, dropped: true });
+        await oc.query(`delete from team_private.agent_credentials where role_name = $1`, [issued.roleName]);
+      } finally {
+        oc.release();
+      }
+    }
+    expect((await admin.query(`select 1 from pg_roles where rolname = $1`, [issued.roleName])).rows).toEqual([]);
+  }, 120_000);
 
   it('the tables added for payments claims, render slots and container records: RLS on, no policy, no privilege at all for anon or authenticated, only what their scripts give service_role', async () => {
     const PRIVS = ['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER', 'MAINTAIN'];

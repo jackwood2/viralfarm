@@ -37,6 +37,13 @@ export interface CreatorPlan {
    * never subscribed, or the price is no longer in the setting, or payments are not configured on this server.
    */
   planKey: string | null;
+  /**
+   * REQ-MON-16: the plan paid for now (the price of the creator's latest plan grant: a month's or an upgrade's), when it
+   * differs from `planKey` because a downgrade waits for the end of the paid month; null otherwise.
+   */
+  paidPlanKey: string | null;
+  /** When the waiting downgrade to `planKey` takes effect (the period's end); null when none waits. */
+  changesAt: Date | null;
 }
 
 /** The plan key of a Stripe price, or null (never throws: a server without payments settings reads null). */
@@ -70,13 +77,36 @@ export async function planFor(db: Db, creatorId: string, o: ReadOptions = {}): P
       limit 1`,
     [creatorId, ACTIVE_STATUSES],
   ));
-  if (!rows.length) return { active: false, status: null, renewsAt: null, cancelAtPeriodEnd: false, planKey: null };
+  if (!rows.length) return { active: false, status: null, renewsAt: null, cancelAtPeriodEnd: false, planKey: null, paidPlanKey: null, changesAt: null };
   const r = rows[0];
+  const env = o.env ?? process.env;
+  const active = (ACTIVE_STATUSES as readonly string[]).includes(r.status);
+  const paid = await withRole(db, o.dbRole, (tx) => tx.query(
+    `select price_id from public.payments_grants where creator_id = $1 and kind in ('plan_month', 'plan_change') and price_id is not null
+      order by created_at desc, id desc limit 1`,
+    [creatorId],
+  ));
+  const paidPrice: string | null = paid.rows[0]?.price_id ?? null;
+  // A waiting downgrade: the subscription's price is another, not dearer, plan's than the one paid for (a dearer one is
+  // an upgrade whose paid invoice's notice has not arrived yet).
+  let waiting = active && paidPrice !== null && r.price_id !== null && paidPrice !== r.price_id;
+  if (waiting) {
+    try {
+      const plans = readPlans(env);
+      const now = planOfPrice(plans, r.price_id);
+      const was = planOfPrice(plans, paidPrice);
+      waiting = now !== null && was !== null && now.amountCents <= was.amountCents;
+    } catch {
+      waiting = false;
+    }
+  }
   return {
-    active: (ACTIVE_STATUSES as readonly string[]).includes(r.status),
+    active,
     status: r.status,
     renewsAt: r.current_period_end ?? null,
     cancelAtPeriodEnd: r.cancel_at_period_end === true,
-    planKey: planKeyOf(r.price_id ?? null, o.env ?? process.env),
+    planKey: planKeyOf(r.price_id ?? null, env),
+    paidPlanKey: waiting ? planKeyOf(paidPrice, env) : null,
+    changesAt: waiting ? (r.current_period_end ?? null) : null,
   };
 }

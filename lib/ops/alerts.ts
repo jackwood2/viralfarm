@@ -42,6 +42,7 @@
 // The address is never logged or stored: a chat webhook's URL is itself a credential.
 import type pg from 'pg';
 import { STAGES } from '../jobs/stages';
+import type { ProblemReport, ProblemReporter } from '../runner/tools';
 import { loadOpsConfig, checkWebhookUrl, type OpsConfig } from './config';
 import type { Log } from './log';
 
@@ -80,7 +81,7 @@ export const ALERT_SENTENCES: Record<string, string> = {
   command_container_stopped_by_host: 'A command container was stopped by the host. Its running time was charged; credits may be given back by hand.',
   container_not_started: 'A container could not be started; nothing ran and nothing was charged.',
   // The voice (lib/voice).
-  voice_unconfirmed: 'A voice request\'s outcome is unknown (the answer was lost or a time limit passed): its charge stays and it was not retried. Check ElevenLabs\' history and give the credits back if it was not billed.',
+  voice_unconfirmed: 'A voice request\'s outcome is unknown (the answer was lost, a time limit passed, or our process stopped while it waited: lib/voice/attempts.ts): its charge stays and it was not retried. Check ElevenLabs\' history and give the credits back if it was not billed.',
   voice_failed: 'Every voice attempt failed without being billed; the charge was given back.',
   voice_provider_out_of_credits: 'ElevenLabs refused ViralFarm\'s own account for lack of credit; voices cannot be made until it is topped up. The creator\'s charge was given back.',
   voice_request_refused: 'ElevenLabs refused a voice request (a key, a permission or the request itself); the charge was given back.',
@@ -88,6 +89,8 @@ export const ALERT_SENTENCES: Record<string, string> = {
   voice_overcharged: 'A voice was charged more than ElevenLabs billed and the difference could not be given back automatically; refund the difference by hand.',
   voice_cost_not_covered: 'ElevenLabs billed more for a voice than the creator could be charged; ViralFarm carries the difference.',
   voice_timings_unusable: 'A voice was made and billed but its word timings and length were unusable; the charge stays.',
+  // The agent (lib/runner's report_problem, REQ-PROD-81).
+  agent_problem_report: 'The agent reported a problem it could not put right itself, in its own words (in the alert\'s text field: untrusted, the model\'s words, shown only as text). Read it with the creator\'s project.',
   // Payments (lib/payments).
   payment_livemode_refused: 'A live-mode Stripe notice arrived while ViralFarm runs in test mode; it was refused.',
   payment_unknown_object: 'A Stripe notice named an object our key cannot read; nothing was granted.',
@@ -113,6 +116,14 @@ export const ALERT_SENTENCES: Record<string, string> = {
   payment_plan_end_unknown_price: 'A creator\'s plan ended, but its price is no longer in the plans setting; nothing was removed. Decide by hand.',
   payment_refunded: 'A payment was refunded at Stripe; the credits it bought were NOT taken back.',
   payment_disputed: 'A payment was disputed at Stripe; the credits it bought were NOT taken back. Answer the dispute in Stripe.',
+  // Programs and providers, from heartbeats (lib/ops/watch.ts; chaos finding 5).
+  program_down: 'Fewer copies of a program are running than expected (EXPECTED_PROGRAMS): its heartbeats stopped. Start it again or find why it cannot start.',
+  program_died: 'A copy of a program stopped without a normal stop (killed, crashed, frozen, or its machine gone). Work it held is taken up by another copy; check its log.',
+  clock_skew: 'A program\'s clock is far from the database\'s clock. Fix the machine\'s time.',
+  queue_stalled: 'Creators\' work has waited in the queue and no worker has taken any for a while. Check that workers run and can reach the database.',
+  model_provider_failing: 'Many requests to the model provider failed (errors, overload, unreachable or hung) in the last minute. Creators\' work is slowed or stopped; check the provider\'s status.',
+  model_provider_slow: 'Many requests to the model provider were slow to answer in the last minute. Creators\' work is slowed; check the provider\'s status.',
+  database_unreachable: 'Programs lost their connections to the database (it restarted, dropped them, or could not be reached) and have reached it again; work in flight was retried or carried on from its last save. If it happens often, check the database.',
 };
 const FALLBACK_MESSAGE = (kind: string) => `An alert of kind ${kind} was raised; it has no sentence of its own yet: read its fields.`;
 const IDENT = /^[a-z][a-z0-9_]{0,63}$/;
@@ -405,4 +416,23 @@ export async function deliverAlerts(db: pg.Pool, options: DeliverOptions): Promi
   }
   result.undelivered = await countUndelivered(db);
   return result;
+}
+
+/** REQ-PROD-81: the alert kind of an agent's report to the team. */
+export const AGENT_REPORT_ALERT = 'agent_problem_report';
+
+/**
+ * REQ-PROD-81: lib/runner's ProblemReporter on the alerts table: each report one alert of kind agent_problem_report,
+ * naming the creator, the project and the turn, with the agent's text as it was given (already cleaned and cut by the
+ * runner: lib/runner cleanReportText). The text is UNTRUSTED (the model's words, which the creator's material can
+ * steer): it is passed as a query parameter inside JSON, never put into SQL or markup, and the delivered alert
+ * withholds it like every other text (alertPayload). Whoever shows it shows it as text. Throws if the row is not written.
+ */
+export function alertingProblemReporter(db: Pick<pg.Pool, 'query'>): ProblemReporter {
+  return {
+    async report(r: ProblemReport): Promise<void> {
+      const detail = { creatorId: r.creatorId, projectId: r.projectId, turnId: r.turnId, reportNumber: r.number, characters: r.characters, truncated: r.truncated, text: r.text };
+      await db.query(`insert into public.alerts (kind, detail) values ($1, $2::jsonb)`, [AGENT_REPORT_ALERT, JSON.stringify(detail)]);
+    },
+  };
 }

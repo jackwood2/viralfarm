@@ -24,6 +24,10 @@
 //                                          team's page, REQ-PROD-79), answering only to STANDIN_SERVICE_KEY as apikey and
 //                                          bearer, as the real one answers only to the secret key; `filter` matches
 //                                          part of the email, as GoTrue's does
+//   `allowUnconfirmedSignIn`: plays a project whose sign-in lets an unconfirmed email in (Confirm email off for sign-in,
+//                                          or an identity whose email is not verified), so the back end's own check
+//                                          (REQ-PROD-38 as amended, web/server/guard.ts) can be tested; `confirm(email)`
+//                                          confirms a user as the emailed link would.
 // NOT faked: phone, MFA, magic links, anonymous users, SAML, email templates, captcha, the rest of the admin API.
 import http from 'node:http';
 import { createHash, generateKeyPairSync, randomBytes, randomUUID, scryptSync, sign, timingSafeEqual, verify, type KeyObject } from 'node:crypto';
@@ -101,6 +105,16 @@ export class AuthStandIn {
   }
 
   // --- what a test does directly --------------------------------------------------------------
+
+  /** When true, a password sign-in is allowed before the email is confirmed (see the header). */
+  allowUnconfirmedSignIn = false;
+
+  /** Confirms the user's email now, as following the emailed link would. */
+  confirm(email: string): void {
+    const u = this.userByEmail(email);
+    if (!u) throw new Error(`no user ${email}`);
+    u.confirmedAt = new Date().toISOString();
+  }
 
   /** A user made as the admin API would (confirmed: no email). */
   createUser(email: string, password: string | null, o: { confirmed?: boolean; provider?: string } = {}): User {
@@ -275,7 +289,7 @@ export class AuthStandIn {
           this.failures.set(email, (this.failures.get(email) ?? 0) + 1);
           return this.send(res, 400, { code: 'invalid_credentials', msg: 'Invalid login credentials' });
         }
-        if (!user.confirmedAt) return this.send(res, 400, { code: 'email_not_confirmed', msg: 'Email not confirmed' });
+        if (!user.confirmedAt && !this.allowUnconfirmedSignIn) return this.send(res, 400, { code: 'email_not_confirmed', msg: 'Email not confirmed' });
         this.failures.delete(email);
         return this.send(res, 200, this.session(user, 'password'));
       }

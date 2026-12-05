@@ -9,7 +9,7 @@ import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import { createGateway, type Gateway } from '../../lib/gateway';
 import {
   createSdkRunner, MemorySessionRecordStore, StandInRenderer, StandInViewer, StandInVoice,
-  type CreatorInput, type MarkedVideo, type ToolOutput, type RunTurnResult, type Runner, type RunnerLogEntry,
+  type CreatorInput, type MarkedVideo, type ToolOutput, type RunTurnResult, type Runner, type RunnerLogEntry, type ProblemReporter,
 } from '../../lib/runner';
 import { FakeCharger, startUpstream, type Upstream } from './gateway';
 import { scriptModel, type ScriptedModel, type Step } from './runner-upstream';
@@ -44,7 +44,8 @@ export interface Harness {
   close(): Promise<void>;
 }
 
-export async function startHarness(o: { balance?: number; settings?: Record<string, string>; steps?: Step[] } = {}): Promise<Harness> {
+/** `reporter`: REQ-PROD-81's ProblemReporter (the agent then has report_problem); none by default, as before. */
+export async function startHarness(o: { balance?: number; settings?: Record<string, string>; steps?: Step[]; reporter?: ProblemReporter } = {}): Promise<Harness> {
   const up = await startUpstream();
   const charger = new FakeCharger({ [CREATOR]: o.balance ?? 100_000_000 });
   const gw = createGateway({ upstreamBaseUrl: up.url, providerApiKey: 'sk-ant-runner-test-key', charger });
@@ -68,7 +69,7 @@ export async function startHarness(o: { balance?: number; settings?: Record<stri
   const envs: Record<string, string>[] = [];
   const runner = createSdkRunner({
     gateway: gw, sessions: store,
-    tools: { renderer, voice, viewer, balanceOf: async (c) => charger.balance(c) },
+    tools: { renderer, voice, viewer, balanceOf: async (c) => charger.balance(c), ...(o.reporter ? { reporter: o.reporter } : {}) },
     settings, scratchDir: scratch,
     baseEnv: { PATH: process.env.PATH, LANG: 'C.UTF-8' },
     log: (e) => logs.push(e),

@@ -23,7 +23,8 @@ const TEAM_PAGES_BUILT_AT = '/vfteam';
 
 const PUBLIC_PAGES = new Set(['/sign-in', '/sign-up', '/forgot-password', '/reset-password']);
 const PUBLIC_PREFIXES = ['/auth/'];
-const PUBLIC_API = new Set(['/api/stripe/webhook']);
+// The health routes (chaos finding 5) answer an outside monitor: ok / not ok and the build's id, nothing else.
+const PUBLIC_API = new Set(['/api/stripe/webhook', '/api/health', '/api/health/system']);
 
 function isPublic(pathname: string): boolean {
   return PUBLIC_PAGES.has(pathname) || PUBLIC_API.has(pathname) || PUBLIC_PREFIXES.some((p) => pathname.startsWith(p));

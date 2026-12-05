@@ -19,6 +19,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type pg from 'pg';
 import { balance } from '../credits';
 import { copyOutLimits, readProjectSetting, type Env } from './config';
+import { readWorkerRunSettings, type WorkerRunSettings } from './concurrency';
 import { creatorBlock } from './creator-text';
 import { atomically, int, raiseAlert, type Tx } from './db';
 import { STOPPED_MESSAGE } from './projects';
@@ -139,9 +140,12 @@ const FINAL_PATH = `${WORKSPACE.renders}/final.mp4`;
 export class ProjectWorker {
   private readonly env: Env;
   private readonly leaseMs: number;
+  /** WORKER_MAX_TURNS, CREATOR_MAX_RUNNING_TURNS, SESSION_RECORD_FLUSH_MS (./concurrency.ts; chaos findings 2 and 3). */
+  private readonly run: WorkerRunSettings;
   constructor(private readonly o: ProjectWorkerOptions) {
     this.env = o.env ?? process.env;
     this.leaseMs = readProjectSetting('PROJECT_LEASE_MS', this.env);
+    this.run = readWorkerRunSettings(this.env);
     copyOutLimits(this.env); // every setting checked before any work is claimed
     fs.mkdirSync(o.workRoot, { recursive: true });
   }
@@ -160,18 +164,44 @@ export class ProjectWorker {
     this.draining = true;
   }
 
-  /** Runs until the signal is aborted: a turn when one is waiting, otherwise a pause of idleMs. */
+  /** Turns this worker is running now (loop). */
+  private readonly running = new Set<Promise<unknown>>();
+  /** How many turns this worker runs now. */
+  get turnsRunning(): number { return this.running.size; }
+
+  /**
+   * Runs until the signal is aborted: claims work while it has room for another turn (WORKER_MAX_TURNS turns at once,
+   * each on its own; chaos finding 3: one turn at a time let two hung projects of ONE creator hold every worker), and
+   * otherwise pauses idleMs. A claim that fails (the database away) is tried again after a growing pause, up to 10 s;
+   * nothing ends the loop but the signal. Resolves once the signal is aborted AND every turn it started has ended.
+   */
   async loop(opts: { signal: AbortSignal; idleMs: number }): Promise<void> {
+    let failures = 0;
+    const aborted = new Promise((r) => opts.signal.addEventListener('abort', r, { once: true }));
     while (!opts.signal.aborted) {
-      let r: RunOnceResult;
-      try {
-        r = await this.runOnce();
-      } catch (e) {
-        this.log({ event: 'worker.error', error: String((e as Error)?.message ?? e) });
-        r = { ran: false, crashed: [] };
+      if (this.running.size >= this.run.maxTurns) {
+        await Promise.race([...this.running, aborted]);
+        continue;
       }
-      if (!r.ran) await sleep(opts.idleMs, opts.signal);
+      let claimed: Awaited<ReturnType<ProjectWorker['claim']>>;
+      try {
+        claimed = await this.claim();
+        if (failures) this.log({ event: 'worker.claims_again', afterFailures: failures });
+        failures = 0;
+      } catch (e) {
+        failures += 1;
+        this.log({ event: 'worker.error', error: String((e as Error)?.message ?? e), failures });
+        await sleep(Math.min(10_000, opts.idleMs * 2 ** Math.min(failures, 8)), opts.signal);
+        continue;
+      }
+      if (!claimed) { await sleep(opts.idleMs, opts.signal); continue; }
+      if (!('claim' in claimed)) continue; // paused before running, or a dead worker's stopped turn closed: look again
+      const c = claimed.claim;
+      const t = this.runTurn(c).catch((e) => { this.log({ event: 'worker.turn_error', projectId: c.projectId, turnId: c.turnId, error: String((e as Error)?.message ?? e) }); });
+      this.running.add(t);
+      void t.finally(() => this.running.delete(t));
     }
+    await Promise.allSettled([...this.running]);
   }
 
   /** Claims one project with work waiting and runs one turn of it. */
@@ -197,15 +227,33 @@ export class ProjectWorker {
     return atomically(this.o.pool, async (tx) => {
       const { rows } = await tx.query(
         `select id, creator_id, status, work_input_id, session_id, fence, lease_holder, deleted_at from public.projects
-          where ((status = 'queued' and deleted_at is null) or (status = 'running' and lease_expires_at < now()))
+          where ((status = 'queued' and deleted_at is null
+                  and (select count(*) from public.projects r
+                        where r.creator_id = projects.creator_id and r.status = 'running' and r.lease_expires_at > now()) < $2
+                  -- REQ-PROD-79: a blocked creator's queued work is never claimed (the database refuses it too:
+                  -- 20261205130100_creator_blocks.sql); skipped here so it never holds up the queue.
+                  and coalesce((select b.action from public.creator_blocks b where b.creator_id = projects.creator_id
+                                 order by b.id desc limit 1), 'unblock') <> 'block')
+                 or (status = 'running' and lease_expires_at < now()))
             and ($1::uuid is null or creator_id = $1)
           order by queued_at nulls last, updated_at
           limit 1 for update skip locked`,
-        [this.o.creatorId ?? null],
+        [this.o.creatorId ?? null, this.run.creatorMaxRunningTurns],
       );
       if (!rows.length) return null;
       const p = rows[0];
       const crashed: string[] = [];
+      // Chaos finding 3: at most CREATOR_MAX_RUNNING_TURNS turns of one creator at once, across every worker. The creator's
+      // claims take turns under a lock of the creator's own (two workers claiming for one creator at the same instant
+      // cannot both pass the count). A dead worker's project (status running) is always taken up, to close its turn.
+      if (p.status === 'queued') {
+        await tx.query(`select pg_advisory_xact_lock(hashtextextended('viralfarm.creator_turns:' || $1::text, 0))`, [p.creator_id]);
+        const n = int((await tx.query(
+          `select count(*) as n from public.projects where creator_id = $1 and id <> $2 and status = 'running' and lease_expires_at > now()`,
+          [p.creator_id, p.id],
+        )).rows[0].n);
+        if (n >= this.run.creatorMaxRunningTurns) return null;
+      }
       if (p.status === 'running') {
         const t = await this.closeCrashedTurn(tx, p.id, p.lease_holder);
         if (t) crashed.push(t);
@@ -319,7 +367,7 @@ export class ProjectWorker {
       const t = (await tx.query(`select * from public.project_turns where id = $1 and ended_at is null for update`, [c.turnId])).rows[0];
       if (!t) return 'lease_lost' as const;
       const cost = await chargedSince(tx, c.projectId, int(t.credit_mark));
-      const grew = (await tx.query(`select exists (select 1 from public.project_session_entries where project_id = $1 and seq > $2) as g`, [c.projectId, int(t.session_mark)])).rows[0].g;
+      const grew = (await tx.query(`select exists (select 1 from public.project_session_entries where project_id = $1 and seq > $2 and entry->>'type' = 'user') as g`, [c.projectId, int(t.session_mark)])).rows[0].g;
       if (grew) await tx.query(`update public.project_inputs set delivered = true where id = $1 and not delivered`, [t.input_id]);
       await tx.query(
         `update public.project_turns set ended_at = now(), outcome = 'handed_over', ours = true,
@@ -351,9 +399,12 @@ export class ProjectWorker {
     if (!t) return null;
     const cost = await chargedSince(tx, projectId, int(t.credit_mark));
     const lost = await chargedSince(tx, projectId, int(t.last_save_credit_mark ?? t.credit_mark));
-    // Did the input reach the conversation before the worker died? If the record grew during the turn, yes:
-    // the next turn then resumes rather than sending it again.
-    const grew = (await tx.query(`select exists (select 1 from public.project_session_entries where project_id = $1 and seq > $2) as g`, [projectId, int(t.session_mark)])).rows[0].g;
+    // Did the input reach the conversation before the worker died? If the record holds a message of the creator's
+    // side (an entry of type `user`: the input itself, or a tool result, which comes after it) written during the turn,
+    // yes: the next turn then resumes rather than sending it again. Chaos finding 2: "the record grew" was not enough;
+    // a record that grew only by entries the SDK writes before the message (or one with a hole) was taken as delivered
+    // and the resumed agent never saw the creator's idea.
+    const grew = (await tx.query(`select exists (select 1 from public.project_session_entries where project_id = $1 and seq > $2 and entry->>'type' = 'user') as g`, [projectId, int(t.session_mark)])).rows[0].g;
     if (grew) await tx.query(`update public.project_inputs set delivered = true where id = $1 and not delivered`, [t.input_id]);
     await tx.query(
       `update public.project_turns set ended_at = now(), outcome = 'crashed', ours = true,
@@ -534,6 +585,11 @@ export class ProjectWorker {
       } catch (e) {
         outcome = { kind: 'failed', reason: `the runner threw: ${errText(e)}`, ours: true };
       }
+      // Chaos finding 2: the conversation's record is written in order; what the database has not taken yet is waited for
+      // (SESSION_RECORD_FLUSH_MS), else given up and the record marked incomplete (the next turn starts from a recap). A
+      // worker that lost the lease writes nothing more to it: another worker owns the record now.
+      if (lost) this.o.sessions.drop?.(c.projectId, 'the lease was lost');
+      else await this.o.sessions.flush?.(c.projectId, this.run.recordFlushMs);
       if (handedOver && !stopped && !lost) {
         await commands?.close('the worker is stopping');
         return await this.handOver(c);

@@ -33,6 +33,7 @@ import { expireLeases, sweepStaleJobs, loadJobsConfig, type JobsConfig } from '.
 import { loadLedgerConfig, type LedgerConfig } from '../ledger';
 import { chargePendingModelCalls, expireDuePurchases, raiseOpenModelCalls, type Env as CreditsEnv } from '../credits';
 import { purgeDeleted, sweepStrays, type ProjectStore } from '../projects';
+import { PLACEHOLDER_VOICE_UNCONFIRMED_AFTER_SECONDS, raiseUnansweredVoiceAttempts } from '../voice/attempts';
 import { deliverAlerts } from './alerts';
 import { loadCreditsTaskConfig, loadOpsConfig, loadProjectsTaskConfig, type CreditsTaskConfig, type OpsConfig, type ProjectsTaskConfig } from './config';
 import type { Log } from './log';
@@ -283,6 +284,10 @@ export function createScheduler(db: pg.Pool, tasks: ScheduledTask[], options: Sc
       } catch (e) {
         o = { task: t.name, outcome: 'heartbeat_failed', error: errorText(e) };
       }
+      // Another copy holds the task's lock now. Copies started together tick in step, so the one that loses would lose
+      // every time and never run (nor write its heartbeat): its next try is moved by a random part of the interval, so
+      // the copies drift apart and each runs the task in turn. The lock still lets one run at a time.
+      if (o.outcome === 'busy') nextDue.set(t.name, (nextDue.get(t.name) ?? now) + Math.floor(Math.random() * t.intervalSeconds * 1000 * 0.9) - Math.floor(t.intervalSeconds * 1000 * 0.45));
       report(o);
     }
   }
@@ -374,11 +379,15 @@ export function opsTasks(
  *   expire_due_purchases        lib/credits expireDuePurchases (C3-2): the expiry entry of each purchase past its expiry
  *                               (the creator's lock, one entry per purchase); the balance left it out already
  *   raise_open_model_calls      lib/credits raiseOpenModelCalls (F5): one alert per call open too long (a unique index)
+ *   raise_voice_unconfirmed     lib/voice raiseUnansweredVoiceAttempts (REQ-PROD-80): one voice_unconfirmed alert per
+ *                               voice attempt left awaiting the provider's answer past VOICE_UNCONFIRMED_AFTER_SECONDS
+ *                               (our process died during the request), settled in the same transaction (a row lock)
  * A run that fails some calls throws after the rest are done, so the heartbeat records the failure and the next run
  * tries them again. Each holds one connection at a time.
  */
 export function creditsTasks(db: pg.Pool, options: { config?: CreditsTaskConfig; env?: CreditsEnv } = {}): ScheduledTask[] {
-  const intervals = (options.config ?? loadCreditsTaskConfig()).intervals;
+  const config = options.config ?? loadCreditsTaskConfig();
+  const intervals = config.intervals;
   const env = options.env;
   return [
     {
@@ -402,6 +411,14 @@ export function creditsTasks(db: pg.Pool, options: { config?: CreditsTaskConfig;
       name: 'raise_open_model_calls',
       intervalSeconds: intervals.raise_open_model_calls,
       run: async () => ({ raised: (await raiseOpenModelCalls(db, { env })).length }),
+    },
+    {
+      name: 'raise_voice_unconfirmed',
+      intervalSeconds: intervals.raise_voice_unconfirmed ?? 60,
+      run: async () => {
+        const r = await raiseUnansweredVoiceAttempts(db, { afterSeconds: config.voiceUnconfirmedAfterSeconds ?? PLACEHOLDER_VOICE_UNCONFIRMED_AFTER_SECONDS });
+        return { raised: r.raised.length, settledQuietly: r.quiet };
+      },
     },
   ];
 }

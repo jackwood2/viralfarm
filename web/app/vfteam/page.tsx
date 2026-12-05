@@ -6,7 +6,7 @@ import { pool } from '@/server/db';
 import { requireTeamPage } from '@/server/team/access';
 import { recordAction } from '@/server/team/actions';
 import { emailLookupAvailable } from '@/server/team/auth-admin';
-import { exact, findCreator, openAlerts } from '@/server/team/read';
+import { exact, findCreator, freeAllowanceSummary, openAlerts } from '@/server/team/read';
 
 export const dynamic = 'force-dynamic';
 
@@ -22,6 +22,7 @@ export default async function TeamHome({ searchParams }: { searchParams: Promise
     notFoundText = `No creator found for "${find}".`;
   }
   const alerts = await openAlerts();
+  const free = await freeAllowanceSummary();
   await recordAction(pool(), who, 'open_alerts', { detail: { shown: alerts.length } });
   return (
     <>
@@ -32,6 +33,14 @@ export default async function TeamHome({ searchParams }: { searchParams: Promise
         <button type="submit">Find</button>
         {notFoundText && <p className="error" role="alert">{notFoundText}</p>}
       </form>
+
+      <div className="card" data-testid="free-allowance">
+        <h2>Free allowance (REQ-MON-15)</h2>
+        <p>Given to {free.given.length} account{free.given.length === 1 ? '' : 's'}{free.allowed === null ? '' : ` of the first ${free.allowed} allowed`}.</p>
+        {free.given.length > 0 && (
+          <ol>{free.given.map((g) => <li key={g.seq}><Link href={`/team/creators/${g.creatorId}`}>{g.creatorId}</Link>: {exact(g.microCredits)} credits, {g.at}</li>)}</ol>
+        )}
+      </div>
 
       <h2>Open alerts, newest first</h2>
       {alerts.length === 0 ? <p className="muted">None.</p> : (

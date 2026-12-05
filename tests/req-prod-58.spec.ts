@@ -522,7 +522,8 @@ describe('REQ-PROD-58, REQ-TECH-70: the charge-pending sweep and the open-call a
         await c.end();
       }
       const tasks = creditsTasks(pool, { env: env(), config: loadCreditsTaskConfig({}) });
-      expect(tasks.map((x) => x.name)).toEqual(['charge_pending_model_calls', 'expire_due_purchases', 'raise_open_model_calls']);
+      // raise_voice_unconfirmed (REQ-PROD-80, lib/voice/attempts.ts) joined the credits sweeps
+      expect(tasks.map((x) => x.name)).toEqual(['charge_pending_model_calls', 'expire_due_purchases', 'raise_open_model_calls', 'raise_voice_unconfirmed']);
       const clock = new VirtualClock(new Date());
       const ac = new AbortController();
       const s1 = createScheduler(pool, tasks, { clock, signal: ac.signal, timeoutSeconds: 30, schedulerId: 'credits-a' });

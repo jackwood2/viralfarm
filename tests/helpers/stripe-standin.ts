@@ -49,6 +49,15 @@ export class StripeStandIn {
   liveObjects = false;
   /** Called just before an expire request is answered (to play a page paid at that very moment). */
   onExpire: ((sessionId: string) => void) | null = null;
+  /**
+   * REQ-MON-16: when true, the payment of an upgrade's invoice fails (a declined card): the invoice stays open and, with
+   * payment_behavior=pending_if_incomplete, the change is held in `pending_update` and not applied (as Stripe documents).
+   */
+  declineUpgrades = false;
+  /** The time the stand-in takes as "now" for a billing cycle reset (seconds); the wall clock when null. */
+  nowSeconds: number | null = null;
+  /** Every subscription update asked for (POST /v1/subscriptions/:id), in order. */
+  readonly updates: { subscription: string; form: URLSearchParams }[] = [];
   /** Strictly increasing `created` times, so "older" and "newer" are well defined. */
   private clock = Math.floor(Date.now() / 1000);
 
@@ -215,6 +224,47 @@ export class StripeStandIn {
       s.status = 'canceled';
       s.canceled_at = Math.floor(Date.now() / 1000);
       s.cancellation_details = { comment: u.searchParams.get('cancellation_details[comment]'), feedback: null, reason: 'cancellation_requested' };
+      return reply(s);
+    }
+    // docs.stripe.com/billing/subscriptions/change-price and billing-cycle (read 2026-12-05), as far as lib/payments' plan
+    // change uses them: the one item's price replaced; with billing_cycle_anchor[type]=now an invoice
+    // (billing_reason subscription_update) for the new price in full (proration_behavior none) and a new period from now;
+    // without it, no invoice and the same billing dates. pending_if_incomplete: a failed payment leaves the change in
+    // pending_update. Other proration behaviours are not modelled.
+    if (req.method === 'POST' && parts[1] === 'subscriptions' && parts.length === 3) {
+      const s = this.subscriptions.get(decodeURIComponent(parts[2]));
+      if (!s) return this.notFound(res, 'subscription');
+      this.updates.push({ subscription: s.id, form });
+      if (s.status === 'canceled') return this.send(res, 400, { error: { type: 'invalid_request_error', message: 'A canceled subscription can only update its cancellation_details and metadata.' } });
+      const item = s.items.data[0];
+      const itemId = form.get('items[0][id]');
+      const priceId = form.get('items[0][price]');
+      if (priceId && itemId !== item.id) return this.send(res, 400, { error: { type: 'invalid_request_error', message: 'stand-in: an update must name the subscription\'s item (otherwise Stripe adds a second item)' } });
+      const price = priceId ? this.prices.get(priceId) : undefined;
+      if (priceId && !price) return this.send(res, 400, { error: { type: 'invalid_request_error', code: 'resource_missing', message: 'No such price' } });
+      const anchorNow = form.get('billing_cycle_anchor[type]') === 'now' || form.get('billing_cycle_anchor') === 'now';
+      const pending = form.get('payment_behavior') === 'pending_if_incomplete';
+      if (anchorNow && price) {
+        const now = this.nowSeconds ?? Math.floor(Date.now() / 1000);
+        const declined = this.declineUpgrades;
+        const inv = this.addInvoice({
+          customer: s.customer, subscription: s.id, status: declined ? 'open' : 'paid', amountPaid: declined ? 0 : price.unit_amount, currency: price.currency,
+          billingReason: 'subscription_update', lines: [{ price: price.id, periodStart: now, periodEnd: now + 30 * 86400 }],
+        });
+        if (declined) inv.lines.data[0].amount = price.unit_amount;
+        s.latest_invoice = inv.id;
+        if (declined && pending) {
+          s.pending_update = { expires_at: now + 23 * 3600, subscription_items: [{ id: item.id, price: price.id }] };
+          return reply(s);
+        }
+        item.price = { id: price.id, object: 'price' };
+        item.current_period_start = now;
+        item.current_period_end = now + 30 * 86400;
+        s.pending_update = null;
+        if (declined) s.status = 'past_due';
+        return reply(s);
+      }
+      if (price) item.price = { id: price.id, object: 'price' };
       return reply(s);
     }
     if (req.method === 'GET' && parts.length === 2 && parts[1] === 'subscriptions') {

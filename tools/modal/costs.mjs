@@ -39,6 +39,7 @@ async function ourRecords() {
   else if (process.env.DATABASE_URL) {
     const { default: pg } = await import('pg');
     const c = new pg.Client({ connectionString: process.env.DATABASE_URL });
+    c.on('error', () => {}); // a connection that fails mid-use fails its statement; it never ends the process
     await c.connect();
     try {
       rows = (await c.query(`select * from public.container_runs where host = 'modal' and started_at >= $1 and ($2::timestamptz is null or started_at < $2) order by started_at`, [sinceExact, untilExact])).rows;

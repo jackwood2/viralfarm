@@ -9,6 +9,7 @@ import { pool } from '@/server/db';
 import { store } from '@/server/store';
 import { send, textOf, wantsOf } from '@/server/send';
 import { UPLOAD_MAX_BYTES } from '@/server/constants';
+import { requireCanWork } from '@/server/guard';
 
 export const dynamic = 'force-dynamic';
 
@@ -18,6 +19,8 @@ export async function GET(): Promise<Response> {
 
 export async function POST(req: Request): Promise<Response> {
   return asCreatorChanging(req, async (c) => {
+    // REQ-PROD-38 (decision 115), REQ-PROD-79 (decision 121): an unconfirmed or blocked account starts no work.
+    await requireCanWork(c);
     const maxCount = readProjectSetting('REFERENCE_MAX_COUNT');
     // Read only after the origin and the session were checked, and only up to the most the form can need: the pictures
     // allowed at their largest, and the text.

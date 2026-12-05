@@ -192,7 +192,7 @@ function choosePlan(plans: PlanSetting[], key: string | undefined): PlanSetting 
  * REQ-MON-07: the plan's hosted payment page, in subscription mode, for the recurring price of the plan asked for
  * (`planKey`, decision 103; may be left out while one plan is on sale), quantity one. A creator never holds two
  * subscriptions that charge:
- *   - refused (`already_subscribed`, a plain message naming their plan: changing plans is not built) when Stripe holds
+ *   - refused (`already_subscribed`, a plain message naming their plan: changing plan is changePlan's, REQ-MON-16) when Stripe holds
  *     an active or trialing subscription of theirs (read from Stripe
  *     now, so a notice not yet arrived changes nothing), or a plan page of theirs was paid while this call ran;
  *   - refused with `PlanNeedsPaymentError` (code `plan_needs_payment`, carrying `portalUrl`) when Stripe holds a
@@ -216,11 +216,11 @@ export async function startPlanCheckout(deps: PaymentsDeps, input: { creatorId: 
     const live = (await listSubscriptions(stripe, customer)).filter((s) => isLive(s.status));
     const active = live.find((s) => s.status === 'active' || s.status === 'trialing');
     if (active) {
-      // Decision 103: changing plans (upgrade, downgrade, proration) is not built. Refused in plain words, nothing opened.
+      // A second subscription is never opened. Moving to another plan is changePlan's (REQ-MON-16, change.ts).
       const current = planOfPrice(plans, active.priceId);
       const name = current ? `the ${current.key} plan` : 'a plan';
       throw new PaymentsError(
-        `You already have ${name}. Changing plans is not available yet, so nothing was opened and nothing was charged.`,
+        `You already have ${name}. To move to another plan, use "Change plan" on the credits page. Nothing was opened and nothing was charged.`,
         'already_subscribed',
       );
     }

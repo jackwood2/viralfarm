@@ -119,12 +119,27 @@ files are now in the project folder, which are not and why; `show_images` return
 GIF files of the project folder (each at most 3.7 MB) as pictures. Its step cost is the container's blocks charged
 since the previous command's reply. `credits` sets the turn's credit refusal, as the render and voice tools do.
 
+**`report_problem`** (`REQ-PROD-81`, decision 107; `REPORT_TOOL`, not in `TOOL_NAMES`): offered only when
+`RunnerTools.reporter` is given (lib/ops `alertingProblemReporter(pool)`: each report one alert of kind
+`agent_problem_report`, naming the creator, the project and the turn). `{problem}`: the agent's own words, cleaned
+(`cleanReportText`: well-formed Unicode, no control characters but line breaks and tabs: a NUL cannot be stored in
+jsonb) and cut to `MAX_REPORT_CHARACTERS` (2,000 code points; the reply says so). The text is UNTRUSTED (the creator's
+material can steer it): stored as a query parameter inside JSON, withheld from the delivered alert like every text
+field, and to be shown only as text. It does not end the turn, costs nothing (step cost 0; only the model request that
+made it is charged, by the gateway), and at most `AGENT_REPORTS_PER_TURN` are accepted in one turn; the next is refused
+with a note (`isError`). A reporter that throws is a refusal the agent reads ("report_problem failed: …"); the turn goes
+on. **Not wired yet**: `tools/worker/run-worker.ts` and `tools/studio/server.ts` build `RunnerTools` field by field and
+must add `reporter: alertingProblemReporter(pool)` (one line each; tools/ was not this task's to edit). Until then the
+agent has neither the tool nor its paragraph.
+
 ## The instructions (`instructions.md`)
 
 Two passages are alternatives, marked `<!-- commands -->…<!-- /commands -->` and `<!-- no commands -->…<!-- /no
 commands -->`: `defaultSystemPrompt({ commands })` keeps the first when the turn offers `run_command` (a paragraph on
 what the tool is, what is installed, no network, only the film kept, its time costs credits) and the second otherwise
-("you cannot run commands"); the markers never reach the model.
+("you cannot run commands"); the markers never reach the model. One more passage, `<!-- report -->…<!-- /report -->`
+(what `report_problem` is for, and that it does not replace telling the creator), is kept only when the agent has the
+tool (`defaultSystemPrompt({ commands, report })`).
 
 The system prompt is `instructions.md` followed by `engine/GUIDE.md` verbatim (the whole engine API; one source, no
 copy to drift). Measured on the smoke run (`docs/research/runner-smoke-2026-12-04.md`): the first request's whole
@@ -147,6 +162,40 @@ per-project text, so it does not break the cache between projects.
 | `AGENT_MAX_OUTPUT_TOKENS` | no | `max_tokens` per request (measured: the CLI sends it; unset it sends 128,000) |
 | `AGENT_MAX_TURNS` | no, 200 | model round trips per turn before `failed` (a loop guard; proposed, no row sets it) |
 | `AGENT_PROMPT_CACHE_1H` | no, off | above |
+| `AGENT_REPORTS_PER_TURN` | no, 3 | reports `report_problem` accepts in one turn (`REQ-PROD-81`); 3 is a placeholder, no decided value |
+| `AGENT_THINKING` | no, unset | `adaptive` or `disabled`; unset passes nothing (today's behaviour). Below |
+
+### Thinking (`AGENT_THINKING`)
+
+From the first real video (`docs/research/first-real-video-2026-12-05.md`, fault 1): one request spent its whole
+`AGENT_MAX_OUTPUT_TOKENS` (16,000) on thinking, kept nothing, and was charged. Whether thinking can be bounded apart
+from the output cap, from Anthropic's documentation read 2026-12-05 (not yet in `docs/evidence/`: only the Source
+curator adds there):
+
+- Extended thinking (https://platform.claude.com/docs/en/build-with-claude/extended-thinking): "Extended thinking
+  (`thinking.type: "enabled"` with `budget_tokens`) is deprecated. Claude 4.7 and later models do not support it and
+  reject requests that use it, returning a 400 error." `budget_tokens` must be "**Less than `max_tokens`.** Thinking
+  tokens count toward the `max_tokens` limit for the turn", "Minimum of 1,024 tokens", and "The budget is a target
+  rather than a strict cap."
+- Adaptive thinking (https://platform.claude.com/docs/en/build-with-claude/thinking-steering-and-cost): "You don't set
+  a thinking token budget. Two controls bound cost:"; "`max_tokens` is a hard cap on total output for the request,
+  thinking and response text combined."
+- Effort (https://platform.claude.com/docs/en/build-with-claude/effort): it "affects **all tokens** in the response",
+  including "Thinking (when active)"; "Effort is a behavioral signal, not a strict token budget."
+- The Agent SDK's TypeScript reference (https://code.claude.com/docs/en/agent-sdk/typescript): `thinking` "Controls
+  Claude's thinking/reasoning behavior", default "`{ type: 'adaptive' }` for supported models"; `maxThinkingTokens`
+  "*Deprecated:* Use `thinking` instead"; `effort` "Works with adaptive thinking to guide thinking depth".
+
+So on the models this product runs (the -5-5 ids) thinking cannot be given a token budget of its own: only turned off,
+steered by `AGENT_EFFORT`, or bounded together with the answer by `AGENT_MAX_OUTPUT_TOKENS`. Measured with the SDK
+0.3.336 against the scripted upstream (`tests/runner-thinking.spec.ts` and a probe of haiku, sonnet and opus -5-5):
+unset, every request carried `thinking: {type: "adaptive", display: "updates"}` and `output_config: {effort: "medium"}`;
+the SDK's own `thinking: {type: "disabled"}` and a budget (`--max-thinking-tokens`) were both ignored by the CLI (it
+still sent adaptive); the CLI's `CLAUDE_CODE_DISABLE_THINKING=1` sent no `thinking` field at all. So `AGENT_THINKING`
+is `adaptive`, `disabled` (the SDK option and that variable), or unset; a number is refused. Not known: what the real
+API does with a request that names no thinking on these models (no request to Anthropic was made), and whether the CLI
+refuses some efforts without thinking (its binary holds the message "Effort '…' isn't available with thinking turned
+off on this model").
 
 ## Stand-ins (`standin.ts`)
 
@@ -158,7 +207,8 @@ memory, de-duplicated by entry `uuid`. Nothing in them renders, speaks or decode
 ## Tested (each runs the real SDK through the real gateway against a scripted stand-in model; no cost)
 
 `tests/runner-turns.spec.ts`, `tests/req-prod-70.spec.ts`, `tests/req-tech-71.spec.ts` (its three formerly-todo
-tests), `tests/runner-units.spec.ts` (no SDK). Helpers: `tests/helpers/runner-upstream.ts` (the scripted Messages
+tests), `tests/req-prod-81.spec.ts` (`report_problem`, with lib/ops' alert writer on Postgres),
+`tests/runner-thinking.spec.ts`, `tests/runner-units.spec.ts` (no SDK). Helpers: `tests/helpers/runner-upstream.ts` (the scripted Messages
 API), `tests/helpers/runner-harness.ts`. With lib/projects' real worker, lib/screening, lib/voice and lib/credits on
 Postgres: `tests/project-agent-e2e.spec.ts`.
 

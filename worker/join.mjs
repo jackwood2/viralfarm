@@ -10,6 +10,10 @@
 // (ffmpeg's concat demuxer, -c copy). Mixes the audio files into one track, encodes it once (AAC, 48 kHz,
 // stereo), pads it with silence to the picture's length, and refuses audio longer than the picture by
 // more than a frame rather than cut it. Writes the MP4 with its index at the front (+faststart).
+//
+// REQ-TECH-95 (decision 119): with `maxVideoKbps` (renderFilm passes FINAL_MAX_VIDEO_KBPS for a final, never for a
+// draft), the joined pictures are encoded once more, at constant quality under that cap (cappedEncodeSettings), before
+// the audio is attached; the segments and their join are unchanged, and the record names both encodes.
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,7 +21,7 @@ import { RenderError } from './errors.mjs';
 import { readRecord, recordPath, parseArgs, runCommand, checkedFrames, sampledFrames, randomFrames, draftMatchFrames, firstFrameMd5 } from './render.mjs';
 import { imageIdentity } from './identity.mjs';
 import { config } from './config.mjs';
-import { run, probe, durationOf, topLevelBoxes, sha256File, decodeProblems, editLists } from './ffmpeg.mjs';
+import { run, probe, durationOf, topLevelBoxes, sha256File, decodeProblems, editLists, cappedEncodeSettings, ffmpegVersion } from './ffmpeg.mjs';
 
 /** Record fields that must be identical in every segment of one film. */
 export const MUST_MATCH = ['film', 'filmHash', 'fps', 'scale', 'width', 'height', 'gop', 'filmFrames', 'renderer', 'browser', 'mode', 'image', 'encoder'];
@@ -31,8 +35,9 @@ export const AAC_PRIMING = 1024;
  * that does not cover exactly that many frames; `extra` is merged into the written record.
  * Returns the record (also written to `<out>.json`).
  */
-export async function join({ segments, audio, out, lengthBounds = null, expectFrames = null, extra = {} } = {}) {
+export async function join({ segments, audio, out, lengthBounds = null, expectFrames = null, extra = {}, maxVideoKbps = null } = {}) {
   if (!Array.isArray(segments) || !segments.length) throw new RenderError('bad-input', 'join needs at least one segment');
+  if (maxVideoKbps !== null && !(Number.isInteger(maxVideoKbps) && maxVideoKbps > 0)) throw new RenderError('bad-input', `maxVideoKbps must be null or a whole number of kilobits per second, not ${maxVideoKbps}`);
   if (!out || !/\.mp4$/.test(out)) throw new RenderError('bad-input', `out must be a .mp4 path, not ${out}`);
   const audios = [].concat(audio || []);
   if (!audios.length) throw new RenderError('audio', 'join needs the audio: the voiceover, and any sounds to mix with it');
@@ -133,6 +138,20 @@ export async function join({ segments, audio, out, lengthBounds = null, expectFr
     fs.writeFileSync(list, segs.map((s) => `file '${s.file.replace(/'/g, "'\\''")}'\n`).join(''));
     await run('ffmpeg', ['-v', 'error', '-y', '-f', 'concat', '-safe', '0', '-auto_convert', '0', '-i', list, '-c', 'copy', '-f', 'mp4', video]);
 
+    // 1b. REQ-TECH-95: a final's pictures encoded once more, at constant quality under the bitrate cap. The joined
+    //     file above is what REQ-TECH-34 compares with the film in one piece; this pass is the delivered file's.
+    let pictures = video, cap = null;
+    if (maxVideoKbps !== null) {
+      const c = config(), capped = path.join(work, 'capped.mp4');
+      const args = cappedEncodeSettings({ fps, crf: c.ENCODE_QP, threads: c.ENCODE_THREADS, maxKbps: maxVideoKbps });
+      await run('ffmpeg', ['-v', 'error', '-y', '-i', video, '-map', '0:v:0', ...args, '-f', 'mp4', capped]);
+      const cj = await probe(capped);
+      const cv = cj.streams.filter((x) => x.codec_type === 'video');
+      if (cv.length !== 1 || Number(cv[0].nb_read_frames) !== frames) throw new RenderError('encode', `the capped encode holds ${cv.map((x) => x.nb_read_frames).join(', ') || 'no'} frames, not ${frames}`);
+      pictures = capped;
+      cap = { maxKbps: maxVideoKbps, bufsizeKbits: maxVideoKbps, crf: c.ENCODE_QP, ffmpeg: ffmpegVersion(), args, videoBytesBefore: fs.statSync(video).size, videoBytesAfter: fs.statSync(capped).size };
+    }
+
     // 2. the audio, mixed into one track, encoded once, attached, and padded with silence to the picture's
     //    length. How its start meets the AAC encoder's AAC_PRIMING silent samples is AUDIO_START (decision 42,
     //    for Yesh and Jack; worker/config.mjs):
@@ -156,7 +175,7 @@ export async function join({ segments, audio, out, lengthBounds = null, expectFr
     // decode times and, with no edit list to hide it, made the track longer than its frames. Presentation times
     // (when each picture is shown) are not touched.
     const d = 15360 / fps;
-    await run('ffmpeg', ['-v', 'error', '-y', '-i', video, ...inputs, '-filter_complex', filter,
+    await run('ffmpeg', ['-v', 'error', '-y', '-i', pictures, ...inputs, '-filter_complex', filter,
       '-map', '0:v:0', '-map', '[aout]', '-c:v', 'copy', '-bsf:v', `setts=pts=PTS:dts=N*${d}-${2 * d}`, '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2',
       ...(noEditList ? ['-use_editlist', '0', '-movflags', '+faststart+negative_cts_offsets'] : ['-movflags', '+faststart']), '-f', 'mp4', partial]);
 
@@ -179,7 +198,10 @@ export async function join({ segments, audio, out, lengthBounds = null, expectFr
       seconds, audioSeconds: aSec, videoSeconds: vSec,
       renderer: first.rec.renderer, browser: first.rec.browser, mode: first.rec.mode, image: first.rec.image, encoder: first.rec.encoder,
       segments: segs.map((s) => ({ file: path.basename(s.file), first: s.rec.first, count: s.rec.count })),
-      audio: audios.map((x) => path.basename(x)), audioStart: mode, audioAdvanceSamples: mode === 'trim-priming-silent-start' ? AAC_PRIMING : 0, sha256: sha256File(outAbs), file: path.basename(outAbs), ...extra,
+      audio: audios.map((x) => path.basename(x)), audioStart: mode, audioAdvanceSamples: mode === 'trim-priming-silent-start' ? AAC_PRIMING : 0,
+      // REQ-TECH-95: the final's capped encode (null: the joined pictures as they are, as for every draft)
+      videoCap: cap, bytes: fs.statSync(outAbs).size,
+      sha256: sha256File(outAbs), file: path.basename(outAbs), ...extra,
     };
     fs.writeFileSync(recordPath(outAbs), JSON.stringify(rec, null, 2));
     return rec;
@@ -195,6 +217,6 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   runCommand(async () => {
     const a = parseArgs(process.argv.slice(2));
     const bounds = a.minSeconds !== undefined || a.maxSeconds !== undefined ? { min: Number(a.minSeconds ?? 0), max: Number(a.maxSeconds ?? Infinity) } : null;
-    return join({ segments: a._, audio: a.audio, out: a.out, lengthBounds: bounds });
+    return join({ segments: a._, audio: a.audio, out: a.out, lengthBounds: bounds, maxVideoKbps: a.maxVideoKbps !== undefined ? Number(a.maxVideoKbps) : null });
   });
 }

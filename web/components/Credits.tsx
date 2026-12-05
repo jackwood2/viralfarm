@@ -13,7 +13,9 @@ export interface CreditsViewData {
   deficitText: string | null;
   rolloverCapText: string | null;
   bought: { boughtAt: string; expiresAt: string; leftText: string; boughtText: string }[];
-  plan: { active: boolean; status: string | null; renewsAt: string | null; cancelAtPeriodEnd: boolean };
+  freeCreditsText: string | null;
+  plan: { active: boolean; status: string | null; renewsAt: string | null; cancelAtPeriodEnd: boolean; key: string | null; changesTo: string | null; changesAt: string | null };
+  plans: { key: string; price: string; monthlyCreditsText: string }[];
   planPrice: string | null;
   packs: { key: string; creditsText: string; price: string }[];
   paymentsReady: boolean;
@@ -28,6 +30,18 @@ export function CreditsPage({ initial, pollMs, returned }: { initial: CreditsVie
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   usePoll<CreditsViewData>('/api/credits', pollMs, (b) => setV(b), { stamped: true });
+
+  const [note, setNote] = useState<string | null>(null);
+
+  /** REQ-MON-16: change plan; the answer says what happens and when; credits arrive with Stripe's notice. */
+  async function change(plan: string) {
+    setBusy(true); setError(null); setNote(null);
+    const r = await postJson<{ message?: string; portalUrl?: string }>('/api/payments/change', { plan });
+    setBusy(false);
+    if (r.ok) { setNote(r.body.message ?? 'Done.'); return; }
+    if (r.status === 409 && r.body.portalUrl) { window.location.href = r.body.portalUrl; return; }
+    setError(r.body.error ?? 'Something went wrong. Please try again.');
+  }
 
   async function open(url: string, body: Record<string, unknown>) {
     setBusy(true); setError(null);
@@ -53,7 +67,8 @@ export function CreditsPage({ initial, pollMs, returned }: { initial: CreditsVie
         <h2>Your plan</h2>
         {v.plan.active ? (
           <>
-            <p>The monthly plan is active{v.planPrice ? ` (${v.planPrice} a month)` : ''}.</p>
+            <p>The monthly plan{v.plan.key && v.plans.length > 1 ? ` "${v.plan.key}"` : ''} is active{v.planPrice ? ` (${v.planPrice} a month)` : ''}.</p>
+            {v.plan.changesTo && <p data-testid="plan-change-waiting">It changes to the &quot;{v.plan.changesTo}&quot; plan{v.plan.changesAt ? ` on ${day(v.plan.changesAt)}` : ' at the end of the month you have paid for'}. Until then nothing changes.</p>}
             {v.plan.renewsAt && <p data-testid="renews">{v.plan.cancelAtPeriodEnd ? 'It ends on ' : 'It renews on '}{day(v.plan.renewsAt)}.</p>}
           </>
         ) : (
@@ -61,6 +76,7 @@ export function CreditsPage({ initial, pollMs, returned }: { initial: CreditsVie
         )}
         <p>Plan credits: <strong data-testid="plan-credits">{v.planCreditsText}</strong>.
           {v.rolloverCapText ? ` At each renewal, up to ${v.rolloverCapText} unused plan credits carry over; the rest expire.` : ' Unused plan credits expire at the renewal.'}</p>
+        {v.freeCreditsText && <p>Free credits: <strong data-testid="free-credits">{v.freeCreditsText}</strong>. They do not expire; they are used after your plan credits and before bought credits.</p>}
         <h3>Bought credits</h3>
         {v.bought.length ? (
           <table data-testid="bought">
@@ -73,7 +89,22 @@ export function CreditsPage({ initial, pollMs, returned }: { initial: CreditsVie
       <div className="card" data-testid="pay">
         <h2>Pay</h2>
         {!v.paymentsReady && <p className="muted">Payments are not set up on this server yet.</p>}
-        {v.paymentsReady && !v.plan.active && <button type="button" disabled={busy} onClick={() => open('/api/payments/checkout', { kind: 'plan' })}>Subscribe to the plan{v.planPrice ? ` (${v.planPrice} a month)` : ''}</button>}
+        {v.paymentsReady && !v.plan.active && v.plans.length <= 1 && <button type="button" disabled={busy} onClick={() => open('/api/payments/checkout', { kind: 'plan' })}>Subscribe to the plan{v.planPrice ? ` (${v.planPrice} a month)` : ''}</button>}
+        {v.paymentsReady && !v.plan.active && v.plans.length > 1 && v.plans.map((p) => (
+          <button key={p.key} type="button" disabled={busy} onClick={() => open('/api/payments/checkout', { kind: 'plan', plan: p.key })}>Subscribe to &quot;{p.key}&quot; ({p.price} a month, {p.monthlyCreditsText} credits)</button>
+        ))}
+        {v.paymentsReady && v.plan.active && v.plans.length > 1 && (
+          <div data-testid="change-plan">
+            <h3>Change plan</h3>
+            <p className="muted">A dearer plan starts at once: it is charged in full and a new month starts today, and its credits are added to yours. A cheaper plan starts at the end of the month you have paid for.</p>
+            {v.plans.filter((p) => p.key !== (v.plan.changesTo ?? v.plan.key)).map((p) => (
+              <button key={p.key} type="button" disabled={busy} onClick={() => change(p.key)}>
+                {p.key === v.plan.key ? `Keep "${p.key}"` : `Change to "${p.key}"`} ({p.price} a month, {p.monthlyCreditsText} credits)
+              </button>
+            ))}
+          </div>
+        )}
+        {note && <p className="notice" role="status">{note}</p>}
         {v.paymentsReady && v.plan.active && v.packs.map((p) => (
           <button key={p.key} type="button" disabled={busy} onClick={() => open('/api/payments/checkout', { kind: 'pack', pack: p.key })}>Buy {p.creditsText} credits ({p.price})</button>
         ))}

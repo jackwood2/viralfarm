@@ -189,17 +189,110 @@ export interface ServicePoolOptions {
   idleTimeoutMillis?: number;
   /** Where DB_* limits and DATABASE_CA_FILE / DATABASE_TLS_INSECURE are read from; process.env by default. */
   env?: Env;
+  /**
+   * Told of every connection that fails (the database restarted, a connection dropped, the network cut), idle or in
+   * use (guardPool). Default: one JSON line on standard error. The failure never ends the process.
+   */
+  onConnectionError?: (e: Error) => void;
+}
+
+/** One JSON line on standard error: a database connection failed (guardPool's default). */
+export function logConnectionError(e: Error): void {
+  try {
+    process.stderr.write(JSON.stringify({ t: new Date().toISOString(), component: 'db', event: 'db_connection_failed', error: String(e?.message ?? e).slice(0, 300) }) + '\n');
+  } catch { /* a log line never throws */ }
+}
+
+/**
+ * Chaos finding 1 (tests/chaos/findings.ts, db-restart, db-drop, db-unreachable): a connection that fails emits an
+ * "error" event on its pg Client. pg-pool listens for it only while the client is IDLE (it removes its listener when the
+ * client is checked out: node_modules/pg-pool/index.js, _acquireClient), so a connection cut while a caller held it
+ * (`pool.connect()`, a transaction) raised an "error" event nobody listened for, and Node ended the process: the worker
+ * and the scheduler died on one database restart. Here every client of the pool gets its own listener for its whole
+ * life (the pool's "connect" event, emitted for each new client), and the pool its own for idle clients. The statement
+ * in flight still fails to its caller (pg rejects every query of a dead connection); the dead client is dropped from
+ * the pool when it is released (it is no longer queryable), and the next statement opens a new connection.
+ * Returns the pool.
+ */
+/**
+ * The connection failures this process has seen (every guarded pool counts here), for lib/ops' heartbeat to report once
+ * the database answers again (an alert database_unreachable): a short outage is seen by every program, told once.
+ */
+const failures = { count: 0, firstAt: 0, lastAt: 0 };
+export function noteConnectionFailure(): void {
+  const now = Date.now();
+  if (failures.count === 0) failures.firstAt = now;
+  failures.count += 1;
+  failures.lastAt = now;
+}
+/** The failures counted since the last take (null if none), and starts counting again. */
+export function takeConnectionFailures(): { count: number; firstAt: number; lastAt: number } | null {
+  if (failures.count === 0) return null;
+  const out = { ...failures };
+  failures.count = 0;
+  return out;
+}
+
+export function guardPool<P extends pg.Pool>(pool: P, onError: (e: Error) => void = logConnectionError): P {
+  const marked = pool as P & { __vfGuarded?: boolean };
+  if (marked.__vfGuarded) return pool;
+  marked.__vfGuarded = true;
+  // An idle client's failure is emitted on the pool too; its own listener below has already reported it.
+  pool.on('error', () => {});
+  pool.on('connect', (client: pg.PoolClient) => {
+    client.on('error', (e: Error) => { noteConnectionFailure(); try { onError(e); } catch { /* reporting never throws */ } });
+  });
+  return pool;
+}
+
+export interface WaitForDatabaseOptions {
+  /** Told of each failed try (with the next pause) and of the database answering again. */
+  log?: (e: { event: 'db_waiting' | 'db_ready'; attempt: number; waitedMs: number; nextTryMs?: number; error?: string }) => void;
+  /** Stops waiting (the process is stopping): rejects with the signal's reason. */
+  signal?: AbortSignal;
+  /** First pause between tries (default 500 ms); doubled each try up to maxDelayMs (default 10,000 ms). */
+  firstDelayMs?: number;
+  maxDelayMs?: number;
+}
+
+/**
+ * Waits until the database answers (`select 1`), trying again with a growing pause, for as long as it takes: a program
+ * started while the database is down waits and says so (log), instead of ending (chaos finding 1: the worker refused to
+ * start while the database was down, and stayed down without a process manager). Resolves once it answers.
+ */
+export async function waitForDatabase(pool: pg.Pool, o: WaitForDatabaseOptions = {}): Promise<void> {
+  const t0 = Date.now();
+  let delay = Math.max(1, o.firstDelayMs ?? 500);
+  const max = Math.max(delay, o.maxDelayMs ?? 10_000);
+  for (let attempt = 1; ; attempt++) {
+    if (o.signal?.aborted) throw o.signal.reason ?? new Error('aborted');
+    try {
+      await pool.query('select 1');
+      if (attempt > 1) o.log?.({ event: 'db_ready', attempt, waitedMs: Date.now() - t0 });
+      return;
+    } catch (e) {
+      noteConnectionFailure();
+      o.log?.({ event: 'db_waiting', attempt, waitedMs: Date.now() - t0, nextTryMs: delay, error: String((e as Error)?.message ?? e).slice(0, 200) });
+    }
+    await new Promise<void>((resolve) => {
+      const t = setTimeout(done, delay);
+      function done() { clearTimeout(t); o.signal?.removeEventListener('abort', done); resolve(); }
+      o.signal?.addEventListener('abort', done, { once: true });
+    });
+    delay = Math.min(max, delay * 2);
+  }
 }
 
 /**
  * The pool every back-end entry point uses: each statement runs as service_role with the time limits set in its
  * transaction, nothing set for the connection; TLS checked for a remote host. Throws (before connecting) on a malformed
- * limit or a remote host whose certificate cannot be checked.
+ * limit or a remote host whose certificate cannot be checked. A connection that fails, idle or in use, never ends the
+ * process (guardPool): its statement fails to its caller and the next one reconnects.
  */
 export function servicePool(url: string, o: ServicePoolOptions = {}): pg.Pool {
   const env = o.env ?? process.env;
   const dbLimits = readDbLimits(env);
-  return new pg.Pool({
+  return guardPool(new pg.Pool({
     connectionString: url,
     ssl: databaseTls(url, env),
     max: o.max ?? 8,
@@ -207,5 +300,5 @@ export function servicePool(url: string, o: ServicePoolOptions = {}): pg.Pool {
     connectionTimeoutMillis: dbLimits.connectTimeoutMs,
     Client: ServiceRoleClient as unknown as typeof pg.Client,
     dbLimits,
-  } as pg.PoolConfig);
+  } as pg.PoolConfig), o.onConnectionError);
 }

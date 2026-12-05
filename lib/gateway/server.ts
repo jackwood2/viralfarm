@@ -26,7 +26,7 @@ import { isPricedModel, priceReading, unpriceableRequest, ZERO_USAGE } from './u
 import { MAX_JSON_DEPTH, MAX_JSON_VALUES } from './json';
 import { checkBody, type BodyVerdict } from './body-check.mjs';
 import { BodyCheckPool } from './body-pool';
-import type { CallKind, Charger, CloseCall, CreditRefusal, GatewayAlert, GatewayLogEntry, GatewayOptions, MeasuredCall, ReportedUsage } from './types';
+import type { CallKind, Charger, CloseCall, CreditRefusal, GatewayAlert, GatewayLogEntry, GatewayOptions, MeasuredCall, ProviderHealth, ReportedUsage } from './types';
 
 const MESSAGES = '/v1/messages';
 const COUNT_TOKENS = '/v1/messages/count_tokens';
@@ -160,6 +160,8 @@ export interface Gateway {
    * What the gateway holds for clients that read slowly (F1): bytes written to clients and not yet taken by them, now
    * and at the most, and how many clients were dropped for reading too slowly.
    */
+  /** Chaos finding 5: what the gateway saw of the provider in the last `windowMs` (default 60 s): requests, failed, slow. */
+  providerHealth(windowMs?: number): ProviderHealth;
   stats(): {
     clientBufferedBytes: number; peakClientBufferedBytes: number; droppedClients: number; stalledClients: number; pendingSettlements: number; faults: number;
     /** G4-1: bytes of request bodies held now (received, or reserved for a body of a declared length), and at the most. */
@@ -194,6 +196,11 @@ class ModelGateway implements Gateway {
   readonly #maxReplyCopy: number;
   readonly #publicUrl: string | undefined;
   readonly #stallMs: number;
+  readonly #firstByteMs: number;
+  readonly #streamStallMs: number;
+  readonly #slowMs: number;
+  /** Recent outcomes of requests to the provider (providerHealth): when, failed, slow. Kept for 10 minutes at most. */
+  #providerSeen: { at: number; failed: boolean; slow: boolean }[] = [];
   readonly #maxMs: number;
   readonly #closeDelays: number[];
   readonly #clientMax: number;
@@ -263,6 +270,9 @@ class ModelGateway implements Gateway {
       return v;
     };
     this.#stallMs = ms(o.providerStallMs, 10 * 60_000, 'providerStallMs');
+    this.#firstByteMs = ms(o.providerFirstByteMs, 60_000, 'providerFirstByteMs');
+    this.#streamStallMs = ms(o.providerStreamStallMs, 120_000, 'providerStreamStallMs');
+    this.#slowMs = ms(o.providerSlowMs, 20_000, 'providerSlowMs');
     this.#maxMs = ms(o.providerMaxMs, 60 * 60_000, 'providerMaxMs');
     this.#closeDelays = (o.closeRetryDelaysMs ?? [100, 500, 2000]).map((d) => ms(d, 0, 'closeRetryDelaysMs'));
     this.#clientMax = ms(o.clientBufferBytes, 8 * MiB, 'clientBufferBytes');
@@ -338,6 +348,19 @@ class ModelGateway implements Gateway {
     await closed;
     await this.#pool.close();
     this.#agent.destroy();
+  }
+
+  providerHealth(windowMs = 60_000): ProviderHealth {
+    const since = Date.now() - windowMs;
+    let requests = 0, failed = 0, slow = 0;
+    for (const e of this.#providerSeen) if (e.at >= since) { requests++; if (e.failed) failed++; if (e.slow) slow++; }
+    return { windowMs, requests, failed, slow };
+  }
+
+  #seeProvider(failed: boolean, slow: boolean): void {
+    const now = Date.now();
+    this.#providerSeen.push({ at: now, failed, slow });
+    if (this.#providerSeen.length > 10_000 || this.#providerSeen[0].at < now - 10 * 60_000) this.#providerSeen = this.#providerSeen.filter((e) => e.at >= now - 10 * 60_000).slice(-10_000);
   }
 
   stats() {
@@ -583,14 +606,14 @@ class ModelGateway implements Gateway {
         return this.#reply(res, gatewayError(400, 'invalid_request_error', `the request asks for something the gateway cannot price: ${unpriceable}; nothing was forwarded or charged`, false));
       }
       handedOff = true;
-      return this.#admit(req, res, client, pathname + search, body, run, model, read.release);
+      return this.#admit(req, res, client, pathname + search, body, run, model, read.release, v.stream === true);
     } finally {
       if (!handedOff) read.release();
     }
   }
 
   /** The balance check, the call's record, then the forward (REQ-PROD-62, REQ-TECH-70). Releases the body's bytes. */
-  async #admit(req: http.IncomingMessage, res: http.ServerResponse, client: { gone: boolean }, pathAndQuery: string, body: Buffer, run: Run, model: string, release: () => void): Promise<void> {
+  async #admit(req: http.IncomingMessage, res: http.ServerResponse, client: { gone: boolean }, pathAndQuery: string, body: Buffer, run: Run, model: string, release: () => void, streamed = false): Promise<void> {
     let handedOff = false;
     try {
       let allowed: boolean;
@@ -625,7 +648,7 @@ class ModelGateway implements Gateway {
         clientAgentId: clip(rawGet(req.rawHeaders, 'x-claude-code-agent-id')[0]),
       });
       handedOff = true;
-      return this.#forward(req, res, client, pathAndQuery, body, call, run.creatorId, release);
+      return this.#forward(req, res, client, pathAndQuery, body, call, run.creatorId, release, streamed);
     } finally {
       if (!handedOff) release();
     }
@@ -775,7 +798,7 @@ class ModelGateway implements Gateway {
    * connection closed) and the reply is still read to its end, measured and charged. So the stall deadline measures
    * only the provider's silence, and the call is settled when the provider's reply ends, whatever the client does.
    */
-  #forward(req: http.IncomingMessage, res: http.ServerResponse, client: { gone: boolean }, pathAndQuery: string, body: Buffer, call: Call | null, creatorId: string, bodySent: () => void = () => {}): Promise<void> {
+  #forward(req: http.IncomingMessage, res: http.ServerResponse, client: { gone: boolean }, pathAndQuery: string, body: Buffer, call: Call | null, creatorId: string, bodySent: () => void = () => {}, streamed = false): Promise<void> {
     const up = this.#upstream;
     const headers = ['Host', up.host, ...filterRaw(req.rawHeaders, DROP_FROM_REQUEST), 'x-api-key', this.#key, 'accept-encoding', 'identity', 'content-length', String(body.length)];
     const basePath = up.pathname.replace(/\/+$/, '');
@@ -805,6 +828,7 @@ class ModelGateway implements Gateway {
       const cut = (reason: string) => {
         if (ended) return;
         ended = true;
+        if (!upRes) see(true);
         done();
         try { meter?.discard(); } catch { /* the copy is dropped either way */ }
         upReq.destroy();
@@ -828,9 +852,15 @@ class ModelGateway implements Gateway {
         void m.finish().then((measured) => this.#settle(call, status, requestId, measured)).catch((e) => this.#fault(e)).finally(resolve);
       };
 
+      // Chaos finding 3: a streamed reply is given providerFirstByteMs for its headers and providerStreamStallMs of
+      // silence after them; a non-streamed one providerStallMs throughout (it sends nothing until it is complete).
+      const forwardedAt = Date.now();
+      let seen = false;
+      const see = (failed: boolean) => { if (!seen && call) { seen = true; this.#seeProvider(failed, !failed && Date.now() - forwardedAt > this.#slowMs); } };
       const armStall = () => {
         clearTimeout(stallTimer);
-        stallTimer = setTimeout(g(() => cut(`the provider sent nothing for ${this.#stallMs} ms`)), this.#stallMs);
+        const limit = !streamed ? this.#stallMs : upRes ? this.#streamStallMs : this.#firstByteMs;
+        stallTimer = setTimeout(g(() => cut(`the provider sent nothing for ${limit} ms${streamed ? (upRes ? ' (a streamed reply)' : ' (no headers of a streamed reply)') : ''}`)), limit);
       };
       const maxTimer = setTimeout(g(() => cut(`the reply did not end within ${this.#maxMs} ms`)), this.#maxMs);
       this.#forwards.add(stop);
@@ -847,6 +877,7 @@ class ModelGateway implements Gateway {
         r.on('error', () => {});
         armStall();
         status = r.statusCode ?? 0;
+        see(status === 429 || status >= 500);
         requestId = rawGet(r.rawHeaders, 'request-id')[0] ?? null;
         if (call) {
           const ctype = rawGet(r.rawHeaders, 'content-type')[0] ?? '';

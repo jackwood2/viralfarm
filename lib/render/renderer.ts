@@ -541,6 +541,16 @@ export class RenderTool implements Renderer {
     const want = expected({ scale: job.scale, fps: job.fps, filmEnd: out.probe.end, minSeconds: p.timelineBounds.minSeconds, maxSeconds: p.timelineBounds.maxSeconds });
     const tech = await technicalFaults(out.file, want);
     if (tech.faults.length) return { ok: false, refused: 'technical', faults: tech.faults.map((f: TechnicalFault) => ({ ...f, message: `${tag}${f.message}` })) };
+    // REQ-TECH-95: a final the store would not take is refused here, before it reaches renders/ and before it can be
+    // delivered; its rendering time was charged like any render's (DECISIONS-PENDING 72), and the agent is told so.
+    if (job.kind === 'final' && cfg.videoMaxBytes) {
+      const size = fs.statSync(out.file).size;
+      if (size > cfg.videoMaxBytes) {
+        const mb = (b: number) => `${(b / 1_000_000).toFixed(1)} MB`;
+        const kbps = Math.round((size * 8) / Math.max(0.001, out.probe.end) / 1000);
+        return { ok: false, refused: 'technical', faults: [{ check: 'file_too_large', message: `${tag}the final is ${size} bytes (${mb(size)}, about ${kbps} kilobits per second over ${out.probe.end.toFixed(2)} s), more than the ${cfg.videoMaxBytes} bytes (${mb(cfg.videoMaxBytes)}) a delivered video may be; it was not kept and cannot be delivered. Its rendering time was charged like any render's. A busier picture (fine noise, grain, fast full-screen motion) takes more bytes at the same quality: make the film calmer there, or shorter, and render the final again` }] };
+      }
+    }
 
     // a final is compared with the latest draft of the same film files, if the workspace has one
     let draft: { file: string; fps: number; scale: number } | null = null;

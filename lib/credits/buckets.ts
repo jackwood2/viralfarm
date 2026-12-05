@@ -3,12 +3,15 @@
 // order, so the table stays append-only and the balance stays one number, the sum of the entries.
 //
 // The rules, applied to the entries one by one:
-//   arriving credits    a plan grant, a refund, a purchase, a voice return: fill the deficit first (REQ-PROD-62); the
-//                       rest is plan credits (grant, refund), a new purchase lot (purchase), or goes back where the
-//                       voice charge it returns drew from (voice return: its purchase lots, if not expired, then plan)
-//   a charge            drawn from plan credits first, then from the oldest purchase not yet past its expiry time, then
-//                       a deficit (DECISIONS-PENDING 82: what expires soonest is used first)
-//   rollover_expiry     takes plan credits (never bought ones), as they stand where it was written: the month's turn
+//   arriving credits    a plan grant, a plan change's grant, a refund, the free allowance, a purchase, a voice return:
+//                       fill the deficit first (REQ-PROD-62); the rest is plan credits (grant, plan change, refund),
+//                       free credits (the free allowance, REQ-MON-15), a new purchase lot (purchase), or goes back where
+//                       the voice charge it returns drew from (voice return: its purchase lots, if not expired, then
+//                       the free credits it drew, then plan)
+//   a charge            drawn from plan credits first, then from the free credits (REQ-MON-15, as proposed: after plan
+//                       credits, before bought ones; they never expire), then from the oldest purchase not yet past its
+//                       expiry time, then a deficit (DECISIONS-PENDING 82, 106)
+//   rollover_expiry     takes plan credits (never free or bought ones), as they stand where it was written: the month's turn
 //                       removes the plan credits above the cap AT THE MOMENT IT RUNS, nothing computed as of a past
 //                       month's end (the owner's rule, 2026-12-04). Should it take more than the plan credits there
 //                       (only a turn written by hand could), the rest is drawn like a charge
@@ -16,7 +19,7 @@
 //                       expired by an entry is drawn on by nothing, so the expiry takes exactly what was left at the
 //                       expiry time; spending in between draws on plan credits or becomes a deficit
 //
-// Invariant (checked): plan + sum of purchase lots - deficit = the sum of the entries.
+// Invariant (checked): plan + free + sum of purchase lots - deficit = the sum of the entries.
 import { int, type Tx } from './db';
 
 export interface EntryRow {
@@ -46,6 +49,8 @@ export interface Lot {
 
 export interface Buckets {
   plan: number;
+  /** The free allowance's credits left (REQ-MON-15): never trimmed, never expired. */
+  free: number;
   deficit: number;
   lots: Lot[];
 }
@@ -86,10 +91,12 @@ export async function loadEntries(tx: Tx, creatorId: string, boughtMonths: numbe
 /** Applies the entries in order (see the top of this file). */
 export function derive(rows: EntryRow[]): Buckets {
   let plan = 0;
+  let free = 0;
   let deficit = 0;
   const lots: Lot[] = [];
   const lotById = new Map<number, Lot>();
   const draws = new Map<number, { lot: Lot; amount: number }[]>();
+  const freeDraws = new Map<number, number>();
 
   const fill = (x: number): number => {
     const f = Math.min(deficit, x);
@@ -108,18 +115,26 @@ export function derive(rows: EntryRow[]): Buckets {
     }
     deficit += x;
   };
-  const draw = (x: number, at: Date, record?: { lot: Lot; amount: number }[]): void => {
+  /** A charge: plan credits, then free credits, then lots. Returns what was drawn from the free credits. */
+  const draw = (x: number, at: Date, record?: { lot: Lot; amount: number }[]): number => {
     const t = Math.min(plan, x);
     plan -= t;
-    fromLots(x - t, at, record);
+    const f = Math.min(free, x - t);
+    free -= f;
+    fromLots(x - t - f, at, record);
+    return f;
   };
 
   for (const r of rows) {
     const a = r.microCredits;
     switch (r.kind) {
       case 'plan_grant':
+      case 'plan_change':
       case 'refund':
         plan += fill(a);
+        break;
+      case 'free_allowance':
+        free += fill(a);
         break;
       case 'purchase': {
         const lot: Lot = { purchaseEntryId: r.id, boughtAt: r.createdAt, expiresAt: r.expiresAt as Date, bought: a, remaining: fill(a), expired: false };
@@ -136,7 +151,9 @@ export function derive(rows: EntryRow[]): Buckets {
           d.lot.remaining += t;
           rest -= t;
         }
-        plan += rest;
+        const backToFree = Math.min(freeDraws.get(r.returnsEntryId ?? -1) ?? 0, rest);
+        free += backToFree;
+        plan += rest - backToFree;
         break;
       }
       case 'rollover_expiry': {
@@ -159,17 +176,17 @@ export function derive(rows: EntryRow[]): Buckets {
       default:
         if (CHARGES.has(r.kind)) {
           const record: { lot: Lot; amount: number }[] = [];
-          draw(-a, r.createdAt, record);
-          if (r.kind === 'voice') draws.set(r.id, record);
+          const f = draw(-a, r.createdAt, record);
+          if (r.kind === 'voice') { draws.set(r.id, record); freeDraws.set(r.id, f); }
         } else {
           throw new Error(`credits: an entry of unknown kind ${r.kind}`);
         }
     }
   }
   const sum = rows.reduce((t, r) => t + r.microCredits, 0);
-  const parts = plan + lots.reduce((t, l) => t + l.remaining, 0) - deficit;
+  const parts = plan + free + lots.reduce((t, l) => t + l.remaining, 0) - deficit;
   if (sum !== parts) throw new Error(`credits: the derived buckets (${parts}) do not add up to the balance (${sum})`);
-  return { plan, deficit, lots };
+  return { plan, free, deficit, lots };
 }
 
 /**

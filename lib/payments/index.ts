@@ -9,6 +9,7 @@ export { StripeClient, StripeApiError, STRIPE_API_VERSION, formEncode, type Stri
 export { verifyStripeSignature, signStripePayload, DEFAULT_TOLERANCE_SECONDS, type VerifyOptions } from './signature';
 export { ensureCustomer, customerOf, startPlanCheckout, startPackCheckout, startPortal, type PaymentsDeps, type HostedPage } from './checkout';
 export { createStripeWebhookHandler, handleStripeEvent, parseEvent, type WebhookDeps, type StripeEvent, type HandleResult, type Outcome } from './webhook';
+export { changePlan, type PlanChangeResult, type PlanChangeKind } from './change';
 export { planFor, hasActivePlan, ACTIVE_STATUSES, LIVE_STATUSES, NEEDS_PAYMENT_STATUSES, type CreatorPlan, type ReadOptions } from './plan';
 export { DUPLICATE_MARKER } from './subscriptions';
 export {

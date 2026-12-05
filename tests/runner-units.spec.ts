@@ -22,6 +22,7 @@ describe('lib/runner settings', () => {
     expect(() => readRunnerConfig({ AGENT_MODEL: 'claude-haiku-5-5', LOW_CREDITS_THRESHOLD: '1', AGENT_EFFORT: 'huge' })).toThrow(/AGENT_EFFORT/);
     expect(readRunnerConfig({ AGENT_MODEL: 'claude-haiku-5-5', LOW_CREDITS_THRESHOLD: '25', AGENT_MAX_OUTPUT_TOKENS: '8000', AGENT_EFFORT: 'low' })).toEqual({
       model: 'claude-haiku-5-5', lowCreditsThresholdMicroCredits: 25_000_000, effort: 'low', maxOutputTokens: 8000, maxTurns: 200, promptCache1h: false,
+      reportsPerTurn: 3, thinking: null, // REQ-PROD-81's AGENT_REPORTS_PER_TURN default; AGENT_THINKING unset: the SDK's default
     });
   });
 

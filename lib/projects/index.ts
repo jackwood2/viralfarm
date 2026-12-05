@@ -10,7 +10,7 @@ export {
 } from './store';
 export { SupabaseProjectStore, StorageRequestError, projectStoreFromEnv, mediaLinkSeconds, type SupabaseProjectStoreOptions } from './supabase-store';
 export { FfmpegMedia, imageInfo, fitWithin, looksLikeMp4, pictureStructureFault, MAX_DECODE_PIXELS, type ImageShrinker, type FrameExtractor, type ImageInfo, type ImageFormat } from './media';
-export { PostgresSessionRecordStore, sessionResumable, type PostgresSessionRecordStoreOptions } from './sessions';
+export { PostgresSessionRecordStore, sessionResumable, recordGap, mayPass, RecordIncomplete, type PostgresSessionRecordStoreOptions } from './sessions';
 export { copyOut, restoreVersion, takeVideo, CODE_EXTENSIONS, VOICE_EXTENSIONS, VOICE_WORDS_SUFFIX, type ManifestEntry, type CopyOut } from './workspace';
 export {
   createProject,
@@ -23,6 +23,7 @@ export {
   PAUSED_MESSAGE,
   STOPPED_MESSAGE,
   BUSY_MESSAGE,
+  BLOCKED_MESSAGE,
   SEND_HOLD_SECONDS,
   requestStop,
   requestRemake,
@@ -70,3 +71,4 @@ export {
   type CodeVersionItem,
   type VideoRead,
 } from './read';
+export { blockCreator, unblockCreator, blockState, isBlocked, type BlockActor, type BlockState, type BlockResult } from './block';

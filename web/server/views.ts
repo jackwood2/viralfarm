@@ -7,7 +7,7 @@ import {
   type ConversationItem, type ProjectState, type ProjectStatus,
 } from '@backend/projects';
 import { balance, balanceParts, formatCredits, projectReport, COST_KINDS, type CostKind } from '@backend/credits';
-import { customerOf, planFor, readPacks, readPlan } from '@backend/payments';
+import { customerOf, planFor, readPacks, readPlan, readPlans } from '@backend/payments';
 import { pool, DB_ROLE } from './db';
 import { videoLinkFor } from './media';
 import { paymentsEnv } from './payments';
@@ -181,10 +181,15 @@ export async function creditsView(creatorId: string) {
   const spending = await spendingByProject(creatorId);
   let packs: { key: string; creditsText: string; price: string }[] = [];
   let planPrice: string | null = null;
+  // Decision 103 / REQ-MON-16: every plan on sale, cheapest first, for subscribing and for changing plan.
+  let plans: { key: string; price: string; monthlyCreditsText: string; cents: number }[] = [];
   try {
-    const pl = readPlan(env);
+    const all = readPlans(env);
+    const pl = (plan.planKey ? all.find((x) => x.key === plan.planKey) : null) ?? readPlan(env);
     planPrice = money(pl.amountCents, pl.currency);
-    packs = readPacks(env, pl).map((p) => ({ key: p.key, creditsText: formatCredits(p.credits * 1_000_000, 0), price: money(p.amountCents, p.currency) }));
+    plans = all.map((x) => ({ key: x.key, price: money(x.amountCents, x.currency), monthlyCreditsText: formatCredits(x.monthlyCredits * 1_000_000, 0), cents: x.amountCents }))
+      .sort((a, b) => a.cents - b.cents);
+    packs = readPacks(env, all).map((p) => ({ key: p.key, creditsText: formatCredits(p.credits * 1_000_000, 0), price: money(p.amountCents, p.currency) }));
   } catch {
     // Payments not set up on this server: the page says so.
   }
@@ -195,7 +200,15 @@ export async function creditsView(creatorId: string) {
     deficitText: parts.deficitMicroCredits > 0 ? credits(parts.deficitMicroCredits) : null,
     rolloverCapText: rollover && /^\d+$/.test(rollover) ? formatCredits(Number(rollover) * 1_000_000, 0) : null,
     bought,
-    plan: { active: plan.active, status: plan.status, renewsAt: plan.renewsAt ? plan.renewsAt.toISOString() : null, cancelAtPeriodEnd: plan.cancelAtPeriodEnd },
+    freeCreditsText: parts.freeMicroCredits > 0 ? credits(parts.freeMicroCredits) : null,
+    plan: {
+      active: plan.active, status: plan.status, renewsAt: plan.renewsAt ? plan.renewsAt.toISOString() : null, cancelAtPeriodEnd: plan.cancelAtPeriodEnd,
+      // REQ-MON-16: the plan paid for now, and a downgrade waiting for the end of the paid month (planKey is then the
+      // plan it changes to).
+      key: plan.paidPlanKey ?? plan.planKey, changesTo: plan.paidPlanKey ? plan.planKey : null,
+      changesAt: plan.changesAt ? plan.changesAt.toISOString() : null,
+    },
+    plans: plans.map(({ cents: _c, ...p }) => p),
     planPrice,
     packs,
     paymentsReady: planPrice !== null,

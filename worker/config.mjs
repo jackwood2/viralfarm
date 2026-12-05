@@ -48,6 +48,12 @@ const DEFAULTS = {
   // core count, so chunks joined decode exactly like the film encoded in one piece (REQ-TECH-34).
   ENCODE_QP: 23,
   ENCODE_THREADS: 4,
+  // REQ-TECH-95, decision 119: the final's video bitrate is capped at this many kilobits per second (6000 for now; to
+  // be raised to about 8000 on Supabase's paid plan), with a buffer of the same size (one second at the cap). After
+  // the join, the final's pictures are encoded once more at constant quality (-crf ENCODE_QP) under the cap (-maxrate,
+  // -bufsize: docs/evidence/production-choices.md 4.2); the segments and their join are as before (worker/README.md).
+  // 0: no cap (the joined pictures are kept as they are). A draft is never capped.
+  FINAL_MAX_VIDEO_KBPS: 6000,
   // REQ-TECH-33, TIME_CHECK_MODE full (worker/render.mjs, "What each check proves" in worker/README.md). Drawn
   // again, each by a page in a new browser context, and compared pixel for pixel with the run: every keyframe-grid
   // frame and the frame after the segment (always), TIME_CHECK_FRAMES sampled frames (the last, then evenly back), and
@@ -113,6 +119,7 @@ export function config() {
   }
   if (!(out.DRAFT_SCALE > 0 && out.DRAFT_SCALE <= 1)) throw new Error(`config: DRAFT_SCALE must be in (0, 1], not ${out.DRAFT_SCALE}`);
   if (!(out.CUT_RATIO >= 1) || !(out.CONTINUOUS_CUT_RATIO >= 1)) throw new Error('config: CUT_RATIO and CONTINUOUS_CUT_RATIO must be at least 1');
+  if (!Number.isInteger(out.FINAL_MAX_VIDEO_KBPS) || (out.FINAL_MAX_VIDEO_KBPS !== 0 && out.FINAL_MAX_VIDEO_KBPS < 100)) throw new Error(`config: FINAL_MAX_VIDEO_KBPS must be 0 (no cap) or a whole number of kilobits per second of at least 100, not ${out.FINAL_MAX_VIDEO_KBPS}`);
   for (const k of ['DRAFT_FPS', 'FINAL_FPS', 'ENCODE_THREADS', 'TIME_CHECK_FRAMES', 'TIME_CHECK_STRIDE', 'DRAFT_MATCH_FRAMES']) {
     if (!Number.isInteger(out[k]) || out[k] < 1) throw new Error(`config: ${k} must be a whole number of at least 1, not ${out[k]}`);
   }

@@ -6,6 +6,6 @@ export { join, MUST_MATCH, AAC_PRIMING } from './join.mjs';
 export { plan, filmFrames, filmInfo, renderFilm } from './plan.mjs';
 export { checkSync, syncReport, firstFrameAt, describeSyncFailures, validateWords, WORD_OVERLAP } from './sync.mjs';
 export { measureCuts, assertCuts, blocks, colourBlocks, colourDiff, change } from './cuts.mjs';
-export { encodeFrames, encodeSettings, probe, topLevelBoxes, sizeFor, gopFor, ffmpegVersion, sha256File, decodeProblems, editLists } from './ffmpeg.mjs';
+export { encodeFrames, encodeSettings, cappedEncodeSettings, probe, topLevelBoxes, sizeFor, gopFor, ffmpegVersion, sha256File, decodeProblems, editLists } from './ffmpeg.mjs';
 export { imageIdentity, measuredParts, IMAGE_ID_FILE } from './identity.mjs';
 export { openFilm, allowedPrefixes } from './page.mjs';
