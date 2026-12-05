@@ -14,9 +14,18 @@ session; anyone may add a line. Last updated 2026-12-05.
 - The web app on a public address at `clipwell.art` (taken by another person; `docs/COORDINATION.md`).
 - The worker and scheduler on Fly.io switched from the stand-in agent to real mode, when the
   verification pass is finished and Yesh says so (they are up in stand-in mode).
-- Sign-up and password emails proven with a real inbox, once Resend shows the domain as verified
-  and Supabase is connected: a sign-up from an address outside the Supabase team, the link, a
-  password reset, not in spam, shown as "Clipwell".
+- ~~Sign-up and password emails proven with a real inbox~~ DONE 2026-12-05 with an address
+  outside the Supabase team: the sign-up email arrived in the main inbox, shown as "Clipwell",
+  and its link confirmed the account; the password-reset email arrived but **in spam**.
+- **The password-reset email lands in spam (Gmail), and both links end on `localhost`.** The
+  domain's records are in place (checked 2026-12-05: DKIM, SPF on the sending sub-name, DMARC
+  `p=none`), so it is not a missing record. To do: (1) Supabase's Site URL and Redirect URLs set
+  to the public address (the Vercel task); (2) the email templates changed so the link goes to
+  OUR address (`https://clipwell.art/auth/...` with the token form, which the web app's callback
+  already handles: `docs/handover/web-app.md`) instead of a link on Supabase's address: a link
+  whose address matches the sender's domain is treated better, and it removes the hop through
+  another site; (3) the wording of the reset email reviewed; (4) test again from a fresh address,
+  to Gmail and to one other provider. A new sending domain also has no reputation yet.
 - The visible name "Clipwell" on the web pages and in emails (decision 130).
 - One real paid video through the deployed system, and the failure suite in its reduced form
   against it (`REQ-TECH-93`).
@@ -49,6 +58,8 @@ session; anyone may add a line. Last updated 2026-12-05.
   second domain in Resend, add its records, and change the sender address in Supabase to
   `noreply@auth.clipwell.art`. No code. Today emails are sent from `noreply@clipwell.art`
   (Yesh, 2026-12-05).
+- `clipwell.art` has no record for RECEIVING mail yet (checked 2026-12-05), so nothing sent to an
+  address on it arrives.
 - `support@clipwell.art` forwarded to Yesh's inbox, then set as the business email in Stripe in
   place of the personal address, and shown again on the Stripe profile.
 - Raise Supabase's emails-per-hour limit (Authentication, Rate Limits) after custom sending is on.
