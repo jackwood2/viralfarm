@@ -169,6 +169,16 @@ test projects; a live worker would run them and spend money).
 
 _Add a line: who asks, what, why, the date._
 
+- 2026-12-05, jalliet (`jalliet/vercel-deploy`) asks Yesh: please write requirement rows, with your words and the date
+  as their source, and the matching `docs/RTM.md` rows, for (1) a plain public landing page with placeholder prices (the
+  "Free to take" table lists the page but no row exists for it) and (2) terms, privacy and refund pages (the table lists
+  these too; no rows exist). Both are new scope, so nothing is built until the rows exist. Why: the Vercel address is
+  about to be public, and a public address with a payment page needs these pages in front of strangers.
+- 2026-12-05, jalliet (`jalliet/vercel-deploy`) asks the Orchestrator session (`lib/db`) and Yesh: a Vercel function has no
+  folder for `DATABASE_CA_FILE`, so the database connection from Vercel is refused. Please accept the certificate's text in
+  a setting as well (for example `DATABASE_CA_PEM`; the certificate is public), or tell me to commit the public certificate
+  and include it in the function bundle. Options in `deploy/vercel/README.md`. Until then `/api/health` on Vercel answers 503.
+
 ## Recently decided (pointers only)
 
 Decisions 86 to 123 in `docs/DECISIONS-PENDING.md`. The ones most likely to affect someone
