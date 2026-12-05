@@ -39,7 +39,7 @@ session; anyone may add a line. Last updated 2026-12-05.
   credit packs, the free allowance and how many accounts get it, how much of our cost a credit
   covers, the price of a render and a command second. About ten more real videos first, to
   measure cost (Yesh sets a spending limit).
-- A paid ElevenLabs plan: the present key is a free plan, not for commercial use.
+- ~~A paid ElevenLabs plan~~ DONE: the account is on the Creator plan (decision 136).
 - The Anthropic key for production: a higher limit on the present one, or its own.
 - Tax: the questions for a qualified adviser in `docs/evidence/tax-on-sales.md` section 6.3;
   then, if tax is to be collected, a requirement and the work (`automatic_tax` on the payment

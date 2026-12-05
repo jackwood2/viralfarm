@@ -141,6 +141,7 @@ final. To reverse one: edit its row in `REQUIREMENTS.md` first, then the code an
 | 133 | Deployment | **The web app on Vercel uses the test values of `web/local.settings.env` until real prices are decided** (Yesh, 2026-12-05: "test values to vercel"). |
 | 134 | Landing page | **The landing page's wording (a free plan, pounds) is to be corrected later; the app working comes first** (Yesh, 2026-12-05: "landing page can be edited later - functionality of app is most important"). In the backlog. |
 | 135 | Alerts | **The outside monitor's alerts go by email to `clipwell82@gmail.com`** (Yesh, 2026-12-05). Who receives the system's own alerts, and who may open the team's page, are still open. |
+| 136 | ElevenLabs | **The ElevenLabs account is on the paid Creator plan** (Yesh, 2026-12-05), so commercial use is allowed and the voice's free-plan limit is gone. The Anthropic key's limit: Yesh says it is in hand. |
 
 Config constants still without a value, and what each waits on: `PLAN_MONTHLY_CREDITS`,
 `FREE_TIER_CREDITS`, `MAX_CONCURRENT_JOBS` (one real job's measured cost, `REQ-MON-11`);
