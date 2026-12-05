@@ -22,6 +22,10 @@
 //   RENDER_USD_MICROS_PER_SECOND   whole millionths of a dollar >= 0: what one second of the renderer's running time
 //                                  costs ViralFarm. A block's price is this times RENDER_BLOCK_SECONDS.
 //   LOOK_MAX_FRAMES                whole number >= 1, at most 20: the most frames one look_at_frames request returns.
+//   RENDER_MAX_CONCURRENT          whole number >= 1, optional: the most renders this process runs at once (REQ-TECH-89);
+//                                  further renders wait in order (./slots.ts), at most RENDER_TIMEOUT_MS, at no cost.
+//                                  Unset: no limit but the card's. Whatever it says, at most ONE render runs on a
+//                                  graphics card at a time (sandbox-gpu, local-gpu-test-only).
 //
 // The render's own sizes and limits are lib/pipeline's (loadPipelineConfig: FINAL_SCALE, DRAFT_CHUNK_FRAMES,
 // FINAL_CHUNK_FRAMES, RENDER_CONCURRENCY, RENDER_TIMEOUT_MS, PROBE_TIMEOUT_MS, PROBE_FINAL_DRAW_EVERY, TIME_CHECK_MODE,
@@ -54,6 +58,8 @@ export interface RenderConfig {
   /** usdMicrosPerSecond x blockSeconds: one block's provider cost, millionths of a dollar. */
   blockUsdMicros: number;
   lookMaxFrames: number;
+  /** RENDER_MAX_CONCURRENT; null: no limit but one render per graphics card. */
+  maxConcurrent: number | null;
   pipeline: PipelineConfig;
   worker: WorkerConfig;
 }
@@ -117,9 +123,10 @@ export function readRenderConfig(env: Env = process.env): RenderConfig {
   const blockSeconds = whole(env, 'RENDER_BLOCK_SECONDS', 1, 24 * 3600);
   const usdMicrosPerSecond = whole(env, 'RENDER_USD_MICROS_PER_SECOND', 0);
   const lookMaxFrames = whole(env, 'LOOK_MAX_FRAMES', 1, 20);
+  const maxConcurrent = (env.RENDER_MAX_CONCURRENT ?? '').trim() === '' ? null : whole(env, 'RENDER_MAX_CONCURRENT', 1, 10_000);
   let pipeline: PipelineConfig, worker: WorkerConfig;
   try { pipeline = loadPipelineConfig(env); worker = workerConfig(env); } catch (e) { throw new RenderConfigError((e as Error).message); }
   const blockUsdMicros = usdMicrosPerSecond * blockSeconds;
   if (!Number.isSafeInteger(blockUsdMicros)) throw new RenderConfigError('RENDER_USD_MICROS_PER_SECOND x RENDER_BLOCK_SECONDS is too large');
-  return { mode, gpu, blockSeconds, usdMicrosPerSecond, blockUsdMicros, lookMaxFrames, pipeline, worker };
+  return { mode, gpu, blockSeconds, usdMicrosPerSecond, blockUsdMicros, lookMaxFrames, maxConcurrent, pipeline, worker };
 }

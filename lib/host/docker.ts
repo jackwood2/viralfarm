@@ -290,6 +290,11 @@ class DockerJobContainer implements JobContainer {
   private destroyed = false;
   /** What the host did to the container on its own (the card's watchdog), for the caller's messages. */
   readonly notes: string[] = [];
+  /** The watchdog acted on it; and whether any of its actions was for what the job itself did (./gpuwatch.ts). */
+  watchdogActed = false;
+  jobAtFault = false;
+  /** The watchdog ended or killed this container's work for a cause not provable against the job. */
+  get hostCaused(): boolean { return this.watchdogActed && !this.jobAtFault; }
   lease: ChildProcess | null = null;
 
   constructor(readonly jobId: string, readonly name: string, readonly limits: ContainerLimits, private cfg: HostConfig, private env: [string, string][], readonly id: string = '') {
@@ -567,7 +572,7 @@ export class DockerHost implements WorkerHost {
     }
     if (watchCfg) {
       gpuWatch ??= new GpuWatch(clientEnv());
-      gpuWatch.add({ id: c.id, name, user: cfg.user, cfg: watchCfg, note: (t) => { c.notes.push(t); }, destroy: () => c.destroy() });
+      gpuWatch.add({ id: c.id, name, user: cfg.user, cfg: watchCfg, note: (t, atFault) => { c.notes.push(t); c.watchdogActed = true; if (atFault) c.jobAtFault = true; }, destroy: () => c.destroy() });
     }
     return c;
   }

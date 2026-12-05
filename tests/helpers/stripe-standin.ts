@@ -43,6 +43,10 @@ export class StripeStandIn {
   failGets: number | null = null;
   /** When true, every object returned carries livemode: true (to play a live-mode answer). */
   liveObjects = false;
+  /** Called just before an expire request is answered (to play a page paid at that very moment). */
+  onExpire: ((sessionId: string) => void) | null = null;
+  /** Strictly increasing `created` times, so "older" and "newer" are well defined. */
+  private clock = Math.floor(Date.now() / 1000);
 
   constructor(private readonly key = STANDIN_KEY) {}
 
@@ -62,10 +66,11 @@ export class StripeStandIn {
 
   // ---- What Stripe's side does after a payment, played by a test ----
 
-  addSubscription(o: { customer: string; priceId: string; status?: string; periodStart: number; periodEnd: number; cancelAtPeriodEnd?: boolean }): Obj {
+  addSubscription(o: { customer: string; priceId: string; status?: string; periodStart: number; periodEnd: number; cancelAtPeriodEnd?: boolean; created?: number }): Obj {
     const s: Obj = {
       id: rid('sub'), object: 'subscription', livemode: false, customer: o.customer, status: o.status ?? 'active',
-      cancel_at_period_end: o.cancelAtPeriodEnd ?? false, canceled_at: null,
+      created: o.created ?? ++this.clock, cancel_at_period_end: o.cancelAtPeriodEnd ?? false, canceled_at: null,
+      cancellation_details: { comment: null, feedback: null, reason: null },
       items: { object: 'list', data: [{ id: rid('si'), object: 'subscription_item', current_period_start: o.periodStart, current_period_end: o.periodEnd, price: { id: o.priceId, object: 'price' }, quantity: 1 }] },
     };
     this.subscriptions.set(s.id, s);
@@ -171,7 +176,7 @@ export class StripeStandIn {
       if (!this.customers.has(form.get('customer') ?? '')) return this.send(res, 400, { error: { type: 'invalid_request_error', code: 'resource_missing', message: 'No such customer' } });
       const id = rid('cs_test');
       const s: Obj = {
-        id, object: 'checkout.session', livemode: false, mode, customer: form.get('customer'), client_reference_id: form.get('client_reference_id'),
+        id, object: 'checkout.session', livemode: false, mode, customer: form.get('customer'), client_reference_id: form.get('client_reference_id'), created: ++this.clock,
         status: 'open', payment_status: 'unpaid', amount_total: price.unit_amount * quantity, currency: price.currency,
         success_url: form.get('success_url'), cancel_url: form.get('cancel_url'), payment_intent: null, subscription: null,
         metadata: { creator_id: form.get('metadata[creator_id]'), kind: form.get('metadata[kind]') },
@@ -184,6 +189,46 @@ export class StripeStandIn {
     if (req.method === 'POST' && u.pathname === '/v1/billing_portal/sessions') {
       if (!this.customers.has(form.get('customer') ?? '')) return this.notFound(res, 'customer');
       return reply({ id: rid('bps'), object: 'billing_portal.session', livemode: false, customer: form.get('customer'), return_url: form.get('return_url'), url: `https://billing.stripe.com/p/session/test_${randomBytes(8).toString('hex')}` });
+    }
+    if (req.method === 'POST' && parts[1] === 'checkout' && parts[2] === 'sessions' && parts[4] === 'expire' && parts.length === 5) {
+      const id = decodeURIComponent(parts[3]);
+      this.onExpire?.(id);
+      const s = this.sessions.get(id);
+      if (!s) return this.notFound(res, 'checkout session');
+      // Stripe: "A Checkout Session can be expired when it is in one of these statuses: open".
+      if (s.status !== 'open') return this.send(res, 400, { error: { type: 'invalid_request_error', message: `Only Checkout Sessions with a status in [open] can be expired. This Checkout Session has a status of ${s.status}.` } });
+      s.status = 'expired';
+      s.url = null;
+      return reply(s);
+    }
+    if (req.method === 'DELETE' && parts[1] === 'subscriptions' && parts.length === 3) {
+      const s = this.subscriptions.get(decodeURIComponent(parts[2]));
+      if (!s) return this.notFound(res, 'subscription');
+      if (s.status === 'canceled') return this.send(res, 400, { error: { type: 'invalid_request_error', message: 'This subscription has already been canceled.' } });
+      s.status = 'canceled';
+      s.canceled_at = Math.floor(Date.now() / 1000);
+      s.cancellation_details = { comment: u.searchParams.get('cancellation_details[comment]'), feedback: null, reason: 'cancellation_requested' };
+      return reply(s);
+    }
+    if (req.method === 'GET' && parts.length === 2 && parts[1] === 'subscriptions') {
+      const status = u.searchParams.get('status');
+      const customer = u.searchParams.get('customer');
+      const data = [...this.subscriptions.values()]
+        .filter((s) => !customer || s.customer === customer)
+        // Stripe: "If no value is supplied, all subscriptions that have not been canceled are returned."
+        .filter((s) => (status === 'all' ? true : status ? s.status === status : s.status !== 'canceled'))
+        .sort((a, b) => b.created - a.created)
+        .map((s) => this.out(s));
+      return this.send(res, 200, { object: 'list', url: '/v1/subscriptions', has_more: false, data });
+    }
+    if (req.method === 'GET' && parts.length === 3 && parts[1] === 'checkout' && parts[2] === 'sessions') {
+      const status = u.searchParams.get('status');
+      const customer = u.searchParams.get('customer');
+      const data = [...this.sessions.values()]
+        .filter((s) => (!customer || s.customer === customer) && (!status || s.status === status))
+        .sort((a, b) => b.created - a.created)
+        .map((s) => this.out(s));
+      return this.send(res, 200, { object: 'list', url: '/v1/checkout/sessions', has_more: false, data });
     }
     if (req.method === 'GET' && parts.length === 3) {
       const maps: Record<string, Map<string, Obj>> = { invoices: this.invoices, subscriptions: this.subscriptions, charges: this.charges, disputes: this.disputes, customers: this.customers };

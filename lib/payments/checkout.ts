@@ -4,17 +4,24 @@
 //
 // Nothing here grants anything: the creator returning to CHECKOUT_SUCCESS_URL proves nothing (REQ-MON-08). Credits and
 // the plan's activation come only from Stripe's signed notice (webhook.ts).
-import type { Db } from '../credits/db';
+import type { Db, Tx } from '../credits/db';
 import { readAddresses, readPacks, readPlan, type Env } from './config';
-import { PaymentsError } from './errors';
-import { hasActivePlan } from './plan';
-import type { StripeClient, StripeObject } from './stripe';
+import { PaymentsError, PlanNeedsPaymentError } from './errors';
+import { ACTIVE_STATUSES, NEEDS_PAYMENT_STATUSES, type ReadOptions } from './plan';
+import { checkRoleName, lockCreator, withRole } from './role';
+import { isLive, listSubscriptions } from './subscriptions';
+import { StripeApiError, type StripeClient, type StripeObject } from './stripe';
 
 export interface PaymentsDeps {
   db: Db;
   stripe: StripeClient;
   /** Where settings are read from; process.env by default. */
   env?: Env;
+  /**
+   * The role every statement runs as (`set local role`, in a transaction), e.g. 'service_role': Supabase's session
+   * pooler ignores a `-c role=` connection option. Unset: the connection's own role.
+   */
+  dbRole?: string;
 }
 
 export interface HostedPage {
@@ -31,31 +38,50 @@ function creatorIdOf(v: unknown): string {
   return v.toLowerCase();
 }
 
-async function creatorExists(db: Db, creatorId: string): Promise<void> {
-  const { rows } = await db.query(`select 1 from public.creators where id = $1`, [creatorId]);
+async function creatorExists(tx: Tx, creatorId: string): Promise<void> {
+  const { rows } = await tx.query(`select 1 from public.creators where id = $1`, [creatorId]);
   if (!rows.length) throw new PaymentsError(`no creator ${creatorId}`, 'not_found');
 }
 
-/** The creator's Stripe customer id, or null when none has been made yet. */
-export async function customerOf(db: Db, creatorId: string): Promise<string | null> {
-  const { rows } = await db.query(`select stripe_customer_id from public.payments_customers where creator_id = $1`, [creatorIdOf(creatorId)]);
+async function customerIn(tx: Tx, creatorId: string): Promise<string | null> {
+  const { rows } = await tx.query(`select stripe_customer_id from public.payments_customers where creator_id = $1`, [creatorId]);
   return rows.length ? (rows[0].stripe_customer_id as string) : null;
+}
+
+/** The creator's Stripe customer id, or null when none has been made yet. */
+export async function customerOf(db: Db, creatorId: string, o: ReadOptions = {}): Promise<string | null> {
+  const id = creatorIdOf(creatorId);
+  return withRole(db, o.dbRole, (tx) => customerIn(tx, id));
+}
+
+async function activePlanIn(tx: Tx, creatorId: string): Promise<boolean> {
+  const { rows } = await tx.query(
+    `select exists (select 1 from public.payments_subscriptions where creator_id = $1 and status = any($2::text[])) as active`,
+    [creatorId, ACTIVE_STATUSES],
+  );
+  return rows[0].active === true;
 }
 
 /**
  * The creator's Stripe customer, made on first use. No name or email is sent: Stripe's page asks for the email itself.
  * Two calls at once are safe: Stripe's idempotency key (per creator) returns one customer to both within its 24 hours,
- * and the mapping's unique creator keeps one row; whichever is stored is the one used.
+ * and the mapping's unique creator keeps one row; whichever is stored is the one used. Committed on its own, so a later
+ * refusal never loses the mapping of a customer Stripe has made.
  */
 export async function ensureCustomer(deps: PaymentsDeps, creatorIdIn: string): Promise<string> {
   const creatorId = creatorIdOf(creatorIdIn);
-  const existing = await customerOf(deps.db, creatorId);
+  checkRoleName(deps.dbRole);
+  const existing = await withRole(deps.db, deps.dbRole, async (tx) => {
+    await creatorExists(tx, creatorId);
+    return customerIn(tx, creatorId);
+  });
   if (existing) return existing;
-  await creatorExists(deps.db, creatorId);
   const c = await deps.stripe.request('POST', '/v1/customers', { metadata: { creator_id: creatorId } }, { idempotencyKey: `viralfarm-customer-${creatorId}` });
   if (typeof c.id !== 'string' || !c.id.startsWith('cus_')) throw new PaymentsError('Stripe returned no customer id', 'stripe');
-  await deps.db.query(`insert into public.payments_customers (creator_id, stripe_customer_id) values ($1, $2) on conflict do nothing`, [creatorId, c.id]);
-  const stored = await customerOf(deps.db, creatorId);
+  const stored = await withRole(deps.db, deps.dbRole, async (tx) => {
+    await tx.query(`insert into public.payments_customers (creator_id, stripe_customer_id) values ($1, $2) on conflict do nothing`, [creatorId, c.id]);
+    return customerIn(tx, creatorId);
+  });
   if (!stored) throw new Error(`the customer mapping of ${creatorId} was not stored`);
   return stored;
 }
@@ -67,36 +93,100 @@ function hostedPage(s: StripeObject, mode: 'subscription' | 'payment'): HostedPa
   return { url: s.url, sessionId: s.id };
 }
 
+/** How long a page we opened may still be open at Stripe: at most 24 hours after it was made (Stripe's longest expiry). */
+const PAGE_LIFETIME_HOURS = 25;
+
+/**
+ * Expires every plan page (subscription mode) the customer still has open at Stripe: those Stripe lists, and those we
+ * recorded in the last day (in case Stripe's list lags). Stripe: "A Checkout Session can be expired when it is in one
+ * of these statuses: open"; "After it expires, a customer can't complete a Checkout Session". A page that can no longer
+ * be expired because it was just paid means a subscription is on its way: refused (`already_subscribed`).
+ */
+async function expireOpenPlanPages(tx: Tx, deps: PaymentsDeps, creatorId: string, customer: string): Promise<void> {
+  const open = new Map<string, StripeObject>();
+  const list = await deps.stripe.request('GET', '/v1/checkout/sessions', { customer, status: 'open', limit: 100 });
+  for (const s of (Array.isArray(list.data) ? list.data : []) as StripeObject[]) {
+    if (s.mode === 'subscription' && s.status === 'open') open.set(s.id, s);
+  }
+  const { rows } = await tx.query(
+    `select stripe_session_id from public.payments_checkouts
+      where creator_id = $1 and kind = 'plan' and created_at > now() - make_interval(hours => $2)
+      order by created_at desc limit 10`,
+    [creatorId, PAGE_LIFETIME_HOURS],
+  );
+  for (const r of rows) {
+    const id = r.stripe_session_id as string;
+    if (open.has(id)) continue;
+    const s = await deps.stripe.retrieve(`/v1/checkout/sessions/${encodeURIComponent(id)}`);
+    if (s && s.status === 'open') open.set(id, s);
+  }
+  for (const id of open.keys()) {
+    try {
+      await deps.stripe.request('POST', `/v1/checkout/sessions/${encodeURIComponent(id)}/expire`);
+    } catch (e) {
+      if (!(e instanceof StripeApiError)) throw e;
+      const now = await deps.stripe.retrieve(`/v1/checkout/sessions/${encodeURIComponent(id)}`);
+      if (now?.status === 'expired') continue;
+      if (now?.status === 'complete') throw new PaymentsError('a plan page of this creator was just paid; the plan is on its way', 'already_subscribed');
+      throw e;
+    }
+  }
+}
+
+/** Stripe's hosted portal for a customer. */
+async function portalFor(deps: PaymentsDeps, customer: string): Promise<{ url: string }> {
+  const pages = readAddresses(deps.env ?? process.env);
+  const s = await deps.stripe.request('POST', '/v1/billing_portal/sessions', { customer, return_url: pages.portalReturnUrl });
+  if (typeof s.url !== 'string' || !s.url.startsWith('https://')) throw new PaymentsError('Stripe returned no portal address', 'stripe');
+  return { url: s.url };
+}
+
 /**
  * REQ-MON-07: the plan's hosted payment page, in subscription mode, for the one configured recurring price, quantity
- * one. A creator who already has an active plan is refused (`already_subscribed`): they manage it in the portal.
+ * one. A creator never holds two subscriptions that charge:
+ *   - refused (`already_subscribed`) when Stripe holds an active or trialing subscription of theirs (read from Stripe
+ *     now, so a notice not yet arrived changes nothing), or a plan page of theirs was paid while this call ran;
+ *   - refused with `PlanNeedsPaymentError` (code `plan_needs_payment`, carrying `portalUrl`) when Stripe holds a
+ *     subscription of theirs that is past_due, unpaid, incomplete or paused: they pay it in the portal;
+ *   - any plan page of theirs still open at Stripe is expired before the new one is opened, so two tabs or a double
+ *     click leave one page that can be paid.
+ * All of it under the creator's lock (the receiver's too), so two calls at once run one after the other.
  */
 export async function startPlanCheckout(deps: PaymentsDeps, input: { creatorId: string }): Promise<HostedPage> {
   const env = deps.env ?? process.env;
   const plan = readPlan(env);
   const pages = readAddresses(env);
   const creatorId = creatorIdOf(input.creatorId);
-  await creatorExists(deps.db, creatorId);
-  if (await hasActivePlan(deps.db, creatorId)) throw new PaymentsError('this creator already has an active plan; open the portal to change it', 'already_subscribed');
   const customer = await ensureCustomer(deps, creatorId);
-  const s = await deps.stripe.request('POST', '/v1/checkout/sessions', {
-    mode: 'subscription',
-    customer,
-    client_reference_id: creatorId,
-    line_items: [{ price: plan.priceId, quantity: 1 }],
-    success_url: pages.successUrl,
-    cancel_url: pages.cancelUrl,
-    // For people reading Stripe's dashboard only: the webhook never reads metadata.
-    metadata: { creator_id: creatorId, kind: 'plan' },
-    subscription_data: { metadata: { creator_id: creatorId } },
+  return withRole(deps.db, deps.dbRole, async (tx) => {
+    await lockCreator(tx, creatorId);
+    // Stripe's current list decides, not our copy (a notice may not have arrived yet, in either direction).
+    const live = (await listSubscriptions(deps.stripe, customer)).filter((s) => isLive(s.status));
+    if (live.some((s) => s.status === 'active' || s.status === 'trialing')) {
+      throw new PaymentsError('this creator already has an active plan at Stripe; open the portal to change it', 'already_subscribed');
+    }
+    const overdue = live.find((s) => (NEEDS_PAYMENT_STATUSES as readonly string[]).includes(s.status));
+    if (overdue) throw new PlanNeedsPaymentError((await portalFor(deps, customer)).url, overdue.status);
+    await expireOpenPlanPages(tx, deps, creatorId, customer);
+    const s = await deps.stripe.request('POST', '/v1/checkout/sessions', {
+      mode: 'subscription',
+      customer,
+      client_reference_id: creatorId,
+      line_items: [{ price: plan.priceId, quantity: 1 }],
+      success_url: pages.successUrl,
+      cancel_url: pages.cancelUrl,
+      // For people reading Stripe's dashboard only: the webhook never reads metadata.
+      metadata: { creator_id: creatorId, kind: 'plan' },
+      subscription_data: { metadata: { creator_id: creatorId } },
+    });
+    const page = hostedPage(s, 'subscription');
+    await tx.query(
+      `insert into public.payments_checkouts (stripe_session_id, creator_id, stripe_customer_id, kind, price_id, amount_cents, currency, had_paid_plan)
+       values ($1, $2, $3, 'plan', $4, $5, $6, false)`,
+      [page.sessionId, creatorId, customer, plan.priceId, plan.amountCents, plan.currency],
+    );
+    return page;
   });
-  const page = hostedPage(s, 'subscription');
-  await deps.db.query(
-    `insert into public.payments_checkouts (stripe_session_id, creator_id, stripe_customer_id, kind, price_id, amount_cents, currency, had_paid_plan)
-     values ($1, $2, $3, 'plan', $4, $5, $6, false)`,
-    [page.sessionId, creatorId, customer, plan.priceId, plan.amountCents, plan.currency],
-  );
-  return page;
 }
 
 /**
@@ -111,8 +201,10 @@ export async function startPackCheckout(deps: PaymentsDeps, input: { creatorId: 
   if (!pack) throw new PaymentsError(`no credit pack ${String(input.packKey)} in CREDIT_PACKS`, 'invalid');
   const pages = readAddresses(env);
   const creatorId = creatorIdOf(input.creatorId);
-  await creatorExists(deps.db, creatorId);
-  if (!(await hasActivePlan(deps.db, creatorId))) throw new PaymentsError('extra credits are sold only on a paid plan (REQ-MON-13)', 'no_paid_plan');
+  await withRole(deps.db, deps.dbRole, async (tx) => {
+    await creatorExists(tx, creatorId);
+    if (!(await activePlanIn(tx, creatorId))) throw new PaymentsError('extra credits are sold only on a paid plan (REQ-MON-13)', 'no_paid_plan');
+  });
   const customer = await ensureCustomer(deps, creatorId);
   const s = await deps.stripe.request('POST', '/v1/checkout/sessions', {
     mode: 'payment',
@@ -125,21 +217,19 @@ export async function startPackCheckout(deps: PaymentsDeps, input: { creatorId: 
     payment_intent_data: { metadata: { creator_id: creatorId, pack: pack.key } },
   });
   const page = hostedPage(s, 'payment');
-  await deps.db.query(
+  await withRole(deps.db, deps.dbRole, (tx) => tx.query(
     `insert into public.payments_checkouts (stripe_session_id, creator_id, stripe_customer_id, kind, pack_key, price_id, amount_cents, currency, credits, had_paid_plan)
      values ($1, $2, $3, 'pack', $4, $5, $6, $7, $8, true)`,
     [page.sessionId, creatorId, customer, pack.key, pack.priceId, pack.amountCents, pack.currency, pack.credits],
-  );
+  ));
   return page;
 }
 
 /** Stripe's hosted customer portal (cancel the plan, change the card). Needs a customer: one who has paid before. */
 export async function startPortal(deps: PaymentsDeps, input: { creatorId: string }): Promise<{ url: string }> {
-  const pages = readAddresses(deps.env ?? process.env);
+  readAddresses(deps.env ?? process.env);
   const creatorId = creatorIdOf(input.creatorId);
-  const customer = await customerOf(deps.db, creatorId);
+  const customer = await customerOf(deps.db, creatorId, { dbRole: deps.dbRole });
   if (!customer) throw new PaymentsError('this creator has no Stripe customer yet: nothing to manage', 'not_found');
-  const s = await deps.stripe.request('POST', '/v1/billing_portal/sessions', { customer, return_url: pages.portalReturnUrl });
-  if (typeof s.url !== 'string' || !s.url.startsWith('https://')) throw new PaymentsError('Stripe returned no portal address', 'stripe');
-  return { url: s.url };
+  return portalFor(deps, customer);
 }

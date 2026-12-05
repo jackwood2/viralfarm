@@ -5,12 +5,25 @@ export type PaymentsErrorCode =
   | 'invalid' // a caller's input is wrong
   | 'not_found' // no such creator, or no Stripe customer for them yet
   | 'no_paid_plan' // REQ-MON-13: extra credits are sold only to a creator on a paid plan
-  | 'already_subscribed'; // a creator with an active plan is sent to the portal, not to a second subscription
+  | 'already_subscribed' // a creator with an active plan (or a plan page just paid) is not given a second subscription
+  | 'plan_needs_payment'; // a creator whose plan is overdue is sent to the portal to pay it (PlanNeedsPaymentError)
 
 export class PaymentsError extends Error {
   constructor(message: string, readonly code: PaymentsErrorCode, readonly status?: number) {
     super(message);
     this.name = 'PaymentsError';
+  }
+}
+
+/**
+ * A creator asked for the plan's page while their subscription is overdue (past_due, unpaid), waiting for its first
+ * payment (incomplete) or paused: a new subscription would charge them twice once the old one is paid. They are sent to
+ * Stripe's hosted portal instead (update the card, pay the open invoice): `portalUrl`.
+ */
+export class PlanNeedsPaymentError extends PaymentsError {
+  constructor(readonly portalUrl: string, readonly subscriptionStatus: string) {
+    super(`this creator's plan is ${subscriptionStatus}: pay it in the portal rather than opening a second subscription`, 'plan_needs_payment');
+    this.name = 'PlanNeedsPaymentError';
   }
 }
 

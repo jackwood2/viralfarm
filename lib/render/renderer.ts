@@ -18,7 +18,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { balance, chargeUpfront, formatCredits } from '../credits';
+import { balance, chargeUpfront, formatCredits, refund } from '../credits';
 import type { JobContainer, WorkerHost } from '../host';
 import { DockerHost, hostConfig } from '../host';
 import { probeFilm, type ProbeResult } from '../pipeline/probe';
@@ -30,6 +30,7 @@ import { runInBlocks, type BlockEvent, type Clock, type RunningRender } from './
 import { IMAGE_ROOT, LocalBox, SandboxBox, type RenderBox } from './box';
 import { expected, technicalFaults, videoReports, type Word } from './checks';
 import { readRenderConfig, workerEnv, type Env, type RenderConfig, type RenderMode } from './config';
+import { renderSlots, type Cards } from './slots';
 import { DRIVER_SCRIPT, parseDriverOutput, type DriverResult, type DriverSpec } from './driver';
 
 type Db = Parameters<typeof chargeUpfront>[0];
@@ -43,6 +44,10 @@ export interface RenderInfo {
   outcome: 'video' | 'technical' | 'credits' | 'error';
   blocks: number; costMicroCredits: number; runningMs: number; blockEvents: BlockEvent[];
   renderer: string | null; frames: number | null; filmSeconds: number | null;
+  /** How long the render waited for its slot (./slots.ts), unpaid. */
+  waitedMs: number;
+  /** What was given back because the host stopped the render through no fault of the film. */
+  returnedMicroCredits: number;
 }
 
 /** A job as the render process gets it (the seam tests replace). */
@@ -129,12 +134,16 @@ export class RenderTool implements Renderer {
     if (cfg.mode === 'local-gpu') this.warnUnsandboxed(`a ${r.kind} render starts`);
     const tag = cfg.mode === 'local-gpu' ? 'TEST-ONLY, unsandboxed render: ' : '';
     const id = randomUUID();
-    const info: RenderInfo = { renderId: id, kind: r.kind, mode: cfg.mode, unsandboxed: cfg.mode === 'local-gpu', outcome: 'error', blocks: 0, costMicroCredits: 0, runningMs: 0, blockEvents: [], renderer: null, frames: null, filmSeconds: null };
+    const info: RenderInfo = { renderId: id, kind: r.kind, mode: cfg.mode, unsandboxed: cfg.mode === 'local-gpu', outcome: 'error', blocks: 0, costMicroCredits: 0, runningMs: 0, blockEvents: [], renderer: null, frames: null, filmSeconds: null, waitedMs: 0, returnedMicroCredits: 0 };
     let box: RenderBox | null = null;
-    const done = (res: RenderResult): RenderResult => {
+    const done = async (res: RenderResult): Promise<RenderResult> => {
       // what the host did to the box on its own (the graphics card's watchdog) is part of why a render failed
       const notes = box?.notes ?? [];
+      if (!res.ok && res.refused === 'technical' && notes.length) res = { ok: false, refused: 'error', message: `${tag}the ${r.kind} failed: ${res.faults.map((f) => f.message).join('; ')}`, costMicroCredits: res.costMicroCredits };
       if (!res.ok && res.refused === 'error' && notes.length) res = { ...res, message: `${res.message} The host: ${notes.join('; ')}.` };
+      // the host stopped it through no fault provable against the film (another process on the card, the host's
+      // memory, the card unreadable): its customer pays nothing for it (fault 2 of day2-2026-12-05 section 2.2)
+      if (!res.ok && res.costMicroCredits > 0 && box?.hostCaused) res = await this.giveBack(r, id, res, notes, info);
       info.outcome = res.ok ? 'video' : res.refused;
       try { this.o.onRendered?.(info); } catch { /* a listener's fault is not the render's */ }
       this.log({ level: res.ok ? 'info' : 'warn', event: `render.${info.outcome}`, detail: { renderId: id, kind: r.kind, blocks: info.blocks, runningMs: Math.round(info.runningMs), costMicroCredits: info.costMicroCredits } });
@@ -148,12 +157,24 @@ export class RenderTool implements Renderer {
         if (e instanceof Refusal || e instanceof WorkspaceError) return done({ ok: false, refused: 'error', message: `${tag}nothing was rendered or charged: ${(e as Error).message}`, costMicroCredits: 0 });
         throw e;
       }
+      // at most one render on a graphics card, and RENDER_MAX_CONCURRENT in all; the wait comes BEFORE the block clock
+      // starts, so it costs nothing (./slots.ts)
+      const cards: Cards = cfg.mode === 'sandbox-gpu' ? [cfg.gpu!.devices === 'all' ? '*' : cfg.gpu!.devices] : cfg.mode === 'local-gpu' ? ['*'] : [];
       // a final is made with the renderer its draft was made with (F5): a draft drawn in another mode (software against
       // the graphics card) is not what this final will look like, so the final is refused before anything is charged
       if (r.kind === 'final') {
         const why = draftModeMismatch(r.workspaceDir, cfg.mode);
         if (why) return done({ ok: false, refused: 'error', message: `${tag}nothing was rendered or charged: ${why}`, costMicroCredits: 0 });
       }
+      const askedAt = Date.now();
+      let releaseSlot: () => void;
+      try {
+        releaseSlot = await renderSlots.acquire({ cards, max: cfg.maxConcurrent ?? Number.POSITIVE_INFINITY, maxWaitMs: cfg.pipeline.renderTimeoutMs, signal: r.signal });
+      } catch (e) {
+        return done({ ok: false, refused: 'error', message: `${tag}nothing was rendered or charged: ${(e as Error).message}`, costMicroCredits: 0 });
+      }
+      info.waitedMs = Date.now() - askedAt;
+      if (info.waitedMs >= 1000) this.log({ level: 'info', event: 'render.waited', detail: { renderId: id, waitedMs: info.waitedMs } });
       this.log({ level: 'info', event: 'render.start', detail: { renderId: id, kind: r.kind, mode: cfg.mode, projectId: r.projectId, blockSeconds: cfg.blockSeconds } });
       let blockPrice: number | null = null;
       const outcome = await runInBlocks<Rendered>({
@@ -185,7 +206,7 @@ export class RenderTool implements Renderer {
         },
         graceMs: CHARGE_GRACE_MS,
         maxUnpaidMs: Math.max(MAX_UNPAID_MS, cfg.blockSeconds * 1000),
-      });
+      }).finally(() => releaseSlot());   // the box is gone by now (the render's own end, its stop, or `release`)
       Object.assign(info, { blocks: outcome.blocks, costMicroCredits: outcome.costMicroCredits, runningMs: outcome.runningMs });
       const cost = outcome.costMicroCredits;
       const paid = `${outcome.blocks} block(s) of ${cfg.blockSeconds} s were paid (${formatCredits(cost, 2)} credits)`;
@@ -201,6 +222,26 @@ export class RenderTool implements Renderer {
       return done({ ...res, costMicroCredits: cost } as RenderResult);
     } finally {
       fs.rmSync(outDir, { recursive: true, force: true });
+    }
+  }
+
+  /**
+   * Gives back what a render paid when the host stopped it through no fault provable against the film (lib/host's
+   * watchdog: `hostCaused`). Through lib/credits' `refund` (the team's credit-back entry, here written automatically,
+   * once per render: its key is the render's id). If it cannot be written the render says so; nothing is retried here.
+   */
+  private async giveBack(r: RenderRequest, id: string, res: RenderResult & { ok: false }, notes: readonly string[], info: RenderInfo): Promise<RenderResult> {
+    const paid = res.costMicroCredits;
+    const why = `render ${id} (${r.kind}) was stopped by the host's graphics card watchdog through no fault of the film: ${notes.join('; ')}`.slice(0, 1900);
+    try {
+      await refund(this.o.db, { creatorId: r.creatorId, projectId: r.projectId, microCredits: paid, givenBy: 'ViralFarm, automatically (render host)', reason: why, idempotencyKey: `render_host_return:${id}` });
+      info.returnedMicroCredits = paid;
+      this.log({ level: 'warn', event: 'render.returned', detail: { renderId: id, microCredits: paid } });
+      const text = `The ${formatCredits(paid, 2)} credits it paid were given back: the host stopped it through no fault of the film.`;
+      return res.refused === 'technical' ? res : { ...res, message: `${res.message} ${text}`, costMicroCredits: 0 };
+    } catch (e) {
+      this.log({ level: 'error', event: 'render.return_failed', detail: { renderId: id, microCredits: paid, error: String((e as Error)?.message ?? e).slice(0, 300) } });
+      return res.refused === 'technical' ? res : { ...res, message: `${res.message} What it paid (${formatCredits(paid, 2)} credits) is owed back to the creator: the host stopped it through no fault of the film, and the return could not be written now.` };
     }
   }
 

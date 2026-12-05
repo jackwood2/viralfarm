@@ -54,3 +54,28 @@ the 1 GB `/tmp`; with a 1 GB container limit the renderer is then killed by the 
 - Native code from a renderer exploit could use the card through the kernel driver directly; NVML still lists such a
   process (the watchdog kills whatever of the container's holds a card), but nothing else was measured against it.
 - The watchdog runs in the control plane's process: if that process is gone, the lease (lib/host) ends the container.
+
+## Later the same day: acting sooner on a burst (fault 1 of `docs/verification/day2-2026-12-05.md` section 2.2)
+
+The Verifier's burst (`tests/host-verify6-gpu-watch.spec.ts`: textures of the card's free memory plus 3 GB made with
+`texStorage2D` in one loop, no upload, 1 GB container) fills the card within one look and then spills at about
+6.5 GB/s: the host lost 1.5 to 1.9 GB beyond the container's counted memory (2.8 GB with stalls in the watchdog's
+process). Measured on this machine: `nvidia-smi --query-gpu=memory.free` 20 ms, `nvidia-smi -q -d PIDS` 20 ms,
+`docker exec <container> true` 50 ms; the watchdog's first look already saw the card at 38 MiB free.
+
+What changed in `lib/host/gpuwatch.ts`: the cards are read by ONE `nvidia-smi -lms 20` kept running (each line acted
+on; no process started per look); the kill goes through a shell kept open in the container (`docker exec -i`, as the
+job's user), so it no longer waits for a `docker exec`; the look every 20 ms (was 200).
+
+| Burst run (same test, same machine) | Host MemAvailable fell | Container cgroup peak | Not counted (fell - cgroup) |
+|---|---|---|---|
+| before (Verifier, three runs, and the parent's re-run) | 1722 to 2083 MiB | 192 to 194 MiB | 1530 to 1891 MiB |
+| after, 7 runs | 870 to 1098 MiB | 193 to 194 MiB | 676 to 905 MiB |
+
+Residual, stated: about 0.7 to 0.9 GB of host memory beyond the container's limit for one burst on this machine (the
+driver's rate times what is left of the delay: the reading, the list of processes, the kill, the process's end). Not
+closed. It comes back within about a second. A slower host, a loaded event loop in the process that runs the watchdog,
+or a faster driver would make it larger. Two further bounds in front of it, neither measured against this burst
+(the Verifier's page is its own, outside the engine): the engine's page counts what a film's WebGL allocates and
+refuses past `ENGINE_GPU_MAX_MB` (1024 MiB by default; tested in `tests/engine-fix-day2-gpu-cap.spec.ts`), and one
+render per card (lib/render's slots).

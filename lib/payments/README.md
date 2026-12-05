@@ -29,17 +29,28 @@ Set-up, once per Stripe account (idempotent; prints ids, never the key):
 ## Functions
 
 - `startPlanCheckout(deps, {creatorId})` → `{url, sessionId}`: the plan's hosted page, subscription mode, the one plan
-  price, quantity one. Refused (`already_subscribed`) when the creator has an active plan.
+  price, quantity one. **A creator never holds two subscriptions that charge.** Under the creator's lock (the same one
+  the receiver takes, so two calls at once run one after the other), Stripe's own list of the creator's subscriptions
+  (`status=all`, read now, so a notice that has not arrived yet changes nothing) decides:
+  - an `active` or `trialing` one: refused, `PaymentsError` code `already_subscribed`;
+  - a `past_due`, `unpaid`, `incomplete` or `paused` one: refused with `PlanNeedsPaymentError` (code
+    `plan_needs_payment`, `portalUrl`: Stripe's hosted portal, where the creator changes the card and pays the open
+    invoice; `subscriptionStatus`). Send the creator's browser to `portalUrl`;
+  - otherwise every plan page of theirs still open at Stripe (Stripe's list of open pages, plus the pages we recorded
+    in the last 25 hours) is expired first, so two tabs or a double click leave exactly one page that can be paid. A
+    page that cannot be expired because it was paid that very moment: `already_subscribed`.
 - `startPackCheckout(deps, {creatorId, packKey})`: a pack's hosted page, payment mode, quantity one. Refused
   (`no_paid_plan`) without an active plan (`REQ-MON-13`). The pack's credits and price are recorded with the page.
-- `startPortal(deps, {creatorId})` → `{url}`: Stripe's customer portal (cancel, change card).
+- `startPortal(deps, {creatorId})` → `{url}`: Stripe's customer portal (cancel, change card, pay an open invoice).
 - `ensureCustomer`, `customerOf`: the creator's Stripe customer, made once (Stripe idempotency key per creator), no
   name or email sent.
-- `planFor(db, creatorId)` → `{active, status, renewsAt, cancelAtPeriodEnd}`; `hasActivePlan`. A creator's own
+- `planFor(db, creatorId, {dbRole?})` → `{active, status, renewsAt, cancelAtPeriodEnd}`; `hasActivePlan(db, creatorId,
+  {dbRole?})`; `customerOf(db, creatorId, {dbRole?})`. A creator's own
   database session reads the same from the `creator_plans` view (own row only, no Stripe id).
 - `createStripeWebhookHandler(deps)` → `(req, res) => Promise<void>`: mount it at one path of any Node http server
   (read the raw body: do not put a JSON body parser in front of it). `handleStripeEvent(deps, event)` for a server
   that verified the signature itself.
+- `deps.dbRole` (PaymentsDeps and WebhookDeps), `{dbRole}` (the read functions): see "Database role" below.
 
 The caller establishes who the creator is (their session); these functions never take the creator from a request body.
 Returning to `CHECKOUT_SUCCESS_URL` changes nothing (`REQ-MON-08`): only the webhook grants or activates.
@@ -73,12 +84,38 @@ recorded as `ignored`.
   `payment`, `payment_status` `paid`, one line of the recorded price, quantity one, the recorded amount and currency:
   the recorded credits, by `purchaseCredits` keyed `stripe_payment:<payment id>`. `unpaid` (a delayed method) waits
   for a later notice. A plan checked when the page was opened is honoured if it lapsed before the payment landed.
+- **A second subscription** (two pages paid before this rule existed, one made in Stripe's dashboard, a race we did not
+  foresee): on `invoice.paid`, a plan's `checkout.session.completed` and a live subscription's `created`/`updated`, the
+  receiver lists the customer's subscriptions at Stripe, inside the event's transaction and under the creator's lock.
+  If more than one is live, one is kept (good standing first: active or trialing, then past_due, unpaid or paused, then
+  incomplete; then the oldest by Stripe's `created`) and every other is cancelled at Stripe at once (`DELETE
+  /v1/subscriptions/:id`, no proration, no final invoice, `cancellation_details.comment` set to `DUPLICATE_MARKER`),
+  stored as cancelled and raised (`payment_second_subscription`, with `keeper` and `cancelled`). The paid invoice of a
+  cancelled duplicate grants nothing, now or on any later notice (the marker is read back), and is raised
+  (`payment_duplicate_subscription_paid`, with the invoice, amount and currency) for a refund **by hand**: no refund is
+  made automatically (decision 92).
 - **Raised, nothing taken back**: failed first payment and failed renewal, cancellation, refund, dispute, unknown
   customer, unknown object, amount or price mismatch, second subscription, delayed payment failed. Alerts are `alerts`
   rows of kind `payment_*`, `operation_key` `stripe_event:<id>`.
-- **Database role**: `deps.dbRole` (e.g. `'service_role'`) is set with `set local role` in each transaction: Supabase's
-  session pooler ignores a `-c role=` connection option (`docs/research/supabase-first-apply-2026-12-05.md`). The
-  grants in the migration are what it needs (tested). The checkout functions run plain statements on `deps.db`.
+- **Database role**: `dbRole` (e.g. `'service_role'`) is set with `set local role` as the first statement of a
+  transaction around EVERY statement this module runs (`role.ts`): the receiver's reads before the event's transaction
+  each run in a short transaction of their own; the checkout, portal and plan functions likewise. Supabase's session
+  pooler ignores a `-c role=` connection option (`docs/research/supabase-first-apply-2026-12-05.md`). Tested with a
+  login that may only become `service_role` and can read nothing without the switch
+  (`tests/payments-fix-day2.spec.ts`), so removing the switch fails the test. A caller that passes no `dbRole` runs as
+  the connection's own role (the web app must pass it to `paymentsDeps()` and to `planFor`/`customerOf`).
+
+## When a plan ends (today; the owner decides what should happen, REQ-MON-14)
+
+Stripe ends the subscription (at once, or at the period's end after a cancellation in the portal) and sends
+`customer.subscription.deleted` (or `.updated` with `canceled`). The receiver stores it as cancelled, sets
+`creators.has_active_plan` false, and raises `payment_subscription_cancelled`. Nothing else: no credit is taken back,
+nothing turns the creator's month (lib/credits' `rollover` exists but nothing calls it; a month is turned only inside
+`startBillingMonth`, at the creator's next paid plan invoice), so the plan credits stay on the balance, and can still be spent
+(lib/credits' charges do not ask for a plan), for as long as the creator has no plan. Bought credits still expire
+after `BOUGHT_CREDITS_MONTHS` (lib/credits expires them at the next charge). The creator can no longer buy a pack
+(`no_paid_plan`). If they subscribe again, that first paid invoice turns
+the month before it with the plan's cap, trimming plan credits above the cap.
 
 ## Not built here
 

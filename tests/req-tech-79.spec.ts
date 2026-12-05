@@ -52,6 +52,7 @@ afterAll(() => {
 function watchedHost() {
   const docker = new DockerHost();
   const started: JobContainer[] = [];
+  const startedAt: number[] = [];
   const copyIns: string[][] = [];
   const host: WorkerHost = {
     kind: 'watched',
@@ -60,10 +61,11 @@ function watchedHost() {
       const copyIn = c.copyIn.bind(c);
       c.copyIn = async (files) => { copyIns.push([...files.keys()].sort()); return copyIn(files); };
       started.push(c);
+      startedAt.push(Date.now());
       return c;
     },
   };
-  return { host, started, copyIns };
+  return { host, started, startedAt, copyIns };
 }
 
 function world(cfg: Partial<CommandConfig> = {}) {
@@ -72,7 +74,7 @@ function world(cfg: Partial<CommandConfig> = {}) {
   const ws = path.join(root, 'ws');
   const scratch = path.join(root, 'scratch');
   fs.mkdirSync(ws); fs.mkdirSync(scratch);
-  const { host, started, copyIns } = watchedHost();
+  const { host, started, startedAt, copyIns } = watchedHost();
   const records: CommandRecord[] = [];
   const blocks: { container: string; n: number; at: number }[] = [];
   const logs: Record<string, unknown>[] = [];
@@ -85,7 +87,7 @@ function world(cfg: Partial<CommandConfig> = {}) {
   const session = new CommandSession({ host, turn, config: { ...CFG, ...cfg }, chargeBlock });
   const write = (rel: string, data: string | Buffer) => { const f = path.join(ws, rel); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, data); };
   const run = (command: string, timeoutSeconds?: number) => session.run({ command, timeoutSeconds, signal: ac.signal });
-  return { ws, session, started, copyIns, records, blocks, logs, ac, write, run };
+  return { ws, session, started, startedAt, copyIns, records, blocks, logs, ac, write, run };
 }
 
 describe.skipIf(!!skip)('REQ-TECH-79 the command container, for real', () => {
@@ -211,7 +213,11 @@ describe.skipIf(!!skip)('REQ-TECH-79 the command container, for real', () => {
     await sleep(4500);
     await w.session.close('test');
     const life = (Date.now() - t0) / 1000;
-    expect(w.blocks[0].at).toBeLessThanOrEqual(t0 + 50);    // block 1 before the container started
+    // Fix day 2 (docs/verification/day2-2026-12-05.md section 3, fault 1): the container is started first and block 1
+    // charged once it runs, before any command (a container that cannot start costs nothing). Was: "block 1 before the
+    // container started".
+    expect(w.blocks[0].at).toBeGreaterThanOrEqual(w.startedAt[0]);
+    expect(w.records[0].startedAt.getTime()).toBeLessThanOrEqual(w.blocks[0].at);
     expect(w.blocks.map((b) => b.n)).toEqual(Array.from({ length: w.blocks.length }, (_, i) => i + 1));
     // ceil(running time / block): the clock runs from the container's start to its destruction (a little less than `life`)
     expect(w.blocks.length).toBeGreaterThanOrEqual(Math.max(1, Math.floor(life / 2)));

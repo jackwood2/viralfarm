@@ -39,7 +39,7 @@
 export * from './types';
 export { hostConfig, assertValidLimits, copyOutLimits, STAGE_NAME, type HostConfig } from './config';
 export { DockerHost, startArgs, checkImage, gpuArgs, checkGpuRuntime, sweepOrphans, ownerId, ownerGone, OWNER_LABEL } from './docker';
-export { GpuWatch, gpuWatchConfig, cardsFreeMb, type GpuWatchConfig } from './gpuwatch';
+export { GpuWatch, gpuWatchConfig, cardsFreeMb, cardProcesses, parseCardProcesses, WATCH_RULES, type GpuWatchConfig, type GpuWatchOptions, type CardProcess, type Watched } from './gpuwatch';
 export { findSecret, assertNoSecrets, assertSafeEnv, controlPlaneSecrets, SECRET_NAME } from './secrets';
 export { packTar, unpackTarStrict, safeRelativeName, StrictTarStream, type CopyOutLimits, type EntrySink } from './tar';
 export { readFolder, saveFiles, openSafeFile } from './files';

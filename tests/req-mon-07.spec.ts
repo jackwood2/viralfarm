@@ -53,7 +53,8 @@ describe('REQ-MON-07 the plan: one recurring price, per creator', () => {
     }
     const customer = await customerOf(h.t.pool, creatorId);
     expect(customer).toMatch(/^cus_/);
-    const sessions = h.stripe.requests.filter((r) => r.path === '/v1/checkout/sessions').slice(-3);
+    // POSTs only: the plan page now also lists the customer's open pages (GET on the same path) to expire them.
+    const sessions = h.stripe.requests.filter((r) => r.method === 'POST' && r.path === '/v1/checkout/sessions').slice(-3);
     expect(new Set(sessions.map((r) => r.form.get('customer')))).toEqual(new Set([customer]));
   });
 

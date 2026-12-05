@@ -24,7 +24,7 @@ import type { AddressInfo } from 'node:net';
 import { createLedgerTestDb, type LedgerTestDb } from './helpers/ledger-db';
 import { ENV as CREDITS_ENV, newCreator, CREDIT } from './helpers/credits-db';
 import {
-  StripeClient, createStripeWebhookHandler, signStripePayload, startPlanCheckout, startPackCheckout, startPortal, planFor,
+  StripeClient, createStripeWebhookHandler, signStripePayload, startPlanCheckout, startPackCheckout, startPortal, planFor, DUPLICATE_MARKER,
   type StripeObject,
 } from '../lib/payments';
 
@@ -194,5 +194,35 @@ describe.skipIf(!RUN)('lib/payments against real Stripe test mode', () => {
     // settings exist; a new account may need them saved once in Stripe's dashboard).
     const portal = await startPortal({ db: t.pool, stripe, env }, { creatorId });
     expect(portal.url).toMatch(/^https:\/\/billing\.stripe\.com\//);
+
+    // Fault 1 of docs/verification/day2-2026-12-05.md section 4, against real Stripe: a creator already subscribed gets
+    // no plan page (Stripe's own list decides), and a second subscription Stripe reports is cancelled at once (DELETE
+    // with cancellation_details in the query), its paid invoice granting nothing.
+    await expect(startPlanCheckout({ db: t.pool, stripe, env }, { creatorId })).rejects.toMatchObject({ code: 'already_subscribed' });
+    const sub2 = await stripe.request('POST', '/v1/subscriptions', { customer: customer.id, items: [{ price: env.STRIPE_PLAN_PRICE_ID }], default_payment_method: pm.id });
+    expect(sub2.status).toBe('active');
+    const created2 = await eventsFor('customer.subscription.created', sub2.id);
+    expect(created2.length, 'Stripe listed the second subscription\'s created event').toBeGreaterThan(0);
+    expect((await deliver(created2[0])).body.outcome).toBe('alerted');
+    const after2 = await stripe.request('GET', `/v1/subscriptions/${sub2.id}`);
+    expect(after2.status).toBe('canceled');
+    expect(after2.cancellation_details?.comment).toBe(DUPLICATE_MARKER);
+    expect((await stripe.request('GET', `/v1/subscriptions/${sub.id}`)).status).toBe('active');
+    const paid2 = await eventsFor('invoice.paid', sub2.latest_invoice);
+    expect(paid2.length, 'Stripe listed the second subscription\'s invoice.paid event').toBeGreaterThan(0);
+    expect((await deliver(paid2[0])).body.outcome).toBe('alerted');
+    const grants2 = await t.pool.query(`select billing_month from credit_entries where creator_id = $1 and kind = 'plan_grant' order by billing_month`, [creatorId]);
+    expect(grants2.rows.map((r) => r.billing_month)).toEqual([m1, m2]);
   }, 600_000);
+
+  it('a second plan page expires the first at real Stripe', async () => {
+    const { creatorId } = await newCreator(t.pool);
+    const p1 = await startPlanCheckout({ db: t.pool, stripe, env }, { creatorId });
+    const { rows } = await t.pool.query(`select stripe_customer_id from payments_customers where creator_id = $1`, [creatorId]);
+    cleanup.push(() => stripe.request('DELETE', `/v1/customers/${rows[0].stripe_customer_id}`));
+    const p2 = await startPlanCheckout({ db: t.pool, stripe, env }, { creatorId });
+    cleanup.push(() => stripe.request('POST', `/v1/checkout/sessions/${p2.sessionId}/expire`));
+    expect((await stripe.request('GET', `/v1/checkout/sessions/${p1.sessionId}`)).status).toBe('expired');
+    expect((await stripe.request('GET', `/v1/checkout/sessions/${p2.sessionId}`)).status).toBe('open');
+  }, 60_000);
 });

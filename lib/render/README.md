@@ -23,6 +23,14 @@ No product value has a default; a missing or malformed one throws, naming it, wh
 | `RENDER_BLOCK_SECONDS` | Whole seconds of running time in one block. Open (REQ-PROD-61). |
 | `RENDER_USD_MICROS_PER_SECOND` | What a second of the renderer costs ViralFarm, millionths of a dollar. A block's price is this × the block. |
 | `LOOK_MAX_FRAMES` | The most frames one `look_at_frames` returns (1 to 20). lib/runner's tool schema uses it. |
+| `RENDER_MAX_CONCURRENT` | Optional, a whole number from 1: the most renders this process runs at once (REQ-TECH-89). Unset: no limit but the card's. |
+
+**Render slots** (`./slots.ts`, REQ-TECH-89): at most `RENDER_MAX_CONCURRENT` renders run at once in this process, and
+whatever it says, at most ONE on each graphics card (`sandbox-gpu`: the card `RENDER_GPU_DEVICES` names, `all` taking
+every card; `local-gpu-test-only`: every card). Further renders wait in the order they asked, at most
+`RENDER_TIMEOUT_MS` and until the turn stops; a render gets its slot BEFORE its block clock starts, so waiting costs
+nothing, and one that never gets a slot is refused with nothing charged. Slots are per process: run one worker process
+per card (renders in another process are not seen).
 
 The render's own sizes and limits are lib/pipeline's (`FINAL_SCALE`, `DRAFT_CHUNK_FRAMES`, `FINAL_CHUNK_FRAMES`,
 `RENDER_CONCURRENCY`, `RENDER_TIMEOUT_MS`, `PROBE_*`, `TIME_CHECK_*`, `MAX_STILL_SECONDS`, `MIN_VIDEO_SECONDS`,
@@ -98,6 +106,20 @@ textures in host memory the container's limit does not count, so a container's p
 before the card fills (`JOB_GPU_CARD_RESERVE_MB`), and the container destroyed if the host's memory runs low
 (`JOB_GPU_HOST_RESERVE_MB`). A render stopped that way fails with the watchdog's note in its message. Measurements:
 `docs/research/render-gpu-memory-2026-12-05.md`.
+
+**Who pays when the watchdog stops a render.** The watchdog says whether what it did is provable against the job: the
+job's own processes held the most card memory (at fault), or not (another process held the most, the memory per
+process could not be read, the host's memory ran low, the card or its processes could not be read). A render the host
+stopped through no fault of the film (`hostCaused`) costs its customer nothing: what it paid is given back at once
+through lib/credits' `refund` (written by ViralFarm automatically, keyed `render_host_return:<render id>`, so once), the
+reply says so and its cost is 0. If the return cannot be written, the reply says it is owed (nothing retries it yet).
+
+**The film's page bounds its own WebGL** (`engine/tools/page.mjs` `gpuGuard`, before any film code): each page counts,
+conservatively, what its WebGL calls allocate (textures, buffers, renderbuffers, drawing buffers) and refuses a call
+that would take it past `ENGINE_GPU_MAX_MB` (default 1024 MiB, a placeholder; the sample film is counted at about 510
+MiB at full size) or a side past 8192 pixels: the film fails readably before the driver is asked. Frames' windows are
+refused (another realm's functions are not wrapped). Defence in depth only: native code, or a way around the wrappers,
+is not stopped by it; the watchdog is what bounds the card. It reaches a container only in an image built after it.
 
 ## TEST-ONLY: `RENDER_MODE=local-gpu-test-only`
 

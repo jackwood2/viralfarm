@@ -77,7 +77,7 @@ describe('REQ-MON-12 / 14 each paid invoice starts its billing month', () => {
     expect([...kinds].sort()).toEqual(['payment_amount_mismatch', 'payment_unexpected_invoice', 'payment_unknown_price']);
   });
 
-  it('a creator with two subscriptions: the second\'s invoice for a month already started is raised, not granted twice', async () => {
+  it('a creator with two subscriptions: the second is cancelled at Stripe on its first notice; its invoice is raised, not granted', async () => {
     const creatorId = await h.creator();
     const s = await subscribe(h, creatorId, '2027-01');
     await h.deliver('invoice.paid', s.inv.id);
@@ -85,10 +85,12 @@ describe('REQ-MON-12 / 14 each paid invoice starts its billing month', () => {
     const sub2 = h.stripe.addSubscription({ customer: s.customer, priceId: PLAN_PRICE, periodStart: at('2027-01-20'), periodEnd: at('2027-02-20') });
     const inv2 = h.stripe.addInvoice({ customer: s.customer, subscription: sub2.id, amountPaid: 1900, currency: 'usd', lines: [{ price: PLAN_PRICE, periodStart: at('2027-01-20'), periodEnd: at('2027-02-20') }] });
     expect((await h.deliver('customer.subscription.created', sub2.id)).body.outcome).toBe('alerted');
+    // Fix of docs/verification/day2-2026-12-05.md section 4 fault 1: a second subscription is cancelled at once.
+    expect(h.stripe.subscriptions.get(sub2.id)!.status).toBe('canceled');
     expect((await h.deliver('invoice.paid', inv2.id)).body.outcome).toBe('alerted');
     expect(await grantsOf(creatorId)).toEqual(['2027-01']);
     const kinds = (await alertsOf(h)).filter((a) => a.detail.creator === creatorId).map((a) => a.kind);
-    expect(kinds).toEqual(expect.arrayContaining(['payment_second_subscription', 'payment_month_already_started']));
+    expect(kinds).toEqual(expect.arrayContaining(['payment_second_subscription', 'payment_duplicate_subscription_paid']));
   });
 
   it('an invoice for a month before one already started is raised and trims nothing', async () => {

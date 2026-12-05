@@ -32,6 +32,7 @@ export class FolderContainer implements JobContainer {
   async copyIn(files: FileSet): Promise<void> {
     this.alive('copyIn');
     this.copyIns.push([...files.keys()].sort());
+    if (this.host.failCopyIn?.(this, [...files.keys()])) throw new HostError('copy-in-failed', `copying ${files.size} files into ${this.workDir} failed: Cannot open: File exists`);
     for (const [n, b] of files) {
       if (this.host.refuseInCopy?.(n, b)) throw new HostError('secret-refused', `${n} holds a credential`);
     }
@@ -125,9 +126,14 @@ export class FolderHost implements WorkerHost {
   /** A file copyIn's credential guard would refuse. */
   refuseInCopy?: (name: string, data: Buffer) => boolean;
   maxSeconds = 3600;
+  /** A copy-in this returns true for fails as lib/host's does (`copy-in-failed`), nothing written. */
+  failCopyIn?: (c: FolderContainer, names: string[]) => boolean;
+  /** start fails with this (no image, Docker down): nothing is started. */
+  failStart?: Error;
   async start(o: StartOptions): Promise<JobContainer> {
     this.starts.push(o);
     if (this.startMs) await new Promise((r) => setTimeout(r, this.startMs));
+    if (this.failStart) throw this.failStart;
     const dir = fs.mkdtempSync(path.join(this.root, 'c-'));
     const c = new FolderContainer(o.jobId, dir, { cpus: 1, memoryMb: 256, pids: 64, workDiskMb: 64, workFiles: 1000, tmpDiskMb: 64, shmMb: 64, maxSeconds: this.maxSeconds }, this);
     this.started.push(c);

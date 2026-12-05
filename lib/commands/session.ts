@@ -15,8 +15,13 @@
 //       * inside them: NOT brought back, and undone in the container (our copy put back, or the new file removed).
 //     So a command can never change the film's code, the voice, a render, or the creator's pictures on our side, and
 //     never makes a file our side stores or delivers as the video.
-//   - Charged in blocks of COMMAND_BLOCK_SECONDS from before the container starts until it is destroyed (its whole
-//     life, REQ-TECH-80), with lib/render's block clock (runInBlocks), each block before it begins.
+//   - Charged in blocks of COMMAND_BLOCK_SECONDS for its whole life (REQ-TECH-80), with lib/render's block clock
+//     (runInBlocks), each block before it begins: the container is started first (the clock's `open`) and block 1 is
+//     charged once it runs, so a container that cannot start (ViralFarm's machine) costs nothing; block 1 refused: it
+//     is removed (`release`). A block whose charge goes unanswered is bounded: the balance is read after a grace
+//     (`canCover`, when given), and the container is stopped at the latest half a block (at most 15 s) after it.
+//   - A copy-in that fails (a command made a layout folder read-only, say) or an undo that could not be done: the
+//     container is replaced by a new one with the whole project folder, once per command.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -45,8 +50,13 @@ const NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0;
 const sha256 = (b: Buffer) => crypto.createHash('sha256').update(b).digest('hex');
 const msg = (e: unknown) => String((e as Error)?.message ?? e).slice(0, 400);
 
-/** The first block was refused for lack of credits: no container was started. */
+/** The first block was refused for lack of credits: the container was removed before any command ran. */
 class CreditsRefused extends Error {}
+
+/** How long a block's charge may go unanswered before the balance is read (lib/render/blocks.ts `graceMs`). */
+const CHARGE_GRACE_MS = 100;
+/** The longest a block's charge may go unanswered while the container runs, whatever the block's length. */
+const MAX_UNPAID_MS = 15_000;
 
 interface Live {
   /** Our id for this container (its jobId at lib/host; the idempotency keys of its blocks). */
@@ -64,6 +74,12 @@ interface Live {
   copiedIn: Map<string, string>;
   idle: NodeJS.Timeout | null;
   life: NodeJS.Timeout | null;
+  /** Set when our copies could not be put back in it: replaced before the next command. */
+  broken: string | null;
+  /** A block's charge threw (a fault of ours, not a refusal). */
+  chargeFault: string | null;
+  /** The block clock stopped it for a charge it could not confirm (or a fault), not for a refusal or a stop of the turn. */
+  clockStopped: boolean;
 }
 
 export interface CommandSessionOptions {
@@ -72,6 +88,15 @@ export interface CommandSessionOptions {
   config: CommandConfig;
   /** Charges block n (1, 2, ...) of the container `containerId`, before it begins. A throw is a fault, not a refusal. */
   chargeBlock(containerId: string, n: number): Promise<BlockCharge>;
+  /**
+   * A plain read of the balance, asked when a block's charge has not answered within a grace (a lock held, a slow
+   * database): can it pay the blocks still waiting (`pending`, at `blockMicroCredits` each, those already written
+   * counted as paid)? false: the container is stopped at once and the command ends `credits`. Absent: no such read,
+   * only `maxUnpaidMs` bounds the wait. The production factory (./index.ts) reads lib/credits' balance.
+   */
+  canCover?(containerId: string, pending: number[], blockMicroCredits: number): Promise<boolean>;
+  /** The longest a block's charge may go unanswered while the container runs. Default: half a block, at most 15 s. */
+  maxUnpaidMs?: number;
   /** Prefix of the containers' names (tests use their own). Default `vf-cmd-`. */
   namePrefix?: string;
   clock?: Clock;
@@ -158,23 +183,44 @@ export class CommandSession implements TurnCommandSession {
     const asked = Number.isFinite(r.timeoutSeconds) && (r.timeoutSeconds as number) >= 1 ? Math.floor(r.timeoutSeconds as number) : cfg.timeoutSeconds;
     const limitS = Math.min(asked, cfg.timeoutSeconds);
 
-    let c: JobContainer;
-    try {
-      live = this.liveOrStart();
-      c = await live.ready;
-    } catch (e) {
-      if (e instanceof CreditsRefused) return done('credits', { message: e.message });
-      if (this.closed || r.signal.aborted) return done('stopped', { message: 'the turn has ended' });
-      return done('error', { message: `the command container could not be started (ViralFarm's fault): ${msg(e)}` });
-    }
-    const l = live;
-    this.disarmIdle(l);
-    const onAbort = () => { void l.stop(); };
+    const onAbort = () => { void live?.stop(); };
     r.signal.addEventListener('abort', onAbort, { once: true });
     try {
+      // the container, with the project folder as our side has it. A copy-in that fails (a command made film/ or
+      // renders/ read-only, say), or a container whose undo failed: replaced by a new one, once per command.
+      let c: JobContainer;
+      let l: Live;
+      let replaced = false;
+      for (;;) {
+        try {
+          live = this.liveOrStart();
+          c = await live.ready;
+        } catch (e) {
+          if (e instanceof CreditsRefused) return done('credits', { message: e.message });
+          if (this.closed || r.signal.aborted) return done('stopped', { message: 'the turn has ended' });
+          return done('error', { message: `the command container could not be started (ViralFarm's fault): ${msg(e)}` });
+        }
+        l = live;
+        this.disarmIdle(l);
+        if (l.broken && !replaced) {
+          this.log({ event: 'command.container_replaced', container: l.id, why: l.broken });
+          await l.stop();
+          replaced = true;
+          continue;
+        }
+        try {
+          await this.syncIn(l, c);
+          break;
+        } catch (e) {
+          if (!(e instanceof HostError && e.code === 'copy-in-failed') || l.refused || this.closed || r.signal.aborted) return done(...this.failure(l, r.signal, e));
+          await l.stop();
+          if (replaced) return done('error', { message: `the project's files could not be copied into the command container, nor into a new one (${msg(e)}); it was removed, and the next command starts another` });
+          this.log({ event: 'command.container_replaced', container: l.id, why: msg(e) });
+          replaced = true;
+        }
+      }
       let res: RunResult;
       try {
-        await this.syncIn(l, c);
         res = await c.run(['bash', '-c', command], { timeoutMs: limitS * 1000, maxOutputBytes: cfg.maxOutputBytes });
       } catch (e) {
         return done(...this.failure(l, r.signal, e));
@@ -191,7 +237,7 @@ export class CommandSession implements TurnCommandSession {
       return done(res.timedOut ? 'timeout' : 'exit', { exitCode: res.exitCode, ...bound(res.stdout, res.stderr, cfg.maxOutputBytes, res.outputTruncated), ...sorted });
     } finally {
       r.signal.removeEventListener('abort', onAbort);
-      if (!l.ended) this.armIdle(l);
+      if (live && !live.ended) this.armIdle(live);
     }
   }
 
@@ -200,6 +246,8 @@ export class CommandSession implements TurnCommandSession {
     if (l.refused) return ['credits', { message: `${l.refused}; the command container was stopped` }];
     if (this.closed || signal.aborted) return ['stopped', { message: 'the turn ended while the command ran; it was stopped' }];
     if (e instanceof HostError && e.code === 'secret-refused') return ['error', { message: 'the command was refused: it holds something shaped like a credential, and the command container takes none' }];
+    if (l.chargeFault) return ['error', { message: `the command container's next block could not be charged (ViralFarm's fault: ${l.chargeFault}); the container was stopped and the command did not finish` }];
+    if (l.clockStopped) return ['error', { message: 'the charge for the command container\'s next block was not confirmed in time (ViralFarm\'s side is slow); the container was stopped so as not to run unpaid, and the command did not finish. Run it again' }];
     if (e instanceof HostError && e.code === 'gone') {
       void l.stop();
       return ['error', { message: 'the command container ended (its time limit, or a fault); the next command starts a new one with the project folder' }];
@@ -229,13 +277,17 @@ export class CommandSession implements TurnCommandSession {
     const done = new Promise<void>((a) => { resolveDone = a; });
     let started = false;
     let stopping: Promise<void> | null = null;
-    const live: Live = { id, container: null, ready, outcome: null as never, stop: null as never, ended: false, refused: null, has: new Map(), copiedIn: new Map(), idle: null, life: null };
+    let blockPrice: number | null = null;
+    const live: Live = {
+      id, container: null, ready, outcome: null as never, stop: null as never, ended: false, refused: null, has: new Map(), copiedIn: new Map(),
+      idle: null, life: null, broken: null, chargeFault: null, clockStopped: false,
+    };
     live.stop = () => (stopping ??= (async () => {
       live.ended = true;
       if (this.live === live) this.live = null;
       this.clearTimers(live);
-      const c = live.container ?? (started ? await ready.catch(() => null) : null);
-      if (c) await c.destroy();
+      // a container still starting is removed by `open` itself once it is up (it sees `ended`)
+      if (live.container) await live.container.destroy();
       resolveDone();
     })());
     this.live = live;
@@ -244,33 +296,53 @@ export class CommandSession implements TurnCommandSession {
       blockMs: cfg.blockSeconds * 1000,
       clock: this.o.clock,
       signal: this.o.turn.signal,
+      // the container is started BEFORE block 1 is charged: one that cannot start (no image, Docker down: ViralFarm's
+      // machine) costs nothing, however often the agent tries
+      open: async () => {
+        if (live.ended) throw new Error('the turn has ended');
+        const c = await this.o.host.start({ jobId: id, namePrefix: this.o.namePrefix ?? 'vf-cmd-', image: cfg.image, stage: 'command' });
+        live.container = c;
+        this.log({ event: 'command.container_started', container: id, name: c.name });
+        if (live.ended) throw new Error('the turn has ended'); // stopped while it started: `release` removes it
+      },
+      // block 1 refused or not charged, or the turn stopped meanwhile: the container goes, no command having run
+      release: async () => {
+        live.ended = true;
+        if (this.live === live) this.live = null;
+        await live.container?.destroy();
+      },
       charge: async (n) => {
-        const ch = await this.o.chargeBlock(id, n);
-        if (ch.ok) this.charged += ch.microCredits;
-        else live.refused = ch.message;
+        if (n === 1 && live.ended) throw new Error('the turn has ended');
+        let ch: BlockCharge;
+        try { ch = await this.o.chargeBlock(id, n); } catch (e) { live.chargeFault ??= msg(e); throw e; }
+        if (ch.ok) { this.charged += ch.microCredits; blockPrice ??= ch.microCredits; } else live.refused ??= ch.message;
         this.log({ event: ch.ok ? 'command.block_charged' : 'command.block_refused', container: id, block: n, microCredits: ch.ok ? ch.microCredits : 0 });
         return ch;
       },
       start: () => {
         started = true;
-        // stopped (the turn closed) while block 1 was being charged: nothing is started
-        if (live.ended) { rejectReady(new Error('the turn has ended')); return { done, stop: () => live.stop() }; }
-        this.o.host.start({ jobId: id, namePrefix: this.o.namePrefix ?? 'vf-cmd-', image: cfg.image, stage: 'command' }).then((c) => {
-          live.container = c;
-          if (!live.ended) {
-            live.life = setTimeout(() => { this.log({ event: 'command.container_lifetime', container: id }); void live.stop(); }, c.limits.maxSeconds * 1000);
-            live.life.unref?.();
-          }
-          this.log({ event: 'command.container_started', container: id, name: c.name });
-          resolveReady(c);
-        }, (e) => {
-          rejectReady(e);
-          live.ended = true;
-          if (this.live === live) this.live = null;
-          resolveDone();
-        });
-        return { done, stop: () => live.stop() };
+        // stopped (the turn closed) while block 1 was being charged: the container is already going
+        if (live.ended || !live.container) { rejectReady(new Error('the turn has ended')); void live.stop(); return { done, stop: () => live.stop() }; }
+        const c = live.container;
+        live.life = setTimeout(() => { this.log({ event: 'command.container_lifetime', container: id }); void live.stop(); }, c.limits.maxSeconds * 1000);
+        live.life.unref?.();
+        resolveReady(c);
+        return {
+          done,
+          // the clock stops it for a refusal (`refused` is set first), the turn's signal, a charge it could not confirm,
+          // or a charge that threw: the last two are told to the agent as ours
+          stop: () => { if (!live.refused && !this.o.turn.signal.aborted) live.clockStopped = true; return live.stop(); },
+        };
       },
+      ...(this.o.canCover ? {
+        canCover: async (pending: number[]) => {
+          const ok = await this.o.canCover!(id, pending, blockPrice ?? Number.POSITIVE_INFINITY);
+          if (!ok) live.refused ??= `the balance does not cover the command container's next ${cfg.blockSeconds} s`;
+          return ok;
+        },
+      } : {}),
+      graceMs: CHARGE_GRACE_MS,
+      maxUnpaidMs: this.o.maxUnpaidMs ?? Math.min(MAX_UNPAID_MS, cfg.blockSeconds * 500),
     });
     void live.outcome.then((o) => {
       live.ended = true;
@@ -278,8 +350,8 @@ export class CommandSession implements TurnCommandSession {
       this.clearTimers(live);
       if (!started) {
         rejectReady(o.kind === 'credits'
-          ? new CreditsRefused(`${o.message}; no command container was started`)
-          : new Error(o.kind === 'failed' ? (o.aborted ? 'the turn was stopped' : `the first block could not be charged: ${msg(o.error)}`) : 'not started'));
+          ? new CreditsRefused(`${o.message}; the command container was removed before the command ran`)
+          : new Error(o.kind === 'failed' ? (o.aborted ? 'the turn was stopped' : live.chargeFault ? `its first block could not be charged: ${live.chargeFault}` : msg(o.error)) : 'not started'));
       }
       this.log({ event: 'command.container_ended', container: id, how: o.kind, blocks: o.blocks, microCredits: o.costMicroCredits, runningMs: Math.round(o.runningMs) });
     });
@@ -428,14 +500,21 @@ export class CommandSession implements TurnCommandSession {
           notBack.push({ path: name, why: `could not be put in the project folder: ${msg(e)}` });
         }
       }
-      // 4. Undo inside the layout: our files put back, the command's new ones removed.
-      if (restore.length) {
-        const files: FileSet = new Map(restore.map((p) => [p, readNoFollow(path.join(ws, ...p.split('/')))]));
-        await this.copyIn(l, c, files);
-      }
-      if (drop.length) {
-        await removeIn(c, drop);
-        for (const p of drop) { l.has.delete(p); l.copiedIn.delete(p); }
+      // 4. Undo inside the layout: our files put back, the command's new ones removed. If that cannot be done (the
+      //    command made the folder read-only, say), the container is replaced before the next command.
+      try {
+        if (restore.length) {
+          const files: FileSet = new Map(restore.map((p) => [p, readNoFollow(path.join(ws, ...p.split('/')))]));
+          await this.copyIn(l, c, files);
+        }
+        if (drop.length) {
+          await removeIn(c, drop);
+          for (const p of drop) { l.has.delete(p); l.copiedIn.delete(p); }
+        }
+      } catch (e) {
+        if (e instanceof HostError && e.code === 'gone') throw e;
+        l.broken = `our copies could not be put back in it: ${msg(e)}`;
+        this.log({ event: 'command.undo_failed', container: l.id, error: msg(e) });
       }
       return { broughtBack, removed, notBroughtBack: notBack };
     } finally {
@@ -530,7 +609,11 @@ export function bound(stdout: string, stderr: string, max: number, already = fal
   return { stdout: ob.subarray(0, outKeep).toString(), stderr: eb.subarray(0, errKeep).toString(), outputTruncated: true };
 }
 
-function cutBytes(s: string, max: number): string {
+/** `s` cut to at most `max` bytes of UTF-8, at a character's boundary (never inside one). */
+export function cutBytes(s: string, max: number): string {
   const b = Buffer.from(s);
-  return b.length <= max ? s : b.subarray(0, max).toString();
+  if (b.length <= max) return s;
+  let end = max;
+  while (end > 0 && (b[end] & 0xc0) === 0x80) end -= 1; // b[end] continues a character begun before it
+  return b.subarray(0, end).toString();
 }

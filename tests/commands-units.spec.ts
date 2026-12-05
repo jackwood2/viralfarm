@@ -82,14 +82,17 @@ describe('lib/commands settings', () => {
 });
 
 describe('lib/commands one session per turn', () => {
-  it('nothing starts until the first command; block 1 is charged before the container starts; the step cost is told once', async () => {
+  // Fix day 2 (docs/verification/day2-2026-12-05.md section 3, fault 1): the container now starts BEFORE block 1 is
+  // charged (lib/render's block clock `open`), so one that cannot start costs nothing. Old title: "nothing starts until
+  // the first command; block 1 is charged before the container starts; the step cost is told once".
+  it('nothing starts until the first command; the container starts, then block 1 is charged; the step cost is told once', async () => {
     const w = world();
     w.write('film/film.js', 'film');
     w.host.commands.set('true', () => ({}));
     expect(w.host.starts).toHaveLength(0);
     const a = await w.run('true');
     expect(a.ended).toBe('exit');
-    expect(w.events.slice(0, 2)).toEqual(['charge 1', 'start']);
+    expect(w.events.filter((e) => e === 'start' || e.startsWith('charge')).slice(0, 2)).toEqual(['start', 'charge 1']);
     expect(w.host.starts[0]).toMatchObject({ stage: 'command', image: 'fake', namePrefix: 'vf-cmd-' });
     expect(w.host.starts[0].gpu).toBeUndefined();
     expect(w.host.starts[0].env).toBeUndefined();
@@ -102,14 +105,18 @@ describe('lib/commands one session per turn', () => {
     expect(w.host.live()).toHaveLength(0);
   });
 
-  it('block 1 refused: no container is started and the command ends `credits`', async () => {
+  // Fix day 2: old title "block 1 refused: no container is started and the command ends `credits`" (it is now started
+  // first, and removed when block 1 is refused).
+  it('block 1 refused: the container is removed before any command ran and the command ends `credits`', async () => {
     const w = world({ balanceBlocks: 0 });
     w.host.commands.set('true', () => ({}));
     const r = await w.run('true');
     expect(r.ended).toBe('credits');
-    expect(r.message).toMatch(/does not cover.*no command container was started/);
+    expect(r.message).toMatch(/does not cover.*removed before the command ran/);
     expect(r.costMicroCredits).toBe(0);
-    expect(w.host.starts).toHaveLength(0);
+    expect(w.host.starts).toHaveLength(1);
+    expect(w.host.live()).toHaveLength(0);
+    expect(w.host.started[0].commands).toEqual([]);
     await w.session.close('test');
   });
 

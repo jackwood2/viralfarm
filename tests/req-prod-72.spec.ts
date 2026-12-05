@@ -281,7 +281,9 @@ describe.skipIf(!!skip)('REQ-PROD-72 the agent runs commands on the project\'s f
     expect(rows.length).toBeGreaterThanOrEqual(1);
     const result = JSON.parse(rows.at(-1).e).message.content[0];
     expect(result.is_error).toBe(true);
-    expect(result.content).toMatch(/^Not finished: the balance \(-?\d+\.\d\d credits\) does not cover the command container's next 2 s \(0\.20 credits\); no command container was started\./);
+    // fix day 2: the container now starts before block 1 is charged, and is removed when it is refused (was: "no
+    // command container was started")
+    expect(result.content).toMatch(/^Not finished: the balance \(-?\d+\.\d\d credits\) does not cover the command container's next 2 s \(0\.20 credits\); the command container was removed before the command ran\./);
     expect(result.content).toMatch(/This step cost 0\.00 credits\. Balance: -?\d+ credits\./);
     expect(result.content).not.toContain('should-not-run');
     expect(r).toMatchObject({ ran: true, outcome: 'out_of_credits' });

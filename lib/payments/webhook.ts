@@ -29,8 +29,10 @@ import type { Tx } from '../credits/db';
 import { readPlan, readWebhookSecret, type Env } from './config';
 import { SignatureError } from './errors';
 import { ACTIVE_STATUSES } from './plan';
+import { checkRoleName, lockCreator, withRole } from './role';
 import { verifyStripeSignature } from './signature';
 import type { StripeClient, StripeObject } from './stripe';
+import { fetchSubscription, isLive, settleDuplicates, type SubscriptionCopy } from './subscriptions';
 
 export interface WebhookDeps {
   pool: pg.Pool;
@@ -45,7 +47,8 @@ export interface WebhookDeps {
   /** Called with a short line when a request is refused or fails; never with a secret or a body. Default: nothing. */
   log?: (line: string) => void;
   /**
-   * A role to `set local role` to at the start of each transaction (e.g. 'service_role'). Supabase's session pooler
+   * A role to `set local role` to before EVERY statement the receiver runs (e.g. 'service_role'): each read before the
+   * event's transaction runs in a short transaction of its own that switches first (role.ts). Supabase's session pooler
    * ignores a `-c role=...` connection option (docs/research/supabase-first-apply-2026-12-05.md), so a server
    * connecting as another user sets the role here. Unset: the connection's own role.
    */
@@ -178,7 +181,7 @@ interface Ctx {
 
 const RETRYABLE = new Set(['40001', '40P01']);
 
-async function alreadyHandled(db: pg.Pool | Tx, eventId: string): Promise<boolean> {
+async function alreadyHandled(db: Tx, eventId: string): Promise<boolean> {
   const { rows } = await db.query(`select 1 from public.payments_events where event_id = $1`, [eventId]);
   return rows.length > 0;
 }
@@ -186,7 +189,8 @@ async function alreadyHandled(db: pg.Pool | Tx, eventId: string): Promise<boolea
 /** Handles a verified event: idempotent by event id, one transaction. Exported for servers that verify elsewhere. */
 export async function handleStripeEvent(deps: WebhookDeps, event: StripeEvent): Promise<HandleResult> {
   const env = deps.env ?? process.env;
-  if (await alreadyHandled(deps.pool, event.id)) return { outcome: 'duplicate_event', creatorId: null, alerts: [] };
+  checkRoleName(deps.dbRole);
+  if (await withRole(deps.pool, deps.dbRole, (tx) => alreadyHandled(tx, event.id))) return { outcome: 'duplicate_event', creatorId: null, alerts: [] };
 
   let apply: Apply;
   if (event.livemode) {
@@ -202,10 +206,7 @@ export async function handleStripeEvent(deps: WebhookDeps, event: StripeEvent): 
     const client = await deps.pool.connect();
     try {
       await client.query('begin isolation level read committed');
-      if (deps.dbRole) {
-        if (!/^[a-z_][a-z0-9_]{0,62}$/.test(deps.dbRole)) throw new Error('dbRole must be a plain role name');
-        await client.query(`set local role ${deps.dbRole}`);
-      }
+      if (deps.dbRole) await client.query(`set local role ${deps.dbRole}`);
       // Two deliveries of one event at once: the second waits here, then finds the first's record.
       await client.query(`select pg_advisory_xact_lock(hashtextextended($1, 7041))`, [event.id]);
       if (await alreadyHandled(client, event.id)) {
@@ -263,47 +264,32 @@ function utcMonth(epochSeconds: number): string {
   return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
 }
 
-interface SubscriptionCopy {
-  id: string;
-  customer: string;
-  status: string;
-  priceId: string | null;
-  currentPeriodEnd: Date | null;
-  cancelAtPeriodEnd: boolean;
-  canceledAt: Date | null;
-  fetchedAt: Date;
+/** A read before the event's transaction: in a transaction of its own, after the role switch. */
+function readAs<T>(deps: WebhookDeps, fn: (tx: Tx) => Promise<T>): Promise<T> {
+  return withRole(deps.pool, deps.dbRole, fn);
 }
 
-async function fetchSubscription(stripe: StripeClient, id: string | null): Promise<SubscriptionCopy | null> {
-  if (!id) return null;
-  const s = await stripe.retrieve(`/v1/subscriptions/${encodeURIComponent(id)}`);
-  if (!s) return null;
-  const item = s.items?.data?.[0];
-  const end = item?.current_period_end ?? s.current_period_end ?? null;
-  return {
-    id: s.id,
-    customer: idOf(s.customer) ?? '',
-    status: String(s.status),
-    priceId: idOf(item?.price) ?? null,
-    currentPeriodEnd: typeof end === 'number' ? new Date(end * 1000) : null,
-    cancelAtPeriodEnd: s.cancel_at_period_end === true,
-    canceledAt: typeof s.canceled_at === 'number' ? new Date(s.canceled_at * 1000) : null,
-    fetchedAt: new Date(),
-  };
-}
-
-async function creatorOfCustomer(db: pg.Pool | Tx, customer: string | null): Promise<string | null> {
+async function creatorOfCustomer(deps: WebhookDeps, customer: string | null): Promise<string | null> {
   if (!customer) return null;
-  const { rows } = await db.query(`select creator_id from public.payments_customers where stripe_customer_id = $1`, [customer]);
-  return rows.length ? (rows[0].creator_id as string) : null;
+  return readAs(deps, async (tx) => {
+    const { rows } = await tx.query(`select creator_id from public.payments_customers where stripe_customer_id = $1`, [customer]);
+    return rows.length ? (rows[0].creator_id as string) : null;
+  });
 }
 
 /**
- * Serializes the payment writes of one creator (grants, plan state) for the rest of the transaction. An advisory lock,
- * not a row lock: SELECT ... FOR UPDATE would need UPDATE rights on payments_customers, which service_role does not hold.
+ * A creator never holds two live subscriptions (subscriptions.ts): run inside the event's transaction, under the
+ * creator's lock (lockCreator, an advisory lock: SELECT ... FOR UPDATE would need UPDATE rights on payments_customers,
+ * which service_role does not hold). Every live subscription but one is cancelled at Stripe now; the cancelled copies
+ * are stored and the cancellation raised. Returns the ids cancelled.
  */
-async function lockCreator(tx: Tx, creatorId: string): Promise<void> {
-  await tx.query(`select pg_advisory_xact_lock(hashtextextended($1, 7042))`, [`payments_creator:${creatorId}`]);
+async function settleCustomer(tx: Tx, ctx: Ctx, stripe: StripeClient, creatorId: string, customer: string): Promise<Set<string>> {
+  const r = await settleDuplicates(stripe, customer);
+  for (const c of r.cancelled) await storeSubscription(tx, creatorId, c);
+  if (r.cancelled.length) {
+    await ctx.alert('payment_second_subscription', { creator: creatorId, keeper: r.keeper, cancelled: r.cancelled.map((c) => c.id) });
+  }
+  return new Set(r.cancelled.map((c) => c.id));
 }
 
 /** Stores the copy unless a later-fetched copy is stored already; then sets creators.has_active_plan from all of them. */
@@ -386,7 +372,7 @@ async function prepareInvoicePaid(deps: WebhookDeps, invoiceId: string, env: Env
   const inv = await deps.stripe.retrieve(`/v1/invoices/${encodeURIComponent(invoiceId)}`);
   if (!inv) return alertOnly('payment_unknown_object', null, { invoice: invoiceId });
   const customer = idOf(inv.customer);
-  const creatorId = await creatorOfCustomer(deps.pool, customer);
+  const creatorId = await creatorOfCustomer(deps, customer);
   if (!creatorId) return alertOnly('payment_unknown_customer', null, { invoice: inv.id, customer });
   if (inv.status !== 'paid') return alertOnly('payment_invoice_not_paid', creatorId, { invoice: inv.id, status: inv.status });
   const subscriptionId = invoiceSubscription(inv);
@@ -415,6 +401,13 @@ async function prepareInvoicePaid(deps: WebhookDeps, invoiceId: string, env: Env
     await lockCreator(tx, creatorId);
     if (sub && sub.customer === customer) await storeSubscription(tx, creatorId, sub);
     const detail = { invoice: inv.id, subscription: subscriptionId, billingMonth };
+    const cancelledNow = await settleCustomer(tx, ctx, deps.stripe, creatorId, customer as string);
+    // The paid invoice of a second subscription (cancelled now, or earlier by us): nothing granted; the creator was
+    // charged, so it is raised for a refund by hand (DECISIONS-PENDING 92: no automatic refund for the pilot).
+    if (cancelledNow.has(subscriptionId) || (sub?.id === subscriptionId && sub.cancelledAsDuplicate)) {
+      await ctx.alert('payment_duplicate_subscription_paid', { creator: creatorId, ...detail, paid: inv.amount_paid, currency: inv.currency });
+      return { outcome: 'alerted', creatorId, detail: { ...detail, reason: 'payment_duplicate_subscription_paid' } };
+    }
     const done = await grantOf(tx, inv.id);
     if (done) return { outcome: 'duplicate_payment', creatorId, detail: { ...detail, creditEntryId: done.creditEntryId } };
     const others = await otherActiveSubscriptions(tx, creatorId, subscriptionId);
@@ -456,7 +449,7 @@ async function prepareInvoiceFailed(deps: WebhookDeps, invoiceId: string): Promi
   const inv = await deps.stripe.retrieve(`/v1/invoices/${encodeURIComponent(invoiceId)}`);
   if (!inv) return alertOnly('payment_unknown_object', null, { invoice: invoiceId });
   const customer = idOf(inv.customer);
-  const creatorId = await creatorOfCustomer(deps.pool, customer);
+  const creatorId = await creatorOfCustomer(deps, customer);
   if (!creatorId) return alertOnly('payment_unknown_customer', null, { invoice: inv.id, customer });
   const sub = await fetchSubscription(deps.stripe, invoiceSubscription(inv));
   const kind = inv.billing_reason === 'subscription_create' ? 'payment_first_payment_failed' : 'payment_renewal_failed';
@@ -479,8 +472,8 @@ interface CheckoutRecord {
   hadPaidPlan: boolean;
 }
 
-async function checkoutRecord(db: pg.Pool, sessionId: string): Promise<CheckoutRecord | null> {
-  const { rows } = await db.query(`select * from public.payments_checkouts where stripe_session_id = $1`, [sessionId]);
+async function checkoutRecord(deps: WebhookDeps, sessionId: string): Promise<CheckoutRecord | null> {
+  const { rows } = await readAs(deps, (tx) => tx.query(`select * from public.payments_checkouts where stripe_session_id = $1`, [sessionId]));
   if (!rows.length) return null;
   const r = rows[0];
   return {
@@ -492,8 +485,8 @@ async function checkoutRecord(db: pg.Pool, sessionId: string): Promise<CheckoutR
 async function prepareCheckoutCompleted(deps: WebhookDeps, sessionId: string): Promise<Apply> {
   const s = await deps.stripe.retrieve(`/v1/checkout/sessions/${encodeURIComponent(sessionId)}`, { expand: ['line_items'] });
   if (!s) return alertOnly('payment_unknown_object', null, { session: sessionId });
-  const rec = await checkoutRecord(deps.pool, s.id);
-  if (!rec) return alertOnly('payment_unknown_checkout', await creatorOfCustomer(deps.pool, idOf(s.customer)), { session: s.id });
+  const rec = await checkoutRecord(deps, s.id);
+  if (!rec) return alertOnly('payment_unknown_checkout', await creatorOfCustomer(deps, idOf(s.customer)), { session: s.id });
   if (idOf(s.customer) !== rec.customer || s.client_reference_id !== rec.creatorId) {
     return alertOnly('payment_checkout_mismatch', rec.creatorId, { session: s.id, why: 'customer or reference differs from the page we opened' });
   }
@@ -501,10 +494,12 @@ async function prepareCheckoutCompleted(deps: WebhookDeps, sessionId: string): P
     if (s.mode !== 'subscription') return alertOnly('payment_checkout_mismatch', rec.creatorId, { session: s.id, why: `mode ${String(s.mode)}` });
     // The plan's credits come with its paid invoice (invoice.paid); here only the subscription's state is recorded.
     const sub = await fetchSubscription(deps.stripe, idOf(s.subscription));
-    return async (tx) => {
+    return async (tx, ctx) => {
       await lockCreator(tx, rec.creatorId);
       if (sub && sub.customer === rec.customer) await storeSubscription(tx, rec.creatorId, sub);
-      return { outcome: 'recorded', creatorId: rec.creatorId, detail: { session: s.id, subscription: sub?.id ?? null, status: sub?.status ?? null } };
+      await settleCustomer(tx, ctx, deps.stripe, rec.creatorId, rec.customer);
+      const detail = { session: s.id, subscription: sub?.id ?? null, status: sub?.status ?? null };
+      return { outcome: ctx.alerts.length ? 'alerted' : 'recorded', creatorId: rec.creatorId, detail };
     };
   }
   // A pack.
@@ -552,18 +547,19 @@ async function prepareCheckoutCompleted(deps: WebhookDeps, sessionId: string): P
 }
 
 async function prepareCheckoutFailed(deps: WebhookDeps, sessionId: string): Promise<Apply> {
-  const rec = await checkoutRecord(deps.pool, sessionId);
+  const rec = await checkoutRecord(deps, sessionId);
   return alertOnly('payment_async_failed', rec?.creatorId ?? null, { session: sessionId });
 }
 
 async function prepareSubscription(deps: WebhookDeps, subscriptionId: string, type: string): Promise<Apply> {
   const sub = await fetchSubscription(deps.stripe, subscriptionId);
   if (!sub) return alertOnly('payment_unknown_object', null, { subscription: subscriptionId });
-  const creatorId = await creatorOfCustomer(deps.pool, sub.customer);
+  const creatorId = await creatorOfCustomer(deps, sub.customer);
   if (!creatorId) return alertOnly('payment_unknown_customer', null, { subscription: sub.id, customer: sub.customer });
   return async (tx, ctx) => {
     await lockCreator(tx, creatorId);
     await storeSubscription(tx, creatorId, sub);
+    if (isLive(sub.status)) await settleCustomer(tx, ctx, deps.stripe, creatorId, sub.customer);
     const detail = { subscription: sub.id, status: sub.status };
     if (type === 'customer.subscription.deleted' || sub.status === 'canceled') {
       await ctx.alert('payment_subscription_cancelled', { creator: creatorId, ...detail });
@@ -575,9 +571,9 @@ async function prepareSubscription(deps: WebhookDeps, subscriptionId: string, ty
   };
 }
 
-async function grantForPayment(db: pg.Pool, paymentId: string | null): Promise<{ kind: string; creatorId: string; creditEntryId: number } | null> {
+async function grantForPayment(deps: WebhookDeps, paymentId: string | null): Promise<{ kind: string; creatorId: string; creditEntryId: number } | null> {
   if (!paymentId) return null;
-  const { rows } = await db.query(`select kind, creator_id, credit_entry_id from public.payments_grants where source_id = $1`, [paymentId]);
+  const { rows } = await readAs(deps, (tx) => tx.query(`select kind, creator_id, credit_entry_id from public.payments_grants where source_id = $1`, [paymentId]));
   return rows.length ? { kind: rows[0].kind, creatorId: rows[0].creator_id, creditEntryId: Number(rows[0].credit_entry_id) } : null;
 }
 
@@ -585,8 +581,8 @@ async function prepareRefund(deps: WebhookDeps, chargeId: string): Promise<Apply
   const ch = await deps.stripe.retrieve(`/v1/charges/${encodeURIComponent(chargeId)}`);
   if (!ch) return alertOnly('payment_unknown_object', null, { charge: chargeId });
   const paymentId = idOf(ch.payment_intent);
-  const creatorId = await creatorOfCustomer(deps.pool, idOf(ch.customer));
-  const grant = await grantForPayment(deps.pool, paymentId);
+  const creatorId = await creatorOfCustomer(deps, idOf(ch.customer));
+  const grant = await grantForPayment(deps, paymentId);
   // Credits already granted are NOT taken back: the owner decides (raised with what was granted, if we know it).
   return alertOnly('payment_refunded', creatorId ?? grant?.creatorId ?? null, {
     charge: ch.id, payment: paymentId, amountRefunded: ch.amount_refunded ?? null, currency: ch.currency ?? null,
@@ -600,8 +596,8 @@ async function prepareDispute(deps: WebhookDeps, disputeId: string): Promise<App
   const chargeId = idOf(d.charge);
   const ch = chargeId ? await deps.stripe.retrieve(`/v1/charges/${encodeURIComponent(chargeId)}`) : null;
   const paymentId = idOf(d.payment_intent) ?? idOf(ch?.payment_intent);
-  const creatorId = await creatorOfCustomer(deps.pool, idOf(ch?.customer));
-  const grant = await grantForPayment(deps.pool, paymentId);
+  const creatorId = await creatorOfCustomer(deps, idOf(ch?.customer));
+  const grant = await grantForPayment(deps, paymentId);
   return alertOnly('payment_disputed', creatorId ?? grant?.creatorId ?? null, {
     dispute: d.id, charge: chargeId, payment: paymentId, amount: d.amount ?? null, currency: d.currency ?? null, reason: d.reason ?? null,
     grantedPack: grant ? { creditEntryId: grant.creditEntryId } : null,

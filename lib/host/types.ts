@@ -152,6 +152,12 @@ export interface JobContainer {
   destroy(): Promise<void>;
   /** What the host did to the container on its own (the graphics card's watchdog), for the caller's messages. */
   readonly notes?: readonly string[];
+  /**
+   * True when the host (the graphics card's watchdog) ended or killed the container's work for a cause not provable
+   * against the job: another process held the card, the host's memory ran low, the card or its processes could not be
+   * read. The caller does not charge its customer for that work (lib/render returns what the render paid).
+   */
+  readonly hostCaused?: boolean;
 }
 
 export interface WorkerHost {

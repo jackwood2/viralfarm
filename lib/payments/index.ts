@@ -1,6 +1,6 @@
 // Payments through Stripe, test mode only for now (DECISIONS-PENDING 92). See README.md here and
 // supabase/migrations/20261205020000_payments.sql.
-export { PaymentsError, SignatureError, type PaymentsErrorCode } from './errors';
+export { PaymentsError, PlanNeedsPaymentError, SignatureError, type PaymentsErrorCode } from './errors';
 export {
   readSecretKey, readWebhookSecret, readPlan, readPacks, readAddresses, assertTestKey,
   type Env, type PlanSetting, type PackSetting, type PageAddresses,
@@ -9,4 +9,5 @@ export { StripeClient, StripeApiError, STRIPE_API_VERSION, formEncode, type Stri
 export { verifyStripeSignature, signStripePayload, DEFAULT_TOLERANCE_SECONDS, type VerifyOptions } from './signature';
 export { ensureCustomer, customerOf, startPlanCheckout, startPackCheckout, startPortal, type PaymentsDeps, type HostedPage } from './checkout';
 export { createStripeWebhookHandler, handleStripeEvent, parseEvent, type WebhookDeps, type StripeEvent, type HandleResult, type Outcome } from './webhook';
-export { planFor, hasActivePlan, ACTIVE_STATUSES, type CreatorPlan } from './plan';
+export { planFor, hasActivePlan, ACTIVE_STATUSES, LIVE_STATUSES, NEEDS_PAYMENT_STATUSES, type CreatorPlan, type ReadOptions } from './plan';
+export { DUPLICATE_MARKER } from './subscriptions';

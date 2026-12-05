@@ -82,6 +82,15 @@ export async function serve(root = repoRoot, prefixes = null, onOutside = null) 
 }
 
 /** Playwright launch options for a mode ('chrome' or 'swiftshader'; default from ENGINE_BROWSER). */
+/** ENGINE_GPU_MAX_MB, or the default; a value that is not a whole number from 16 throws. */
+export function gpuMaxMb(env = process.env) {
+  const raw = (env.ENGINE_GPU_MAX_MB ?? '').trim();
+  if (raw === '') return GPU_MAX_MB_DEFAULT;
+  const n = Number(raw);
+  if (!/^\d+$/.test(raw) || n < 16 || n > 1_000_000) throw new Error(`ENGINE_GPU_MAX_MB must be a whole number of MiB from 16, not "${raw}"`);
+  return n;
+}
+
 export function launchOptions(mode = process.env.ENGINE_BROWSER || 'chrome') {
   if (mode === 'swiftshader') {
     return { headless: true, args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist', '--no-sandbox'] };
@@ -134,6 +143,96 @@ const PAGE_GUARD = `(() => {
   }
   try { Object.defineProperty(Document.prototype, 'cookie', { get() { return ''; }, set() {}, configurable: false }); } catch (e) {}
 })();`;
+
+/**
+ * The most graphics memory one film page may ask for, in MiB (ENGINE_GPU_MAX_MB; a PLACEHOLDER sized for one 6 GB card,
+ * not a decision), and the largest side of a texture, a renderbuffer or a canvas.
+ */
+export const GPU_MAX_MB_DEFAULT = 1024;
+export const GPU_MAX_SIDE = 8192;
+
+/**
+ * The page-start script that bounds what a film's WebGL may allocate (fault 1 of docs/verification/day2-2026-12-05.md
+ * section 2.2: a film that asks the card for more than it holds makes the NVIDIA driver take the HOST's memory,
+ * outside the container's limit; lib/host's watchdog acts only after that has begun). Before any film code runs, every
+ * WebGL call that allocates (texImage2D/3D, texStorage2D/3D, bufferData, renderbufferStorage, a context's drawing
+ * buffer) is counted, conservatively, per page; one that would take the page past `maxMb`, or a side past GPU_MAX_SIDE,
+ * throws instead of reaching the driver ("[engine] ... more graphics memory than a film may use"), and the render fails
+ * readably. Deleting a texture, buffer or renderbuffer gives its share back. Frames are refused access to the realm of
+ * an iframe (contentWindow, contentDocument), where unwrapped functions could be found.
+ * Defence in depth, not a bound: native code, or a way around these wrappers not thought of here, is not stopped by it;
+ * the watchdog is still what bounds the card.
+ */
+export function gpuGuard(maxMb = GPU_MAX_MB_DEFAULT) {
+  const budget = Math.max(1, Math.floor(maxMb)) * 1048576;
+  return `(() => {
+  const BUDGET = ${budget}, SIDE = ${GPU_MAX_SIDE};
+  let used = 0;
+  const held = new WeakMap();
+  const fail = (what) => { throw new RangeError('[engine] the film asked for ' + what + ': more graphics memory than a film may use (' + (BUDGET / 1048576) + ' MiB in one page, ' + SIDE + ' pixels a side)'); };
+  const side = (what, ...v) => { for (const x of v) if (!(Number(x) >= 0 && Number(x) <= SIDE)) fail(what + ' of ' + v.join(' x ')); };
+  const take = (obj, slot, bytes, what) => {
+    if (!obj) obj = {};
+    let m = held.get(obj); if (!m) { m = new Map(); held.set(obj, m); }
+    const old = m.get(slot) || 0;
+    if (used - old + bytes > BUDGET) fail(what + ' (' + Math.ceil(bytes / 1048576) + ' MiB more, ' + Math.ceil(used / 1048576) + ' MiB held)');
+    used += bytes - old; m.set(slot, bytes);
+  };
+  const drop = (obj) => { const m = obj && held.get(obj); if (m) { for (const b of m.values()) used -= b; held.delete(obj); } };
+  try { Object.defineProperty(self, '__vfGpuHeldMb', { value: () => Math.ceil(used / 1048576), writable: false, configurable: false }); } catch (e) {}
+  const SIZED = { 0x8058: 4, 0x8051: 4, 0x8C43: 4, 0x8C41: 4, 0x881A: 8, 0x881B: 8, 0x8814: 16, 0x8815: 16, 0x8229: 1, 0x822B: 2, 0x822D: 2, 0x822F: 4, 0x822E: 4, 0x8230: 8, 0x81A5: 2, 0x81A6: 4, 0x8CAC: 4, 0x88F0: 4, 0x8CAD: 8, 0x8D48: 1, 0x8D62: 2, 0x8056: 2, 0x8057: 2 };
+  const bpp = (internal, type) => SIZED[internal] || (type === 0x1406 ? 16 : type === 0x8D61 || type === 0x140B ? 8 : internal === 0x1908 || internal === 0x1907 || internal === 0x1909 || internal === 0x190A || internal === 0x1906 ? 4 : 16);
+  const TEX_BINDING = (t) => (t === 0x0DE1 ? 0x8069 : t >= 0x8515 && t <= 0x851A ? 0x8514 : t === 0x8513 ? 0x8514 : t === 0x806F ? 0x806A : t === 0x8C1A ? 0x8C1D : 0);
+  const BUF_BINDING = { 0x8892: 0x8894, 0x8893: 0x8895, 0x88EB: 0x88ED, 0x88EC: 0x88EF, 0x8F36: 0x8F36, 0x8F37: 0x8F37, 0x8C8E: 0x8C8F, 0x8A11: 0x8A28 };
+  const bound = (gl, b) => { try { return b ? gl.getParameter(b) : null; } catch (e) { return null; } };
+  const mips = (levels, w, h, d) => { let s = 0, x = w, y = h, z = d; for (let i = 0; i < Math.max(1, levels); i++) { s += x * y * z; x = Math.max(1, x >> 1); y = Math.max(1, y >> 1); z = Math.max(1, z >> 1); } return s; };
+  const wrap = (P, name, fn) => { const orig = P[name]; if (typeof orig !== 'function') return; try { Object.defineProperty(P, name, { value: function (...a) { fn.call(this, a); return orig.apply(this, a); }, writable: false, configurable: false }); } catch (e) {} };
+  for (const C of [self.WebGLRenderingContext, self.WebGL2RenderingContext]) {
+    if (!C) continue;
+    const P = C.prototype;
+    wrap(P, 'texImage2D', function (a) {
+      let w, h, internal = a[2], type;
+      if (a.length >= 8) { w = a[3]; h = a[4]; type = a[7]; } else { const src = a[5] || {}; w = src.width || src.videoWidth || src.displayWidth || 0; h = src.height || src.videoHeight || src.displayHeight || 0; type = a[4]; }
+      side('a texture', w, h);
+      const tex = bound(this, TEX_BINDING(a[0]));
+      take(tex, a[0] + ':' + a[1], w * h * bpp(internal, type), 'a texture of ' + w + ' x ' + h);
+    });
+    wrap(P, 'texStorage2D', function (a) { side('a texture', a[3], a[4]); take(bound(this, TEX_BINDING(a[0])), 'storage', mips(a[1], a[3], a[4], 1) * bpp(a[2]) * (a[0] === 0x8513 ? 6 : 1), 'a texture of ' + a[3] + ' x ' + a[4]); });
+    wrap(P, 'texImage3D', function (a) { side('a texture', a[3], a[4], a[5]); take(bound(this, TEX_BINDING(a[0])), a[0] + ':' + a[1], a[3] * a[4] * a[5] * bpp(a[2], a[8]), 'a texture of ' + a[3] + ' x ' + a[4] + ' x ' + a[5]); });
+    wrap(P, 'texStorage3D', function (a) { side('a texture', a[3], a[4], a[5]); take(bound(this, TEX_BINDING(a[0])), 'storage', mips(a[1], a[3], a[4], a[0] === 0x8C1A ? 1 : a[5]) * (a[0] === 0x8C1A ? a[5] : 1) * bpp(a[2]), 'a texture of ' + a[3] + ' x ' + a[4] + ' x ' + a[5]); });
+    wrap(P, 'bufferData', function (a) { const n = typeof a[1] === 'number' ? a[1] : (a[1] && a[1].byteLength) || 0; take(bound(this, BUF_BINDING[a[0]]), 'data', n, 'a buffer of ' + n + ' bytes'); });
+    wrap(P, 'renderbufferStorage', function (a) { side('a renderbuffer', a[2], a[3]); take(bound(this, 0x8CA7), 'storage', a[2] * a[3] * bpp(a[1]), 'a renderbuffer of ' + a[2] + ' x ' + a[3]); });
+    wrap(P, 'renderbufferStorageMultisample', function (a) { side('a renderbuffer', a[3], a[4]); take(bound(this, 0x8CA7), 'storage', a[3] * a[4] * bpp(a[2]) * Math.max(1, a[1]), 'a renderbuffer of ' + a[3] + ' x ' + a[4]); });
+    for (const n of ['deleteTexture', 'deleteBuffer', 'deleteRenderbuffer']) wrap(P, n, function (a) { drop(a[0]); });
+  }
+  // a canvas's own drawing buffer (colour, depth and stencil, antialiasing): counted when a WebGL context is made and
+  // when the canvas is resized; its sides bounded
+  const BUF_BPP = 16;
+  for (const C of [self.HTMLCanvasElement, self.OffscreenCanvas]) {
+    if (!C) continue;
+    const P = C.prototype;
+    for (const dim of ['width', 'height']) {
+      const d = Object.getOwnPropertyDescriptor(P, dim);
+      if (!d || !d.set) continue;
+      try {
+        Object.defineProperty(P, dim, { get: d.get, set(v) { side('a canvas', v); d.set.call(this, v); if (held.has(this)) take(this, 'drawing', this.width * this.height * BUF_BPP, 'a canvas of ' + this.width + ' x ' + this.height); }, configurable: false });
+      } catch (e) {}
+    }
+    wrap(P, 'getContext', function (a) { if (/webgl/.test(String(a[0]))) { side('a canvas', this.width, this.height); take(this, 'drawing', this.width * this.height * BUF_BPP, 'a canvas of ' + this.width + ' x ' + this.height); } });
+  }
+  if (self.OffscreenCanvas) {
+    const O = self.OffscreenCanvas;
+    try { Object.defineProperty(self, 'OffscreenCanvas', { value: new Proxy(O, { construct(t, a) { side('a canvas', a[0], a[1]); return new t(...a); } }), writable: false, configurable: false }); } catch (e) {}
+  }
+  // another realm's functions are not wrapped: a film gets no frame's window
+  for (const C of [self.HTMLIFrameElement, self.HTMLFrameElement, self.HTMLObjectElement, self.HTMLEmbedElement]) {
+    if (!C) continue;
+    for (const n of ['contentWindow', 'contentDocument', 'getSVGDocument']) {
+      try { if (n in C.prototype) Object.defineProperty(C.prototype, n, { get() { throw new DOMException('frames are not available to a film', 'SecurityError'); }, configurable: false }); } catch (e) {}
+    }
+  }
+})();`;
+}
 
 /**
  * What the BROWSER process says it draws with (the DevTools protocol's SystemInfo.getInfo): the GL renderer string
@@ -232,6 +331,7 @@ export async function openPage({ film = '/engine/films/sample/film.js', root = r
       await ctx.routeWebSocket(() => true, (ws) => { outside(ws.url()); ws.close({ code: 1008, reason: 'refused by the render fence' }); });
       await ctx.exposeBinding('__vfRefuse', (_src, what) => outside(`${what} (refused in the page)`));
       await ctx.addInitScript(PAGE_GUARD);
+      await ctx.addInitScript(gpuGuard(gpuMaxMb()));
     }
     const page = await ctx.newPage();
     page.on('request', (req) => requests.push(req.url()));
