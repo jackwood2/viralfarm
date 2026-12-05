@@ -60,7 +60,9 @@ session; anyone may add a line. Last updated 2026-12-05.
   (Yesh, 2026-12-05).
 - `clipwell.art` has no record for RECEIVING mail yet (checked 2026-12-05), so nothing sent to an
   address on it arrives.
-- `support@clipwell.art` forwarded to Yesh's inbox, then set as the business email in Stripe in
+- POSTPONED (decision 131: support messages live in the app instead). When wanted: ImprovMX's free
+  plan and three records in Netlify's DNS (`docs/evidence/email-receiving.md`).
+  `support@clipwell.art` forwarded to Yesh's inbox, then set as the business email in Stripe in
   place of the personal address, and shown again on the Stripe profile.
 - Raise Supabase's emails-per-hour limit (Authentication, Rate Limits) after custom sending is on.
 - The wording of the confirmation and reset emails: short, the product's name, nothing that
@@ -79,7 +81,7 @@ session; anyone may add a line. Last updated 2026-12-05.
 - The alert for a slow model provider never fires as built (the rule, not the threshold).
 - Counting what each creator stores and downloads is done; charging for it is not (`REQ-TECH-80`,
   decision 88; how it enters the price is open).
-- A "report a problem" form for customers (proposed to Yesh; unanswered).
+- Support messages inside the app, read on the team's page (`REQ-PROD-83`, decision 131).
 - Keeping a message sent while the agent works, for when it next stops (decision 96: later).
 - A scheduled job that removes the content of projects marked deleted (decisions 97, 101).
 - The one-hour prompt cache or a keep-alive during long renders (a setting exists, off; decide
