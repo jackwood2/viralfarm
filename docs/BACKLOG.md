@@ -53,7 +53,10 @@ session; anyone may add a line. Last updated 2026-12-05.
   for the public address (decision 129).
 - Terms of service, privacy and refund pages, and the contact details a UK business must show on
   its site (to be confirmed with an adviser).
-- Who receives alerts and where; who may open the team's page (`TEAM_MEMBERS`).
+- DECIDED (138): the team account `clipwell82@gmail.com` opens the team's page and receives
+  alerts. To do: `TEAM_MEMBERS` set on Vercel; the account signed up on the live site; **alerts
+  delivered by email** (today they go only to a web address meant for a chat channel: build a
+  small sender through Resend, with a requirement row first).
 - An outside monitor on `/api/health` and `/api/health/system`.
 - Backups of stored files (Supabase's daily backups cover the database, not the files), and one
   test restore.
