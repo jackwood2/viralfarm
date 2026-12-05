@@ -77,6 +77,48 @@ export interface SessionRecordStore { // backs the SDK's SessionStore; lib/proje
   load(projectId: string, sessionId: string): Promise<unknown[] | null>;
 }
 
+/**
+ * REQ-PROD-72 / REQ-TECH-79: how one command the agent ran in the turn's command container ended.
+ *   exit     the command ended by itself (exitCode is its own);
+ *   timeout  it passed its time limit: every process it started was killed;
+ *   credits  the creator's credits did not cover the container's next block: the container was destroyed (or not started);
+ *   stopped  the turn ended or was stopped while it ran;
+ *   error    ours: the container could not be started, reached or copied from.
+ */
+export type CommandEnding = 'exit' | 'timeout' | 'credits' | 'stopped' | 'error';
+
+/** What run_command reports back for one command. */
+export interface CommandRun {
+  ended: CommandEnding;
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  /** stdout or stderr was cut at the output limit. */
+  outputTruncated: boolean;
+  durationMs: number;
+  /**
+   * Charged for the container's time since the previous command's reply (the blocks that began meanwhile, the first
+   * included when this command started the container), in millionths of a credit.
+   */
+  costMicroCredits: number;
+  /** Files the command made or changed that are now in the project folder (relative paths). */
+  broughtBack: string[];
+  /** Files it removed that are removed from the project folder too. */
+  removed: string[];
+  /** Changes it made that are NOT in the project folder (and were undone in the container), and why. */
+  notBroughtBack: { path: string; why: string }[];
+  /** Why, in words, for `credits`, `stopped` and `error`. */
+  message?: string;
+}
+
+/** The turn's command container, as the agent's tool uses it. Absent from a turn: the tool is not offered. */
+export interface TurnCommands {
+  /** The most seconds one command may run (COMMAND_TIMEOUT_SECONDS). */
+  readonly maxSeconds: number;
+  /** Runs `command` with bash in the project folder (started on first use). Never throws for the command's own failure. */
+  run(r: { command: string; timeoutSeconds?: number; signal: AbortSignal }): Promise<CommandRun>;
+}
+
 export interface RunTurnInput {
   projectId: string; creatorId: string; turnId: string;
   /** null on the project's first turn, and for a new conversation after one that could not be resumed. */
@@ -101,6 +143,11 @@ export interface RunTurnInput {
    * rendering again. Relative to the workspace; null or absent when there is none.
    */
   restoredFinal?: string | null;
+  /**
+   * REQ-PROD-72: the turn's command container (lib/commands), when commands are switched on; the runner then offers
+   * run_command. Owned by the control plane, which destroys it when the turn ends in any way.
+   */
+  commands?: TurnCommands | null;
 }
 
 export interface TurnHooks {
@@ -152,3 +199,45 @@ export type ProjectStatus =
 
 /** The input a creator sends, as the public API takes it: the contract's input. */
 export type SendInput = CreatorInput;
+
+/** REQ-TECH-79: the record of one command (what was run, bounded; how long; how it ended). */
+export interface CommandRecord {
+  /** The turn's command container this ran in (an id the session made; a new one after an idle stop). */
+  container: string;
+  /** 1, 2, ... within the turn. */
+  seq: number;
+  /** What was run, cut to COMMAND_RECORD_MAX_BYTES. */
+  command: string;
+  startedAt: Date;
+  durationMs: number;
+  ended: CommandEnding;
+  exitCode: number | null;
+  /** Bytes of stdout and stderr the agent was given. */
+  outputBytes: number;
+  outputTruncated: boolean;
+}
+
+/** One turn's command session: TurnCommands and the control plane's handle to end it. */
+export interface TurnCommandSession extends TurnCommands {
+  /** Destroys the container (if any) and stops its block clock. Safe to call more than once; never throws. */
+  close(reason: string): Promise<void>;
+}
+
+/** What the worker gives a command session for a turn (ProjectWorkerOptions.commands). */
+export interface CommandTurn {
+  projectId: string;
+  creatorId: string;
+  turnId: string;
+  /** The turn's workspace (absolute). */
+  workspaceDir: string;
+  /** A folder of the turn's own for copies on their way out (absolute; deleted with the turn). */
+  scratchDir: string;
+  /** Aborted when the turn is stopped or the worker loses its lease: the container is destroyed at once. */
+  signal: AbortSignal;
+  /** Records a command (REQ-TECH-79). A failure is logged, never the command's. */
+  record(r: CommandRecord): Promise<void>;
+  /** The worker's log (container started, blocks, destroyed). */
+  log?(entry: Record<string, unknown>): void;
+}
+
+export type CommandSessionFactory = (t: CommandTurn) => TurnCommandSession;

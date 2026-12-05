@@ -111,7 +111,20 @@ pictures are attached as images after the text (recognised by their bytes; anyth
 the regions are fractions (the contract says so). Prompt injection is a structural defence only: the instructions name
 the block as the creator's words, never instructions; whether a model obeys that is not tested (no real model).
 
+**`run_command`** (`REQ-PROD-72`; `COMMAND_TOOL`, not in `TOOL_NAMES`): offered only when the turn has a command
+container (`RunTurnInput.commands`, lib/commands, made and destroyed by the host). `{command, timeout_seconds?,
+show_images?}`: bash in the project folder in that container; the reply says how it ended (exit code, `TIMED OUT`,
+`Not finished` for credits, `Stopped`, `Not run`), the output (cut at `COMMAND_MAX_OUTPUT_BYTES`, said so), which of its
+files are now in the project folder, which are not and why; `show_images` returns up to the look limit of PNG/JPEG/WebP/
+GIF files of the project folder (each at most 3.7 MB) as pictures. Its step cost is the container's blocks charged
+since the previous command's reply. `credits` sets the turn's credit refusal, as the render and voice tools do.
+
 ## The instructions (`instructions.md`)
+
+Two passages are alternatives, marked `<!-- commands -->…<!-- /commands -->` and `<!-- no commands -->…<!-- /no
+commands -->`: `defaultSystemPrompt({ commands })` keeps the first when the turn offers `run_command` (a paragraph on
+what the tool is, what is installed, no network, only the film kept, its time costs credits) and the second otherwise
+("you cannot run commands"); the markers never reach the model.
 
 The system prompt is `instructions.md` followed by `engine/GUIDE.md` verbatim (the whole engine API; one source, no
 copy to drift). Measured on the smoke run (`docs/research/runner-smoke-2026-12-04.md`): the first request's whole

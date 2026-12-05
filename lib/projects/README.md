@@ -185,6 +185,14 @@ so). A recorded video the worker moved meanwhile is left where it is.
 - `WORKSPACE` adds `renders/`.
 - `RunTurnInput.restoredFinal`: an undelivered final restored at `renders/final.mp4` (above).
 - `TurnHooks.checkWrite(path, bytes)`: the film-file rule with the project's limits; `null` or why not.
+- `RunTurnInput.commands` (`REQ-PROD-72`, `REQ-TECH-79`): the turn's command container (`TurnCommands`, lib/commands),
+  when `ProjectWorkerOptions.commands` (a `CommandSessionFactory`) is given; absent by default. The worker makes the
+  session after the workspace is prepared (the container itself starts at the agent's first command), hands it the
+  turn's abort signal (a lost lease destroys the container at once), closes it as soon as the runner returns (before
+  the turn's cost is summed) and again in its clean-up, whatever happened. Each command is recorded in
+  `project_commands` (what was run, cut to 4096 bytes; when; how long; how it ended; output size), written under the
+  claim's fence. A command never writes `film/`, `voice/`, `renders/`, `references/` or `frames/` on our side
+  (lib/commands undoes it), so what a save keeps and the video delivered are unchanged by it.
 
 ## Not built / not checked
 

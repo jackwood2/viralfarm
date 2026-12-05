@@ -58,10 +58,20 @@ export interface SdkRunnerOptions {
 
 const here = (): string => (typeof __dirname === 'string' ? __dirname : path.dirname(fileURLToPath(import.meta.url)));
 
-/** ./instructions.md, then the engine's guide (the whole engine API the agent may use). */
-export function defaultSystemPrompt(): string {
+/**
+ * ./instructions.md, then the engine's guide (the whole engine API the agent may use). instructions.md holds two
+ * alternative passages, `<!-- commands -->...<!-- /commands -->` and `<!-- no commands -->...<!-- /no commands -->`:
+ * the first is kept when the turn offers run_command (REQ-PROD-72), the second otherwise; the markers never reach the model.
+ */
+export function defaultSystemPrompt(o: { commands?: boolean } = {}): string {
   const dir = here();
-  const instructions = fs.readFileSync(path.join(dir, 'instructions.md'), 'utf8').trimEnd();
+  const raw = fs.readFileSync(path.join(dir, 'instructions.md'), 'utf8').trimEnd();
+  const keep = o.commands ? 'commands' : 'no commands';
+  const drop = o.commands ? 'no commands' : 'commands';
+  const instructions = raw
+    .replace(new RegExp(`<!-- ${drop} -->[\\s\\S]*?<!-- /${drop} -->\\n?`, 'g'), '')
+    .replace(new RegExp(`<!-- /?${keep} -->\\n?`, 'g'), '')
+    .replace(/\n{3,}/g, '\n\n');
   const guide = fs.readFileSync(path.resolve(dir, '../../engine/GUIDE.md'), 'utf8').trim();
   return `${instructions}\n\n${guide}\n`;
 }
@@ -120,7 +130,7 @@ function checkInput(i: RunTurnInput): string | null {
 }
 
 export function createSdkRunner(o: SdkRunnerOptions): Runner {
-  let prompt: string | null = o.systemPrompt ?? null;
+  const prompts = new Map<boolean, string>();
   const log = (e: RunnerLogEntry) => { try { o.log?.(e); } catch { /* a logger's fault is not the turn's */ } };
   return {
     async runTurn(input: RunTurnInput, hooks: TurnHooks): Promise<RunTurnResult> {
@@ -130,7 +140,9 @@ export function createSdkRunner(o: SdkRunnerOptions): Runner {
       let cfg: RunnerConfig;
       try { cfg = readRunnerConfig(o.settings ?? process.env); } catch (e) { return fail(`configuration: ${(e as Error).message}`); }
       if (input.signal.aborted) return fail('aborted');
-      if (prompt === null) prompt = defaultSystemPrompt();
+      const withCommands = !!input.commands;
+      let prompt = o.systemPrompt ?? prompts.get(withCommands);
+      if (prompt === undefined) { prompt = defaultSystemPrompt({ commands: withCommands }); prompts.set(withCommands, prompt); }
       return runOne(input, hooks, cfg, prompt);
     },
   };
@@ -170,6 +182,7 @@ export function createSdkRunner(o: SdkRunnerOptions): Runner {
         projectId: input.projectId, creatorId: input.creatorId, turnId: input.turnId, workspaceDir: input.workspaceDir,
         restoredFinal: input.restoredFinal ?? null,
         checkWrite: hooks.checkWrite ? (p: string, b: number) => hooks.checkWrite!(p, b) : undefined,
+        commands: input.commands ?? null,
         signal: ac.signal, tools: o.tools, lowCreditsThresholdMicroCredits: cfg.lowCreditsThresholdMicroCredits,
         onSavePoint: (label: string) => hooks.onSavePoint(label),
         onToolOutput: (out: Parameters<TurnHooks['onToolOutput']>[0]) => (hooks.onToolOutput ? hooks.onToolOutput(out) : Promise.reject(new Error('the host takes no tool outputs'))),

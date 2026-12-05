@@ -10,7 +10,9 @@ import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
 import { formatCredits } from '../credits/money';
 import { filmFileRefusal, filmRulesText } from '../projects/film-rules';
+import type { CommandRun, TurnCommands } from '../projects/types';
 import { WORKSPACE, type ToolOutput, type TurnOutcome } from './contract';
+import { imageMime } from './message';
 import { WorkspaceError, existingFile, listFiles, readText, relativeName, resolveInside, writeText } from './workspace';
 
 // ---------------------------------------------------------------------------------------------
@@ -124,6 +126,10 @@ export const DEFAULT_VOICE_NAME = 'narration';
 const VOICE_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$/;
 const AUDIO_EXTENSIONS = ['.wav', '.mp3', '.ogg', '.opus', '.flac', '.m4a', '.aac'];
 export const MAX_FRAMES_PER_LOOK = 6;
+/** REQ-PROD-72: offered only when the turn has a command container (RunTurnInput.commands); not in TOOL_NAMES. */
+export const COMMAND_TOOL = 'run_command';
+/** The most bytes of one picture run_command shows (the Messages API takes at most 5 MB of base64 per image). */
+export const MAX_SHOWN_IMAGE_BYTES = 3_700_000;
 
 /** What the turn's tools have done, read by the runner when the SDK run ends. */
 export interface TurnState {
@@ -156,6 +162,8 @@ export interface TurnContext {
   restoredFinal?: string | null;
   /** P2: the host's rule for a film file (TurnHooks.checkWrite): why it would not be kept, or null. */
   checkWrite?(path: string, bytes: number): string | null;
+  /** REQ-PROD-72: the turn's command container; when given, run_command is offered. */
+  commands?: TurnCommands | null;
   log?: (e: { level: 'info' | 'warn' | 'error'; event: string; detail?: string }) => void;
 }
 
@@ -340,6 +348,7 @@ export function turnServer(ctx: TurnContext, state: TurnState) {
         }
         return reply(`${r.frames.length} frame(s) of the ${which}.`, r.costMicroCredits, false, images);
       })),
+    ...(ctx.commands ? [commandTool(ctx, state, guarded, reply, lookMax)] : []),
     tool('ask_creator', 'Ask the creator a question. ENDS the turn; their answer starts the next one.', { question: z.string().min(1) },
       guarded<{ question: string }>('ask_creator', async (a) => {
         state.outcome = { kind: 'question', text: a.question };
@@ -360,4 +369,71 @@ export function turnServer(ctx: TurnContext, state: TurnState) {
       })),
   ];
   return createSdkMcpServer({ name: SERVER_NAME, version: '1.0.0', alwaysLoad: true, tools });
+}
+
+/** What a reply says about a list of paths: at most MAX_LISTED_PATHS of them, the rest counted. */
+const MAX_LISTED_PATHS = 50;
+const listed = (xs: string[]) => (xs.length > MAX_LISTED_PATHS ? `${xs.slice(0, MAX_LISTED_PATHS).join(', ')} and ${xs.length - MAX_LISTED_PATHS} more` : xs.join(', '));
+
+/** The text of run_command's reply (REQ-PROD-72): how it ended, its output, and what of its files is in the project folder. */
+export function commandReplyText(r: CommandRun, maxSeconds: number): string {
+  const secs = `${(r.durationMs / 1000).toFixed(1)} s`;
+  const head =
+    r.ended === 'exit' ? `Exit code ${r.exitCode}, ${secs}.`
+    : r.ended === 'timeout' ? `TIMED OUT after ${secs} (the limit is ${maxSeconds} s): every process it started was killed.`
+    : r.ended === 'credits' ? `Not finished: ${r.message ?? 'the creator\'s credits ran out'}.`
+    : r.ended === 'stopped' ? `Stopped: ${r.message ?? 'the turn ended'}.`
+    : `Not run: ${r.message ?? 'a fault on ViralFarm\'s side'}.`;
+  const parts = [head];
+  if (r.stdout !== '' || r.ended === 'exit' || r.ended === 'timeout') parts.push(`stdout:\n${r.stdout === '' ? '(empty)' : r.stdout}`);
+  if (r.stderr !== '') parts.push(`stderr:\n${r.stderr}`);
+  if (r.outputTruncated) parts.push('(The output was cut at the limit: print less, or write it to a file and read parts of it.)');
+  if (r.broughtBack.length) parts.push(`In the project folder now: ${listed(r.broughtBack)}.`);
+  if (r.removed.length) parts.push(`Removed from the project folder: ${listed(r.removed)}.`);
+  if (r.notBroughtBack.length) {
+    const shown = r.notBroughtBack.slice(0, MAX_LISTED_PATHS).map((x) => `- ${x.path}: ${x.why}`);
+    parts.push(`Not in the project folder:\n${shown.join('\n')}${r.notBroughtBack.length > MAX_LISTED_PATHS ? `\n(and ${r.notBroughtBack.length - MAX_LISTED_PATHS} more)` : ''}`);
+  }
+  return parts.join('\n');
+}
+
+function commandTool(
+  ctx: TurnContext,
+  state: TurnState,
+  guarded: <A>(name: string, fn: (a: A) => Promise<Reply>) => (a: A) => Promise<Reply>,
+  reply: (text: string, cost: number, isError?: boolean, images?: Block[]) => Promise<Reply>,
+  lookMax: number,
+) {
+  const commands = ctx.commands!;
+  return tool(
+    COMMAND_TOOL,
+    `Run a shell command (bash) in the project folder, inside a container of its own with no network: e.g. ffmpeg or ffprobe on ${WORKSPACE.voice}/ or ${WORKSPACE.renders}/, or a script you wrote. Returns the exit code, stdout and stderr. Files it writes outside ${Object.values(WORKSPACE).join('/, ')}/ (e.g. under work/) come back to the project folder for the next command and read_file; its changes inside those folders are undone. Nothing it makes is kept after the turn. show_images: up to ${lookMax} PNG, JPEG, WebP or GIF files of the project folder (e.g. frames the command pulled) to see. At most ${commands.maxSeconds} s (timeout_seconds may ask for less). Its container's time costs credits.`,
+    { command: z.string().min(1), timeout_seconds: z.number().int().min(1).optional(), show_images: z.array(z.string()).max(lookMax).optional() },
+    guarded<{ command: string; timeout_seconds?: number; show_images?: string[] }>(COMMAND_TOOL, async (a) => {
+      const r = await commands.run({ command: a.command, timeoutSeconds: a.timeout_seconds, signal: ctx.signal });
+      if (r.ended === 'credits') state.creditRefused = true;
+      const images: Block[] = [];
+      const notes: string[] = [];
+      if (r.ended === 'exit' || r.ended === 'timeout') {
+        for (const p of a.show_images ?? []) {
+          try {
+            const abs = resolveInside(ctx.workspaceDir, p);
+            const st = fs.lstatSync(abs, { throwIfNoEntry: false });
+            if (!st || !st.isFile()) { notes.push(`${p}: no such file`); continue; }
+            if (st.size > MAX_SHOWN_IMAGE_BYTES) { notes.push(`${p}: ${st.size} bytes, more than the ${MAX_SHOWN_IMAGE_BYTES} one picture may be: make it smaller`); continue; }
+            const fd = fs.openSync(abs, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+            let data: Buffer;
+            try { data = fs.readFileSync(fd); } finally { fs.closeSync(fd); }
+            const mime = imageMime(data);
+            if (!mime) { notes.push(`${p}: not a PNG, JPEG, WebP or GIF picture`); continue; }
+            images.push({ type: 'text', text: `${relativeName(ctx.workspaceDir, abs)}:` }, { type: 'image', data: data.toString('base64'), mimeType: mime });
+          } catch (e) {
+            notes.push(`${p}: ${e instanceof WorkspaceError ? e.message : 'cannot be read'}`);
+          }
+        }
+      }
+      const text = `${commandReplyText(r, commands.maxSeconds)}${notes.length ? `\nNot shown:\n${notes.map((n) => `- ${n}`).join('\n')}` : ''}`;
+      return reply(text, r.costMicroCredits, r.ended === 'credits' || r.ended === 'stopped' || r.ended === 'error', images);
+    }),
+  );
 }

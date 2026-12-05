@@ -29,6 +29,9 @@ import { keys, type ProjectStore } from './store';
 import { copyOut, filmFilesNow, restoreVersion, takeVideo, type CopyOut, type ManifestEntry } from './workspace';
 import {
   WORKSPACE,
+  type CommandRecord,
+  type CommandSessionFactory,
+  type TurnCommandSession,
   type CreatorInput,
   type FrameMark,
   type MarkedVideo,
@@ -57,6 +60,11 @@ export interface ProjectWorkerOptions {
   log?: (entry: Record<string, unknown>) => void;
   /** Claim only this creator's projects (a host serving one customer, e.g. tools/studio). Default: every creator's. */
   creatorId?: string;
+  /**
+   * REQ-PROD-72 / REQ-TECH-79: the agent's command container, one per turn (lib/commands' commandSessions). Absent (the
+   * default): the agent is not offered run_command. The worker closes the turn's session however the turn ends.
+   */
+  commands?: CommandSessionFactory | null;
 }
 
 export type RunOnceResult =
@@ -296,6 +304,7 @@ export class ProjectWorker {
       }
     };
     const timer = setInterval(() => void renew(), Math.max(10, Math.floor(this.leaseMs / 3)));
+    let commands: TurnCommandSession | null = null;
 
     try {
       let prepared: { references: { id: string; path: string }[]; marked: MarkedVideo | null; restoredVoice: Set<string>; restoredFinal: { sha256: string; bytes: number } | null };
@@ -338,6 +347,19 @@ export class ProjectWorker {
           return why ? `${why}; allowed: ${filmRulesText(limits)}` : null;
         },
       };
+      // REQ-TECH-79: the turn's command session (its container starts at the agent's first command). Closed below once the
+      // runner returns, and in the finally whatever happens; it closes itself when `abort` fires (a lost lease).
+      if (this.o.commands) {
+        try {
+          commands = this.o.commands({
+            projectId: c.projectId, creatorId: c.creatorId, turnId: c.turnId, workspaceDir: ws, scratchDir: scratch, signal: abort.signal,
+            record: (r) => this.recordCommand(c, r),
+            log: (e) => this.log(e),
+          });
+        } catch (e) {
+          return await this.finish(c, ws, scratch, null, { kind: 'failed', reason: `the command tool could not be set up: ${errText(e)}`, ours: true }, () => lost, made);
+        }
+      }
       const run = (sessionId: string | null, recapText: string | null, input: CreatorInput): Promise<RunTurnResult> => {
         const turnInput: RunTurnInput = {
           projectId: c.projectId,
@@ -351,6 +373,8 @@ export class ProjectWorker {
           references: prepared.references,
           signal: abort.signal,
           restoredFinal: prepared.restoredFinal ? FINAL_PATH : null,
+          // only when commands are on: a turn without them is given exactly what it was before
+          ...(commands ? { commands } : {}),
         };
         return this.o.runner.runTurn(turnInput, hooks);
       };
@@ -373,10 +397,13 @@ export class ProjectWorker {
       } catch (e) {
         outcome = { kind: 'failed', reason: `the runner threw: ${errText(e)}`, ours: true };
       }
+      // The container goes before the turn's cost is summed (finish): its last block is charged by then.
+      await commands?.close('the turn ended');
       if (lost) return 'lease_lost';
       return await this.finish(c, ws, scratch, result, outcome, () => lost, made);
     } finally {
       clearInterval(timer);
+      if (commands) await commands.close('the turn is cleaned up');
       // R2: a workspace the agent filled oddly must not make the turn throw after its outcome is recorded.
       try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 2 }); } catch (e) {
         this.log({ event: 'workspace.cleanup_failed', projectId: c.projectId, turnId: c.turnId, error: errText(e) });
@@ -572,6 +599,19 @@ export class ProjectWorker {
       if ((e as ProjectsError).code === 'lease_lost') throw e;
       this.log({ event: 'final.drop_failed', projectId: c.projectId, turnId: c.turnId, fileId: fin.id, error: errText(e) });
     }
+  }
+
+  /**
+   * REQ-TECH-79: one command's record (what was run, bounded; how long; how it ended), written only while this worker
+   * still holds the project (the same fence every other write carries). Telemetry: a failure is the caller's to log.
+   */
+  private async recordCommand(c: Claim, r: CommandRecord): Promise<void> {
+    await this.o.pool.query(
+      `insert into public.project_commands (project_id, turn_id, container, seq, command, started_at, duration_ms, ended, exit_code, output_bytes, output_truncated)
+       select $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11
+        where exists (select 1 from public.projects where id = $1 and fence = $12 and lease_token = $13 and status = 'running' and lease_expires_at > now())`,
+      [c.projectId, c.turnId, r.container.slice(0, 64), r.seq, r.command, r.startedAt, Math.max(0, Math.round(r.durationMs)), r.ended, r.exitCode, r.outputBytes, r.outputTruncated, c.fence, c.token],
+    );
   }
 
   private async assertClaim(tx: Tx, c: Claim): Promise<void> {
