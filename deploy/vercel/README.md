@@ -105,8 +105,8 @@ So the public certificate is committed here and shipped with the functions:
 - `web/next.config.ts` lists it in `outputFileTracingIncludes`, so every function carries it. A local build shows it in the
   health route's trace.
 - Set `DATABASE_CA_FILE=/var/task/deploy/vercel/supabase-ca.crt` on Vercel. Vercel puts the repository root at
-  `/var/task`. This path is not yet seen working on a real deployment: the first deployment with the database settings
-  in place proves it (`/api/health` answers 200), and if it does not, the path is the first thing to check.
+  `/var/task`. Seen working on 2026-12-05: a production deployment answered `/api/health` with `{"ok":true}` through
+  `vercel curl` (the public address was behind Deployment Protection at the time).
 
 This differs from the page's advice to keep the file out of the repository, so it is a decision for Yesh, listed in the
 pull request. The other way, if he prefers it, is a change in `lib/db` that takes the certificate's text from a setting
