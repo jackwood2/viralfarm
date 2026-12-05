@@ -94,16 +94,23 @@ still apply and use Supabase's own callback address, which does not change.
 
 ## The database certificate (`DATABASE_CA_FILE`)
 
-`docs/setup/database-certificate.md` tells the owner to download Supabase's root certificate and point `DATABASE_CA_FILE`
-at a file path. A Vercel function has no folder outside the repository where such a file can sit, and a setting holds
-text, not a file. Until this is settled the database connection from Vercel is refused (by design: `lib/db` will not
-connect to a remote host without checking its certificate), so `/api/health` answers 503 and everything that needs the
-database fails. The sign-in page and `/api/health` still answer.
+`docs/setup/database-certificate.md` tells the owner to keep Supabase's root certificate outside the repository and point
+`DATABASE_CA_FILE` at it. A Vercel function has no folder outside the deployment, and a setting holds text, not a file.
+So the public certificate is committed here and shipped with the functions:
 
-Two ways out, and the choice is Yesh's:
+- `deploy/vercel/supabase-ca.crt`: the file the owner downloaded from Supabase's dashboard (Database settings, SSL
+  Configuration). Its subject is `CN=Supabase Root 2021 CA`, it is valid until 26 April 2031, and its SHA-256 fingerprint
+  matches the one in `docs/setup/database-certificate.md` (`80:70:25:AD:50:D4:ED:21:...:E6:CA:FA`). It is a public
+  certificate: no private key (checked).
+- `web/next.config.ts` lists it in `outputFileTracingIncludes`, so every function carries it. A local build shows it in the
+  health route's trace.
+- Set `DATABASE_CA_FILE=/var/task/deploy/vercel/supabase-ca.crt` on Vercel. Vercel puts the repository root at
+  `/var/task`. This path is not yet seen working on a real deployment: the first deployment with the database settings
+  in place proves it (`/api/health` answers 200), and if it does not, the path is the first thing to check.
 
-1. Preferred: a small change in `lib/db` that also accepts the certificate's text in a setting (for example `DATABASE_CA_PEM`). The certificate is public, so the setting can live in Vercel with the others. A request for it is under "Requests" in `docs/COORDINATION.md`.
-2. Commit the public certificate (for example `deploy/vercel/supabase-ca.crt`), include it in the function bundle with `outputFileTracingIncludes` in `web/next.config.ts`, and set `DATABASE_CA_FILE` to its path inside the function. This breaks the page's advice to keep the file out of the repository, and the path inside a function needs a check on a real deployment.
+This differs from the page's advice to keep the file out of the repository, so it is a decision for Yesh, listed in the
+pull request. The other way, if he prefers it, is a change in `lib/db` that takes the certificate's text from a setting
+(for example `DATABASE_CA_PEM`), requested in `docs/COORDINATION.md`.
 
 Never set `DATABASE_TLS_INSECURE=1`.
 
