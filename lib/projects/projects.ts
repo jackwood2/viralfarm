@@ -66,13 +66,39 @@ interface ProjectRow {
   status: ProjectStatus;
   work_input_id: string | null;
   session_id: string | null;
+  /** REQ-TECH-74 / R-9: a message being screened now holds the project (sendInput), until `sending_until`. */
+  sending_input_id: string | null;
+  sending_held: boolean;
 }
 
+/**
+ * The creator's project, its row locked. Another creator's project, one that does not exist, and one marked deleted
+ * (REQ-PROD-78) are all 'not_found', alike.
+ */
 async function lockProject(tx: Tx, projectId: string, creatorId: string): Promise<ProjectRow> {
   if (!isUuid(projectId) || !isUuid(creatorId)) throw new ProjectsError('projectId and creatorId must be UUIDs', 'invalid');
-  const { rows } = await tx.query(`select id, creator_id, status, work_input_id, session_id from public.projects where id = $1 for update`, [projectId]);
-  if (!rows.length || rows[0].creator_id !== creatorId) throw new ProjectsError('no such project for this creator', 'not_found');
+  const { rows } = await tx.query(
+    `select id, creator_id, status, work_input_id, session_id, deleted_at, sending_input_id,
+            (sending_input_id is not null and sending_until > now()) as sending_held
+       from public.projects where id = $1 for update`,
+    [projectId],
+  );
+  if (!rows.length || rows[0].creator_id !== creatorId || rows[0].deleted_at !== null) throw new ProjectsError('no such project for this creator', 'not_found');
   return rows[0];
+}
+
+/**
+ * How long a message being screened holds its project (sendInput) before the hold lapses by itself: longer than a
+ * screening may take (the web server gives the screening service 180 s), so it lapses only after a server died mid-send.
+ */
+export const SEND_HOLD_SECONDS = 600;
+
+/** REQ-PROD-74 / R-9: what a creator is told when a message is refused because the agent is busy. Nothing is charged. */
+export const BUSY_MESSAGE = 'The agent is busy with your last message. Wait for it to finish, or stop the work first.';
+
+/** Refuses (as busy) while another message of the creator's is being screened for this project. */
+function notHeld(p: ProjectRow): void {
+  if (p.sending_held) throw new ProjectsError(BUSY_MESSAGE, 'not_allowed');
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -171,10 +197,14 @@ async function liveReferenceCount(db: Db, projectId: string): Promise<number> {
   return rows[0].n;
 }
 
+/**
+ * The gate of every read and every link (read.ts, projectState, currentStep, the references): the project is the
+ * creator's and is not marked deleted (REQ-PROD-78); otherwise 'not_found', the same for every case.
+ */
 export async function assertOwner(db: Db, projectId: string, creatorId: string): Promise<void> {
   if (!isUuid(projectId) || !isUuid(creatorId)) throw new ProjectsError('projectId and creatorId must be UUIDs', 'invalid');
-  const { rows } = await db.query(`select creator_id from public.projects where id = $1`, [projectId]);
-  if (!rows.length || rows[0].creator_id !== creatorId) throw new ProjectsError('no such project for this creator', 'not_found');
+  const { rows } = await db.query(`select creator_id, deleted_at from public.projects where id = $1`, [projectId]);
+  if (!rows.length || rows[0].creator_id !== creatorId || rows[0].deleted_at !== null) throw new ProjectsError('no such project for this creator', 'not_found');
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -202,17 +232,23 @@ export type SendResult =
  * sees why. Nothing is screened or queued when the balance is zero or below (REQ-PROD-62).
  *
  * When: an idea, an answer or notes while the project awaits the creator (or after a failed turn); a resume
- * after a pause for credits or a failed turn. Never while a turn is queued or running.
+ * after a pause for credits or a failed turn. Never while a turn is queued or running, and never while another message of
+ * the creator's is being screened for the project: each is refused with BUSY_MESSAGE (or the status's own words) BEFORE
+ * any screening request is made, so nothing is charged for it (REQ-PROD-74; docs/DECISIONS-REVIEW.md R-9). The check and
+ * the taking of the project for this message are one step under the project's row lock (`sending_input_id`), released
+ * when the message is queued, refused or failed, and lapsing by itself after SEND_HOLD_SECONDS.
  */
 export async function sendInput(deps: SendDeps, input: { projectId: string; creatorId: string; input: SendInput }): Promise<SendResult> {
   const send = normalise(input.input);
   const { projectId, creatorId } = input;
   const inputId = randomUUID();
 
-  // 1. May the creator send this now? (Nothing written.)
+  // 1. May the creator send this now? If so, the project is taken for this message before anything is screened: a second
+  // send meanwhile is refused as busy, with no screening request (R-9). A resume is screened by nothing and takes nothing.
   const pre = await atomically(deps.db, async (tx) => {
     const p = await lockProject(tx, projectId, creatorId);
     allowed(p.status, send.kind);
+    notHeld(p);
     if ((await balance(tx, creatorId)) <= 0) return { noCredits: true as const };
     const refs = await citedReferences(tx, projectId, send);
     let marksVideoId: string | null = null;
@@ -220,6 +256,12 @@ export async function sendInput(deps: SendDeps, input: { projectId: string; crea
       const v = await tx.query(`select id from public.project_files where project_id = $1 and kind = 'video' and deleted_at is null`, [projectId]);
       if (!v.rows.length) throw new ProjectsError('Marks go on a video, and this project has no video yet.', 'not_allowed');
       marksVideoId = v.rows[0].id;
+    }
+    if (send.kind !== 'resume') {
+      await tx.query(
+        `update public.projects set sending_input_id = $2, sending_until = now() + make_interval(secs => $3) where id = $1`,
+        [projectId, inputId, SEND_HOLD_SECONDS],
+      );
     }
     return { noCredits: false as const, refs, marksVideoId };
   });
@@ -230,6 +272,7 @@ export async function sendInput(deps: SendDeps, input: { projectId: string; crea
     return atomically(deps.db, async (tx) => {
       const p = await lockProject(tx, projectId, creatorId);
       allowed(p.status, 'resume');
+      notHeld(p);
       await tx.query(
         `insert into public.project_inputs (id, project_id, creator_id, kind, wants, payload, screening) values ($1, $2, $3, 'resume', null, $4::jsonb, 'not_needed')`,
         [inputId, projectId, creatorId, JSON.stringify({ kind: 'resume' })],
@@ -239,51 +282,63 @@ export async function sendInput(deps: SendDeps, input: { projectId: string; crea
     });
   }
 
-  // 3. Screening: one model call, charged whatever it decides (REQ-PROD-58, 68), by the screener.
-  const dir = fs.mkdtempSync(path.join(deps.scratchDir ?? os.tmpdir(), 'vf-screen-'));
-  let verdict: Awaited<ReturnType<Screener['screen']>>;
+  // 3. Screening: one model call, charged whatever it decides (REQ-PROD-58, 68), by the screener. The hold taken in 1 is
+  // given back however this ends (queued below in the same transaction; otherwise in `finally`).
   try {
-    const images: { id: string; path: string }[] = [];
-    for (const r of pre.refs) {
-      const p = path.join(dir, `${r.id}${path.extname(r.storage_key)}`);
-      await deps.store.getToFile(r.storage_key, p);
-      images.push({ id: r.id, path: p });
-    }
-    const texts = [send.text, ...(send.kind === 'notes' ? (send.frameMarks ?? []).map((m) => m.note ?? '').filter(Boolean) : [])];
+    const dir = fs.mkdtempSync(path.join(deps.scratchDir ?? os.tmpdir(), 'vf-screen-'));
+    let verdict: Awaited<ReturnType<Screener['screen']>>;
     try {
-      verdict = await deps.screener.screen({ projectId, creatorId, inputId, texts, images });
-    } catch (e) {
-      // Not a refusal: the input waits (stored, not queued); the creator may send it again.
-      if (e instanceof ScreeningUnavailable && e.code === 'no_credits') return { ok: false, reason: 'no_credits' };
-      await recordInput(deps.db, { inputId, projectId, creatorId, send, screening: 'failed', refusal: null, marksVideoId: pre.marksVideoId });
-      await raiseAlert(deps.db, 'screening_failed', { projectId, creatorId, inputId, why: String((e as Error)?.message ?? e).slice(0, 500) });
-      return { ok: false, reason: 'screening_failed', inputId };
+      const images: { id: string; path: string }[] = [];
+      for (const r of pre.refs) {
+        const p = path.join(dir, `${r.id}${path.extname(r.storage_key)}`);
+        await deps.store.getToFile(r.storage_key, p);
+        images.push({ id: r.id, path: p });
+      }
+      const texts = [send.text, ...(send.kind === 'notes' ? (send.frameMarks ?? []).map((m) => m.note ?? '').filter(Boolean) : [])];
+      try {
+        verdict = await deps.screener.screen({ projectId, creatorId, inputId, texts, images });
+      } catch (e) {
+        // Not a refusal: the input waits (stored, not queued); the creator may send it again.
+        if (e instanceof ScreeningUnavailable && e.code === 'no_credits') return { ok: false, reason: 'no_credits' };
+        await recordInput(deps.db, { inputId, projectId, creatorId, send, screening: 'failed', refusal: null, marksVideoId: pre.marksVideoId });
+        await raiseAlert(deps.db, 'screening_failed', { projectId, creatorId, inputId, why: String((e as Error)?.message ?? e).slice(0, 500) });
+        return { ok: false, reason: 'screening_failed', inputId };
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
     }
+
+    if (!verdict.allowed) {
+      const message = String(verdict.reason || 'refused').slice(0, 2000);
+      await recordInput(deps.db, { inputId, projectId, creatorId, send, screening: 'refused', refusal: message, marksVideoId: pre.marksVideoId });
+      return { ok: false, reason: 'refused', inputId, message };
+    }
+
+    // 4. Stored, and queued if the project still awaits it. With the hold, no other send can have been queued meanwhile;
+    // a remake or a resume cannot either (they respect the hold). Only a hold that lapsed (a send that took longer
+    // than SEND_HOLD_SECONDS) can leave this one kept, screened and charged, but not queued, and the caller is told.
+    const r = await atomically(deps.db, async (tx) => {
+      const p = await lockProject(tx, projectId, creatorId);
+      await insertInput(tx, { inputId, projectId, creatorId, send, screening: 'allowed', refusal: null, marksVideoId: pre.marksVideoId });
+      try {
+        allowed(p.status, send.kind);
+      } catch (e) {
+        return { stale: e as ProjectsError };
+      }
+      await tx.query(
+        `update public.projects set status = 'queued', queued_at = now(), work_input_id = $2, sending_input_id = null, sending_until = null where id = $1`,
+        [projectId, inputId],
+      );
+      return { stale: null };
+    });
+    if (r.stale) throw r.stale;
+    return { ok: true, inputId, status: 'queued' };
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    await deps.db.query(
+      `update public.projects set sending_input_id = null, sending_until = null where id = $1 and sending_input_id = $2`,
+      [projectId, inputId],
+    ).catch(() => {});
   }
-
-  if (!verdict.allowed) {
-    const message = String(verdict.reason || 'refused').slice(0, 2000);
-    await recordInput(deps.db, { inputId, projectId, creatorId, send, screening: 'refused', refusal: message, marksVideoId: pre.marksVideoId });
-    return { ok: false, reason: 'refused', inputId, message };
-  }
-
-  // 4. Stored, and queued if the project still awaits it (another send may have been queued meanwhile: this
-  // one is then kept, screened and charged, but not queued, and the caller is told).
-  const r = await atomically(deps.db, async (tx) => {
-    const p = await lockProject(tx, projectId, creatorId);
-    await insertInput(tx, { inputId, projectId, creatorId, send, screening: 'allowed', refusal: null, marksVideoId: pre.marksVideoId });
-    try {
-      allowed(p.status, send.kind);
-    } catch (e) {
-      return { stale: e as ProjectsError };
-    }
-    await tx.query(`update public.projects set status = 'queued', queued_at = now(), work_input_id = $2 where id = $1`, [projectId, inputId]);
-    return { stale: null };
-  });
-  if (r.stale) throw r.stale;
-  return { ok: true, inputId, status: 'queued' };
 }
 
 type Normalised = Exclude<SendInput, { kind: 'resume' }> | { kind: 'resume' };
@@ -420,7 +475,7 @@ export async function projectState(db: Db, input: { projectId: string; creatorId
   await assertOwner(db, input.projectId, input.creatorId);
   const p = (await db.query(`select id, status from public.projects where id = $1`, [input.projectId])).rows[0];
   const turn = (await db.query(
-    `select outcome, outcome_detail, ended_at from public.project_turns where project_id = $1 and ended_at is not null and outcome <> 'crashed'
+    `select outcome, outcome_detail, ended_at from public.project_turns where project_id = $1 and ended_at is not null and outcome not in ('crashed', 'handed_over')
       order by ended_at desc, started_at desc limit 1`,
     [input.projectId],
   )).rows[0];
@@ -542,6 +597,7 @@ export async function requestRemake(deps: { db: pg.Pool }, input: { projectId: s
   return atomically(deps.db, async (tx) => {
     const p = await lockProject(tx, input.projectId, input.creatorId);
     allowed(p.status, 'remake');
+    notHeld(p);
     if ((await balance(tx, input.creatorId)) <= 0) return { ok: false as const, reason: 'no_credits' as const };
     const rendered = (await tx.query(
       `select 1 from public.project_files where project_id = $1 and kind in ('video', 'final_render') and code_version = $2 and render_request is not null limit 1`,

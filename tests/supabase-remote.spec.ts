@@ -22,7 +22,9 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { balance, charge, grantPlanCredits } from '../lib/credits';
 import { createJob } from '../lib/jobs';
-import { createProject, listProjects, LocalDirProjectStore, PostgresSessionRecordStore, ProjectWorker, sendInput } from '../lib/projects';
+import {
+  createProject, deleteProject, listProjects, LocalDirProjectStore, PostgresSessionRecordStore, ProjectWorker, removeProjectContent, sendInput,
+} from '../lib/projects';
 import { expectedMicroCredits } from './helpers/credits-db';
 import { fakeMp4, PROJECT_ENV, ScriptedRunner, StandInScreener, standInFrames, tempDir } from './helpers/projects-fakes';
 
@@ -244,24 +246,28 @@ const NEVER_READABLE = [
   // (docs/handover/migrations-and-projects-fixes.md): who may talk to Stripe for a creator, the shared count of render
   // containers, and each job container's record with its provider price: team-only
   ...['payments_creator_claims', 'render_slot_claims', 'container_runs'],
+  // 20261205110300_team_actions.sql (docs/handover/delete-and-team-page.md): what the team did, and alerts dealt with
+  ...['team_actions', 'alert_resolutions'],
 ];
 /** Added by the three scripts above: no privilege of any kind for anon or authenticated; what service_role holds. */
 const TEAM_ONLY_SINCE_DAY_2: Record<string, string[]> = {
   payments_creator_claims: ['INSERT', 'SELECT', 'UPDATE'],
   render_slot_claims: ['DELETE', 'INSERT', 'SELECT', 'UPDATE'],
   container_runs: ['INSERT', 'SELECT', 'UPDATE'],
+  team_actions: ['INSERT', 'SELECT'],
+  alert_resolutions: ['INSERT', 'SELECT'],
 };
 /** Columns that hold a cost, a rate, a lease or internal detail: never readable by a creator. */
 const SECRET_COLUMNS: Record<string, string[]> = {
   credit_entries: ['provider_cost_usd_micros', 'credit_covers_usd_micros', 'credits_per_usd', 'rollover_cap_micro_credits', 'refund_by', 'idempotency_key'],
   project_turns: ['cost_usd_micros', 'micro_credits', 'lost_cost_usd_micros', 'lost_micro_credits', 'internal_reason', 'credit_mark', 'worker'],
-  projects: ['lease_token', 'lease_holder', 'fence', 'session_id'],
+  projects: ['lease_token', 'lease_holder', 'fence', 'session_id', 'deleted_by', 'content_removed_at', 'sending_input_id', 'sending_until'],
   project_inputs: ['delivered'],
   project_files: ['sha256', 'turn_id', 'purged_at', 'render_request'],
   project_code_versions: ['turn_id'],
   payments_subscriptions: ['stripe_subscription_id', 'stripe_customer_id', 'price_id', 'fetched_at', 'canceled_at'],
 };
-const PRIVATE_SCHEMAS = ['ledger_private', 'jobs_private', 'ops_private', 'credits_private', 'credits_read', 'projects_private', 'payments_private', 'render_slots_private', 'container_runs_private', 'supabase_migrations'];
+const PRIVATE_SCHEMAS = ['ledger_private', 'jobs_private', 'ops_private', 'credits_private', 'credits_read', 'projects_private', 'payments_private', 'render_slots_private', 'container_runs_private', 'team_private', 'supabase_migrations'];
 
 async function ownKeys(table: string, creatorId: string): Promise<string[]> {
   const t = READABLE[table];
@@ -334,6 +340,8 @@ async function removeRows(creatorIds: string[]): Promise<void> {
       // first while it is in use), so both go in one statement: the foreign keys are checked at its end.
       `with i as (delete from public.project_inputs where project_id in ${P} or creator_id = any($1) returning 1)
        delete from public.projects where creator_id = any($1)`,
+      `delete from public.team_actions where creator_id = any($1)`,
+      `delete from public.alert_resolutions where refund_entry_id in (select id from public.credit_entries where creator_id = any($1))`,
       `delete from public.credit_model_calls where creator_id = any($1)`,
       `delete from public.container_runs where creator_id = any($1)`,
       `delete from public.render_slot_claims where creator_id = any($1)`,
@@ -691,5 +699,58 @@ describe.skipIf(!ON)('the real Supabase project: roles, row-level security and t
     expect(await sqlDenied('service_role', null, `truncate public.projects`)).toBe('42501');
     const upd = await sqlDenied('service_role', null, `update public.credit_entries set micro_credits = 0 where creator_id = '${A.creatorId}'`);
     expect(upd).not.toBe('allowed');
+  });
+
+  it('a deleted project (REQ-PROD-78): its creator reads none of its rows; its content is removable only when its removal is named; the charges stay', async () => {
+    const root = tempDir('remote-del');
+    const store = new LocalDirProjectStore(`${root}/store`);
+    // A project of A's worked through one turn with a video. A worker claims the oldest work waiting (A's first project's
+    // input waits too), so it runs until THIS project has its video.
+    const sessions = new PostgresSessionRecordStore(service);
+    const video = async (c: Parameters<Parameters<ScriptedRunner['then']>[0]>[0]) => {
+      c.write('film/film.js', 'f');
+      await c.modelCall(4_000);
+      await c.save('s');
+      await c.render('o.mp4', fakeMp4(`del-${randomUUID()}`));
+      return { kind: 'video' as const, mp4Path: 'o.mp4', summary: 's' };
+    };
+    const runner = new ScriptedRunner(service, sessions).then(video, video, video);
+    const { projectId } = await createProject(service, { creatorId: A.creatorId, title: 'remote deletion test' });
+    A.projectIds.push(projectId);
+    await sendInput({ db: service, store, screener: new StandInScreener(service), env: PROJECT_ENV }, { projectId, creatorId: A.creatorId, input: { kind: 'idea', text: 'x', wants: 'video' } });
+    const worker = new ProjectWorker({ pool: service, store, runner, sessions, workRoot: `${root}/work`, workerId: 'remote-del', frames: standInFrames, env: PROJECT_ENV, creatorId: A.creatorId });
+    for (let i = 0; i < 3; i++) {
+      const r = await worker.runOnce();
+      if ((r as { projectId?: string }).projectId === projectId) { expect(r).toMatchObject({ outcome: 'video' }); break; }
+    }
+    const readAll = async () => {
+      const out: Record<string, number> = {};
+      for (const [t, col] of [['projects', 'id'], ['project_inputs', 'project_id'], ['project_turns', 'project_id'], ['project_code_versions', 'project_id'], ['project_files', 'project_id']]) {
+        const r = await api(`/rest/v1/${t}?select=${col}&${col}=eq.${projectId}`, { token: A.token });
+        expect({ t, status: r.status }).toEqual({ t, status: 200 });
+        out[t] = (r.body as unknown[]).length;
+      }
+      return out;
+    };
+    const before = await readAll();
+    expect(Object.entries(before).filter(([, n]) => n === 0)).toEqual([]);
+    const entriesBefore = (await admin.query(`select count(*)::int as n, coalesce(sum(micro_credits), 0)::text as s from public.credit_entries where project_id = $1`, [projectId])).rows[0];
+    await deleteProject({ db: service, store, env: PROJECT_ENV }, { projectId, creatorId: A.creatorId, deletedBy: A.authId });
+    expect(await readAll()).toEqual({ projects: 0, project_inputs: 0, project_turns: 0, project_code_versions: 0, project_files: 0 });
+    // service_role: a deleted project's code versions cannot be removed without naming the removal
+    expect(await sqlDenied('service_role', null, `delete from public.project_code_versions where project_id = '${projectId}'`)).toBe('42501');
+    expect(await sqlDenied('service_role', null, `delete from public.project_code_versions where project_id = '${A.projectIds[0]}'`)).not.toBe('allowed');
+    // removal, as service_role through lib/projects: the content goes, the charges stay
+    expect(await removeProjectContent({ db: service, store }, projectId)).toBe('done');
+    const left = (await admin.query(
+      `select (select count(*)::int from public.project_code_versions where project_id = $1) as versions,
+              (select count(*)::int from public.project_session_entries where project_id = $1) as record,
+              (select count(*)::int from public.project_files where project_id = $1 and purged_at is null) as unpurged`,
+      [projectId],
+    )).rows[0];
+    expect(left).toEqual({ versions: 0, record: 0, unpurged: 0 });
+    expect((await admin.query(`select count(*)::int as n, coalesce(sum(micro_credits), 0)::text as s from public.credit_entries where project_id = $1`, [projectId])).rows[0]).toEqual(entriesBefore);
+    // the team's records: closed to A
+    for (const t of ['team_actions', 'alert_resolutions']) expectDenied(await api(`/rest/v1/${t}?select=*&limit=1`, { token: A.token }), `api ${t}`);
   });
 });

@@ -22,6 +22,8 @@ export {
   refundCrash,
   PAUSED_MESSAGE,
   STOPPED_MESSAGE,
+  BUSY_MESSAGE,
+  SEND_HOLD_SECONDS,
   requestStop,
   requestRemake,
   remakeableVersions,
@@ -38,7 +40,11 @@ export {
   type StopResult,
   type RemakeResult,
 } from './projects';
-export { ProjectWorker, purgeDeleted, sweepStrays, renderArgsOf, STOP_POLL_MS, type ProjectWorkerOptions, type RunOnceResult } from './worker';
+export { ProjectWorker, purgeDeleted, sweepStrays, renderArgsOf, STOP_POLL_MS, HANDED_OVER_MESSAGE, type ProjectWorkerOptions, type RunOnceResult } from './worker';
+export {
+  deleteProject, removeProjectContent, removeDeletedProjectsContent, deleteRemovesContent, DELETE_STOP_WAIT_MS,
+  type DeleteDeps, type DeleteResult,
+} from './delete';
 export { mediaUsage, type MediaUsageRow } from './usage';
 export { LocalLinkSigner, openLocalLink, type LocalLinkSignerOptions } from './local-links';
 export { filmFileRefusal, filmRulesText, MAX_FOLDER_DEPTH, PLAIN_NAME, type FilmLimits } from './film-rules';

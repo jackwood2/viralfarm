@@ -20,12 +20,18 @@
 //                                          made; -> redirect_to?code=<auth code>
 // Access tokens are ES256 JWTs with Supabase's claims (sub, email, role "authenticated", aud, session_id, ...).
 // Repeated wrong passwords for one email (more than `rateLimitAfter` in a row) answer 429 over_request_rate_limit.
-// NOT faked: phone, MFA, magic links, anonymous users, SAML, email templates, captcha, the admin API.
+//   GET  /auth/v1/admin/users?page&per_page&filter, GET /auth/v1/admin/users/<id>   the admin API's two reads (for the
+//                                          team's page, REQ-PROD-79), answering only to STANDIN_SERVICE_KEY as apikey and
+//                                          bearer, as the real one answers only to the secret key; `filter` matches
+//                                          part of the email, as GoTrue's does
+// NOT faked: phone, MFA, magic links, anonymous users, SAML, email templates, captcha, the rest of the admin API.
 import http from 'node:http';
 import { createHash, generateKeyPairSync, randomBytes, randomUUID, scryptSync, sign, timingSafeEqual, verify, type KeyObject } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 
 export const STANDIN_PUBLISHABLE_KEY = 'sb_publishable_standin_for_tests_only';
+/** The stand-in's secret key: the only key its admin API answers to. */
+export const STANDIN_SERVICE_KEY = 'sb_secret_standin_for_tests_only_0123456789';
 
 interface User {
   id: string;
@@ -225,6 +231,22 @@ export class AuthStandIn {
 
     if (req.method === 'GET' && p === '/settings') return this.send(res, 200, { external: { email: true, google: this.googleEnabled, phone: false }, disable_signup: false, mailer_autoconfirm: false, phone_autoconfirm: false });
     if (req.method === 'GET' && p === '/.well-known/jwks.json') return this.send(res, 200, { keys: [this.pubJwk] });
+
+    if (req.method === 'GET' && p.startsWith('/admin/users')) {
+      if (req.headers.apikey !== STANDIN_SERVICE_KEY || req.headers.authorization !== `Bearer ${STANDIN_SERVICE_KEY}`) {
+        return this.send(res, 403, { code: 'not_admin', msg: 'User not allowed' });
+      }
+      const one = /^\/admin\/users\/([0-9a-f-]{36})$/.exec(p);
+      if (one) {
+        const user = this.users.get(one[1]);
+        return user ? this.send(res, 200, this.publicUser(user)) : this.send(res, 404, { code: 'user_not_found', msg: 'User not found' });
+      }
+      const page = Math.max(1, Number(u.searchParams.get('page') ?? 1));
+      const per = Math.min(1000, Math.max(1, Number(u.searchParams.get('per_page') ?? 50)));
+      const filter = (u.searchParams.get('filter') ?? '').toLowerCase();
+      const all = [...this.users.values()].filter((x) => !filter || x.email.includes(filter));
+      return this.send(res, 200, { users: all.slice((page - 1) * per, page * per).map((x) => this.publicUser(x)), aud: 'authenticated' });
+    }
 
     if (req.method === 'POST' && p === '/signup') {
       const b = await this.body(req);

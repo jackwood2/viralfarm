@@ -67,6 +67,29 @@ the root `.env`. Names: `web/.env.example`.
   charged as a render; the agent is not asked). Only versions once made into a video are offered.
 - **The database pool** (`server/db.ts`): lib/db's `servicePool` (every statement as `service_role`, set per transaction).
 
+## Deleting a project (`REQ-PROD-78`)
+
+`DELETE /api/projects/:id` (origin, session) calls lib/projects' `deleteProject` with the session's user id as who
+deleted it; the project's page asks first ("Delete this project" → "Yes, delete it" / "Keep it"). Afterwards every page,
+route and link of the app answers 404 for it, for its creator and anyone else; `/api/media/file` refuses a deleted
+project's file even within the link's life; the credits page folds what deleted projects used into one line, "Deleted
+projects". `PROJECT_DELETE_REMOVES_CONTENT` (off by default) also removes its content (lib/projects' README).
+
+## The team's page (`REQ-PROD-79`)
+
+Built at `app/vfteam/`, served at `/team/...` to the people named in `TEAM_MEMBERS` ONLY (Supabase user ids and/or sign-in
+emails, separated by commas or spaces; empty by default: nobody). The proxy checks the verified session's claims and
+rewrites `/team/...` to the built pages for them; for anyone else nothing is rewritten and `/team/...` is an address no
+page has, so the answer is Next's own 404 (`tests/req-prod-79.spec.ts` compares it with an unknown address's, byte for
+byte but the nonce). Every page and route checks again on the server (`server/team/access.ts`). `POST /api/team/refund`
+gives credits back (lib/credits' `refund`, keyed by a token the page makes, so a resend gives once), optionally tied to an
+alert about the creator, which is marked dealt with by that person (`alert_resolutions`) in the same transaction; anyone
+not on the team gets the same JSON 404 as every unknown API address (`app/api/[...rest]/route.ts`). Every action, viewing
+included, is recorded in `team_actions` (who: user id and email; what; about which creator or alert; when; details).
+Finding a creator by email uses Supabase Auth's admin API with `SUPABASE_SERVICE_ROLE_KEY` (ids work without it). The
+team's code (`server/team/`, `components/team/`, `app/vfteam/`, `app/api/team/`) is imported by no creator route; the
+proxy imports only the list check (`server/team/members.ts`).
+
 ## Tests
 
 `tests/req-prod-38` ... `41`, `73` ... `77`, `tests/req-tech-91`, `92`, `tests/web-fix-surface` (each its own vitest

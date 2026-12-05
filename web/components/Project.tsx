@@ -1,10 +1,12 @@
 'use client';
 // One project's page (REQ-PROD-74 to 77): the conversation in order, the step the agent is on while it works (asked for
 // again every PROJECT_POLL_MS: no reload), the box to answer or ask for a change, the stop button, the latest video with
-// its download link, the earlier versions, and the paused-for-credits and fault states.
+// its download link, the earlier versions, the paused-for-credits and fault states, and deleting the project after a
+// confirmation (REQ-PROD-78).
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import { useCallback, useRef, useState, type FormEvent } from 'react';
-import { postJson } from './api';
+import { postJson, sendDelete } from './api';
 import { usePoll } from './poll';
 
 type Line =
@@ -45,7 +47,7 @@ function LineView({ l }: { l: Line }) {
       </li>
     );
   }
-  const head = ({ question: 'The agent asks', intermediate: 'The agent\'s plan', video: 'The agent made a video', out_of_credits: 'Paused', failed: 'Stopped', crashed: 'Interrupted', stopped: 'You stopped the work' } as Record<string, string>)[l.outcome] ?? 'The agent';
+  const head = ({ question: 'The agent asks', intermediate: 'The agent\'s plan', video: 'The agent made a video', out_of_credits: 'Paused', failed: 'Stopped', crashed: 'Interrupted', handed_over: 'Carried on', stopped: 'You stopped the work' } as Record<string, string>)[l.outcome] ?? 'The agent';
   return (
     <li className={`card agent${l.outcome === 'failed' ? ' fault' : ''}`} data-from="agent" data-outcome={l.outcome}>
       <div className="muted">{head} · {new Date(l.at).toLocaleString()}</div>
@@ -69,6 +71,8 @@ export function ProjectPage({ initial, pollMs }: { initial: View; pollMs: number
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [video, setVideo] = useState(initial.video);
+  const [confirming, setConfirming] = useState(false);
+  const router = useRouter();
   const id = initial.project.id;
 
   const show = useCallback((body: View) => {
@@ -110,6 +114,16 @@ export function ProjectPage({ initial, pollMs }: { initial: View; pollMs: number
     if (r.ok) setNotice(r.body.message ?? 'Stopping.');
     else setError(r.body.error ?? 'Something went wrong. Please try again.');
     await refresh();
+  }
+
+  // REQ-PROD-78: deleting asks first; work in progress is stopped by the server before the project is marked deleted.
+  async function remove() {
+    setBusy(true); setError(null);
+    const r = await sendDelete<{ message?: string }>(`/api/projects/${id}`);
+    setBusy(false);
+    if (r.ok) { router.push('/'); router.refresh(); return; }
+    setConfirming(false);
+    setError(r.body.error ?? 'Something went wrong. Please try again.');
   }
 
   const canSend = v.mayDo.includes('send_answer') || v.mayDo.includes('send_notes');
@@ -188,6 +202,18 @@ export function ProjectPage({ initial, pollMs }: { initial: View; pollMs: number
       {notice && <p className="notice" role="status">{notice}</p>}
       {error && <p className="error" role="alert">{error}</p>}
       {v.lastRefusal && <p className="error">Your last message was not sent to the agent: {v.lastRefusal.reason}</p>}
+
+      <div className="card" data-testid="delete">
+        {!confirming ? (
+          <button type="button" onClick={() => setConfirming(true)} disabled={busy}>Delete this project</button>
+        ) : (
+          <>
+            <p>Delete this project? It will no longer be listed or opened, and its video link stops working. {v.working ? 'The work on it is stopped first. ' : ''}Credits already used are not returned.</p>
+            <button type="button" onClick={remove} disabled={busy}>Yes, delete it</button>{' '}
+            <button type="button" onClick={() => setConfirming(false)} disabled={busy}>Keep it</button>
+          </>
+        )}
+      </div>
     </>
   );
 }

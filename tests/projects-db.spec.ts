@@ -20,6 +20,12 @@ afterAll(async () => {
 
 const TABLES = ['projects', 'project_inputs', 'project_turns', 'project_code_versions', 'project_files', 'project_sessions', 'project_session_entries'];
 const APPEND_ONLY = ['project_code_versions', 'project_session_entries'];
+/**
+ * REQ-PROD-78 (supabase/migrations/20261205110000_project_deletion.sql): service_role may DELETE these three, and the
+ * triggers refuse every delete but the removal of a project marked deleted, named in the transaction
+ * (tests/req-prod-78.spec.ts proves the triggers).
+ */
+const REMOVABLE = ['project_code_versions', 'project_sessions', 'project_session_entries'];
 
 async function as<T>(db: LedgerTestDb, role: string, userId: string | null, fn: (c: pg.Client) => Promise<T>): Promise<T> {
   const c = await db.connect();
@@ -75,8 +81,10 @@ describe('lib/projects tables: grants and row-level security', () => {
            from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'projects_private' order by 1`,
       );
       expect(rows.map((r) => r.proname)).toEqual([
-        'project_code_versions_guard_insert', 'project_files_guard_update', 'project_inputs_guard_update',
-        'project_sessions_guard_update', 'project_turns_guard', 'projects_guard_update', 'refuse_change',
+        // the three marked * since 20261205110000_project_deletion.sql (REQ-PROD-78)
+        'delete_only_when_removing' /* * */, 'project_code_versions_guard_insert', 'project_commands_guard' /* * */, 'project_files_guard_update',
+        'project_inputs_guard_update', 'project_sessions_guard_update', 'project_turns_guard', 'projects_deletion_guard' /* * */,
+        'projects_guard_update', 'refuse_change',
       ]);
       expect(rows.filter((r) => r.prosecdef || r.exec)).toEqual([]);
       for (const role of ['anon', 'authenticated', 'service_role']) {
@@ -89,11 +97,11 @@ describe('lib/projects tables: grants and row-level security', () => {
       }
     });
 
-    it(`[${setup}] service_role holds no DELETE, TRUNCATE, REFERENCES or TRIGGER, and no UPDATE on the append-only tables; RLS is on`, async () => {
+    it(`[${setup}] service_role holds no DELETE (but on the three a deleted project's removal empties), TRUNCATE, REFERENCES or TRIGGER, and no UPDATE on the append-only tables; RLS is on`, async () => {
       const db = dbs[setup];
       const extra: string[] = [];
       for (const table of TABLES) {
-        for (const priv of ['DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER', ...(APPEND_ONLY.includes(table) ? ['UPDATE'] : [])]) {
+        for (const priv of [...(REMOVABLE.includes(table) ? [] : ['DELETE']), 'TRUNCATE', 'REFERENCES', 'TRIGGER', ...(APPEND_ONLY.includes(table) ? ['UPDATE'] : [])]) {
           const { rows } = await db.pool.query(`select has_table_privilege('service_role', $1, $2) as ok`, [`public.${table}`, priv]);
           if (rows[0].ok) extra.push(`${table}:${priv}`);
         }
@@ -170,7 +178,9 @@ describe('lib/projects tables: guards for every writer, the owner included', () 
     await db.pool.query(`insert into project_code_versions (project_id, version, manifest, file_count, total_bytes) values ($1, 2, '[]', 0, 0)`, [A.projectId]);
     await expect(db.pool.query(`update project_code_versions set label = 'x' where project_id = $1`, [A.projectId])).rejects.toMatchObject({ code: '42501' });
     await expect(db.pool.query(`update project_files set bytes = 1 where project_id = $1 and kind = 'video'`, [A.projectId])).rejects.toMatchObject({ code: '42501' });
-    await expect(db.pool.query(`update project_files set deleted_at = now() where project_id = $1 and kind = 'code_blob'`, [A.projectId])).rejects.toMatchObject({ code: '23514' });
+    // A blob is never marked deleted (but in a deleted project's removal): since 20261205110000_project_deletion.sql the
+    // guard trigger refuses it (42501), where the check used to (23514).
+    await expect(db.pool.query(`update project_files set deleted_at = now() where project_id = $1 and kind = 'code_blob'`, [A.projectId])).rejects.toMatchObject({ code: '42501' });
     await db.pool.query(`update project_files set deleted_at = now() where project_id = $1 and kind = 'video'`, [A.projectId]);
     await expect(db.pool.query(`update project_files set deleted_at = null where project_id = $1 and kind = 'video'`, [A.projectId])).rejects.toMatchObject({ code: '42501' });
   });

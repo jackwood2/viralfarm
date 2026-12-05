@@ -24,3 +24,7 @@ td, th { border: 1px solid #ddd; padding: 0.2rem 0.5rem; text-align: left; }
 
 /* The conversation (components/Project.tsx): a class, not an inline style (the content security policy allows no inline style). */
 ol.conversation { list-style: none; padding: 0; }
+
+/* The team's page (app/team): wider tables. */
+main.wide { max-width: 90rem; }
+pre.detail { white-space: pre-wrap; word-break: break-all; margin: 0; font-size: 0.85em; }

@@ -12,6 +12,14 @@
 import { createServerClient } from '@supabase/ssr';
 import { NextResponse, type NextRequest } from 'next/server';
 import { API_CSP, contentSecurityPolicy, NO_STORE, STATIC_SECURITY_HEADERS, supabaseOrigin } from './server/headers';
+import { isTeam, isTeamPagePath } from './server/team/members';
+
+/**
+ * REQ-PROD-79: the team's pages are served at /team/... to the people named in TEAM_MEMBERS only, by a rewrite to where
+ * they are built (app/vfteam/...). For anyone else nothing is rewritten, and /team/... is an address no page has: the
+ * answer is Next's own answer for an address that does not exist, byte for byte (but its per-request nonce).
+ */
+const TEAM_PAGES_BUILT_AT = '/vfteam';
 
 const PUBLIC_PAGES = new Set(['/sign-in', '/sign-up', '/forgot-password', '/reset-password']);
 const PUBLIC_PREFIXES = ['/auth/'];
@@ -48,6 +56,7 @@ export async function proxy(request: NextRequest) {
   const url = process.env.SUPABASE_URL?.trim().replace(/\/+$/, '');
   const key = (process.env.SUPABASE_PUBLISHABLE_KEY || process.env.SUPABASE_ANON_KEY)?.trim();
   let signedIn = false;
+  let claims: { sub?: unknown; email?: unknown } | null = null;
   if (url && key) {
     const supabase = createServerClient(url, key, {
       cookies: {
@@ -65,6 +74,18 @@ export async function proxy(request: NextRequest) {
     // Nothing between createServerClient and getClaims (Supabase's guide).
     const { data } = await supabase.auth.getClaims();
     signedIn = Boolean(data?.claims?.sub) && data?.claims?.role === 'authenticated';
+    claims = signedIn ? (data?.claims as { sub?: unknown; email?: unknown }) : null;
+  }
+
+  // The team's pages, for a signed-in person on the team (and only then): served from where they are built.
+  if (signedIn && isTeamPagePath(pathname) && isTeam(String(claims?.sub ?? ''), typeof claims?.email === 'string' ? claims.email : null)) {
+    const to = request.nextUrl.clone();
+    to.pathname = `${TEAM_PAGES_BUILT_AT}${pathname.slice('/team'.length)}`;
+    const headers = new Headers(request.headers);
+    headers.set('content-security-policy', csp);
+    const r = NextResponse.rewrite(to, { request: { headers } });
+    response.cookies.getAll().forEach((c) => r.cookies.set(c));
+    return secured(r, csp, pathname);
   }
 
   if (signedIn || isPublic(pathname)) return secured(response, csp, pathname);

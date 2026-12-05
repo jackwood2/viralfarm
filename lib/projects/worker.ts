@@ -130,6 +130,9 @@ interface Provenance {
   renders: Map<string, RenderArgs>;
 }
 
+/** What a turn handed over at a normal stop of the worker shows the creator (its outcome `handed_over`). */
+export const HANDED_OVER_MESSAGE = 'The work went on with another of our workers, from where it was saved.';
+
 /** Where the render tool writes a final, relative to the workspace (lib/runner's VIDEO_NAMES.final). */
 const FINAL_PATH = `${WORKSPACE.renders}/final.mp4`;
 
@@ -193,8 +196,8 @@ export class ProjectWorker {
   > {
     return atomically(this.o.pool, async (tx) => {
       const { rows } = await tx.query(
-        `select id, creator_id, status, work_input_id, session_id, fence, lease_holder from public.projects
-          where (status = 'queued' or (status = 'running' and lease_expires_at < now()))
+        `select id, creator_id, status, work_input_id, session_id, fence, lease_holder, deleted_at from public.projects
+          where ((status = 'queued' and deleted_at is null) or (status = 'running' and lease_expires_at < now()))
             and ($1::uuid is null or creator_id = $1)
           order by queued_at nulls last, updated_at
           limit 1 for update skip locked`,
@@ -208,13 +211,15 @@ export class ProjectWorker {
         if (t) crashed.push(t);
         // REQ-PROD-74: the creator asked to stop the turn whose worker died: the work does not go on; the project waits
         // for them (closed as crashed above, raised and costed as any crash).
-        if (t && (await tx.query(`select 1 from public.project_stop_requests where turn_id = $1`, [t])).rows.length) {
+        // REQ-PROD-78: a project deleted while its worker was dead is the same: its turn is closed (as any crash) and it
+        // is not worked on again.
+        if (p.deleted_at !== null || (t && (await tx.query(`select 1 from public.project_stop_requests where turn_id = $1`, [t])).rows.length)) {
           await tx.query(
             `update public.projects set status = 'awaiting_input', work_input_id = null, lease_token = null, lease_holder = null, lease_expires_at = null where id = $1`,
             [p.id],
           );
           this.log({ event: 'turn.stopped_after_crash', projectId: p.id, turnId: t });
-          return { stoppedAfterCrash: true as const, projectId: p.id, turnId: t, crashed };
+          return { stoppedAfterCrash: true as const, projectId: p.id, turnId: t ?? '', crashed };
         }
       }
 
@@ -297,10 +302,12 @@ export class ProjectWorker {
 
   /**
    * drain(): the turn stopped right after a save point is closed and its project queued again, in one transaction fenced
-   * on this claim (nothing is written if the lease was lost). The turn is closed as `crashed` (the only outcome the schema
-   * has for a turn that ends without a result) with `ours`, what it was charged, and what was charged after its last save
-   * (nothing: it stopped at that save) as lost; no alert is raised (it was not a fault); the creator is told only that the
-   * work went on. The input counts as delivered if the conversation's record grew, so the next turn resumes it.
+   * on this claim (nothing is written if the lease was lost). The turn is closed with its own outcome, `handed_over`
+   * (supabase/migrations/20261205110100_turn_handed_over.sql; docs/DECISIONS-REVIEW.md R-7): not a crash, so it is in no
+   * crash report and no refund is offered for it; nothing is raised; it records what it was charged, and nothing as lost
+   * (it stopped at a save point: nothing after it is done or charged again). The creator is told only that the work went
+   * on. The input counts as delivered if the conversation's record grew, so the next turn resumes it. A project deleted
+   * meanwhile (REQ-PROD-78) is not queued again: it waits, and nobody carries it on.
    */
   private async handOver(c: Claim): Promise<'handed_over' | 'lease_lost'> {
     const r = await atomically(this.o.pool, async (tx) => {
@@ -312,23 +319,24 @@ export class ProjectWorker {
       const t = (await tx.query(`select * from public.project_turns where id = $1 and ended_at is null for update`, [c.turnId])).rows[0];
       if (!t) return 'lease_lost' as const;
       const cost = await chargedSince(tx, c.projectId, int(t.credit_mark));
-      const lost = await chargedSince(tx, c.projectId, int(t.last_save_credit_mark ?? t.credit_mark));
       const grew = (await tx.query(`select exists (select 1 from public.project_session_entries where project_id = $1 and seq > $2) as g`, [c.projectId, int(t.session_mark)])).rows[0].g;
       if (grew) await tx.query(`update public.project_inputs set delivered = true where id = $1 and not delivered`, [t.input_id]);
       await tx.query(
-        `update public.project_turns set ended_at = now(), outcome = 'crashed', ours = true,
+        `update public.project_turns set ended_at = now(), outcome = 'handed_over', ours = true,
                 outcome_detail = $2::jsonb, internal_reason = $3,
-                cost_usd_micros = $4, micro_credits = $5, lost_cost_usd_micros = $6, lost_micro_credits = $7
+                cost_usd_micros = $4, micro_credits = $5
           where id = $1`,
         [
           t.id,
-          JSON.stringify({ message: 'The work went on with another of our workers, from where it was saved.' }),
+          JSON.stringify({ message: HANDED_OVER_MESSAGE }),
           `handed over at a save point: worker ${this.o.workerId} was stopping`,
-          cost.usd, cost.credits, lost.usd, lost.credits,
+          cost.usd, cost.credits,
         ],
       );
       await tx.query(
-        `update public.projects set status = 'queued', lease_token = null, lease_holder = null, lease_expires_at = null where id = $1`,
+        `update public.projects set status = case when deleted_at is null then 'queued' else 'awaiting_input' end,
+                work_input_id = case when deleted_at is null then work_input_id end,
+                lease_token = null, lease_holder = null, lease_expires_at = null where id = $1`,
         [c.projectId],
       );
       return 'handed_over' as const;
@@ -868,9 +876,12 @@ export class ProjectWorker {
         );
         if (result) await tx.query(`update public.project_inputs set delivered = true where id = $1 and not delivered`, [c.workInput.id]);
         // A stopped turn leaves the project waiting for the creator (REQ-PROD-74): nothing to resume, nothing raised.
+        // REQ-PROD-78: a project deleted while this turn ran (its stop was asked with the deletion) only ever waits: it is
+        // not paused for credits (the resume sweep would take it) and has no failure to try again.
         const status = outcome.kind === 'out_of_credits' ? 'paused_no_credits' : outcome.kind === 'failed' ? 'failed' : 'awaiting_input';
         await tx.query(
-          `update public.projects set status = $2, work_input_id = case when $2 = 'awaiting_input' then null else work_input_id end,
+          `update public.projects set status = case when deleted_at is not null then 'awaiting_input' else $2 end,
+                  work_input_id = case when $2 = 'awaiting_input' or deleted_at is not null then null else work_input_id end,
                   session_id = coalesce($3, session_id), lease_token = null, lease_holder = null, lease_expires_at = null
             where id = $1`,
           [c.projectId, status, result?.sessionId ?? null],

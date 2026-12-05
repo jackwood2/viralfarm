@@ -14,10 +14,13 @@ import type pg from 'pg';
 
 export interface ProjectListItem { id: string; title: string | null; status: ProjectStatus; createdAt: string }
 
-/** The creator's projects, newest first. */
+/** The creator's projects, newest first. A project marked deleted is not listed (REQ-PROD-78). */
 export async function listProjects(db: Db, input: { creatorId: string }): Promise<ProjectListItem[]> {
   if (!isUuid(input.creatorId)) throw new ProjectsError('creatorId must be a UUID', 'invalid');
-  const { rows } = await db.query(`select id, title, status, created_at from public.projects where creator_id = $1 order by created_at desc, id`, [input.creatorId]);
+  const { rows } = await db.query(
+    `select id, title, status, created_at from public.projects where creator_id = $1 and deleted_at is null order by created_at desc, id`,
+    [input.creatorId],
+  );
   return rows.map((r) => ({ id: r.id, title: r.title, status: r.status, createdAt: (r.created_at as Date).toISOString() }));
 }
 
@@ -38,7 +41,10 @@ export type ConversationItem =
       video: { fileId: string; live: boolean } | null;
     };
 
-/** What was sent and what came back, in order. A crashed turn shows only that the work was interrupted and went on. */
+/**
+ * What was sent and what came back, in order. A crashed turn shows only that the work was interrupted and went on; a turn
+ * handed over at a normal stop of a worker, only that the work went on.
+ */
 export async function conversation(db: Db, input: { projectId: string; creatorId: string }): Promise<ConversationItem[]> {
   await assertOwner(db, input.projectId, input.creatorId);
   const inputs = (await db.query(
@@ -68,7 +74,7 @@ export async function conversation(db: Db, input: { projectId: string; creatorId
     const d = (t.outcome_detail ?? {}) as Record<string, string | undefined>;
     const text =
       t.outcome === 'question' ? d.text ?? null
-      : t.outcome === 'failed' || t.outcome === 'crashed' || t.outcome === 'stopped' ? d.message ?? null
+      : t.outcome === 'failed' || t.outcome === 'crashed' || t.outcome === 'stopped' || t.outcome === 'handed_over' ? d.message ?? null
       : t.outcome === 'out_of_credits' ? 'Your credit balance ran out, so the work is paused and saved.'
       : null;
     items.push({

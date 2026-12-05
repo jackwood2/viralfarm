@@ -46,10 +46,10 @@ export async function projectsView(creatorId: string) {
     `select p.id, p.title, p.status, p.created_at,
             exists (select 1 from public.project_files f where f.project_id = p.id and f.kind = 'video' and f.deleted_at is null) as has_video,
             (select t.outcome from public.project_turns t
-              where t.project_id = p.id and t.ended_at is not null and t.outcome <> 'crashed'
+              where t.project_id = p.id and t.ended_at is not null and t.outcome not in ('crashed', 'handed_over')
               order by t.ended_at desc, t.started_at desc limit 1) as last_outcome
        from public.projects p
-      where p.creator_id = $1
+      where p.creator_id = $1 and p.deleted_at is null
       order by p.created_at desc, p.id`,
     [creatorId],
   );
@@ -81,7 +81,7 @@ export async function projectStamp(creatorId: string, projectId: string): Promis
             (select max(v.version) from public.project_code_versions v where v.project_id = p.id) as version,
             (select count(*) from public.project_stop_requests s where s.project_id = p.id) as stops,
             (select max(c.id) from public.credit_entries c where c.creator_id = p.creator_id) as credit
-       from public.projects p where p.id = $1 and p.creator_id = $2`,
+       from public.projects p where p.id = $1 and p.creator_id = $2 and p.deleted_at is null`,
     [projectId, creatorId],
   );
   if (!rows.length) return null;
@@ -116,7 +116,7 @@ function agentLine(i: AgentLine) {
 export async function projectView(creatorId: string, projectId: string) {
   const db = pool();
   const s = await projectState(db, { projectId, creatorId }); // not_found for another creator's project
-  const title = (await db.query(`select title from public.projects where id = $1 and creator_id = $2`, [projectId, creatorId])).rows[0]?.title ?? null;
+  const title = (await db.query(`select title from public.projects where id = $1 and creator_id = $2 and deleted_at is null`, [projectId, creatorId])).rows[0]?.title ?? null;
   const lines = (await conversation(db, { projectId, creatorId })).map((i) => (i.from === 'creator' ? creatorLine(i) : agentLine(i)));
   // REQ-PROD-75: an earlier version is offered to be made again only if it was once made into a video (its render request
   // is kept); lib/projects refuses the others.
@@ -207,15 +207,19 @@ export async function creditsView(creatorId: string) {
 /**
  * What each project used, in credits only (REQ-PROD-76, 77), from ONE query: the credits deducted by kind (a voice
  * return counts under voice, as lib/credits' projectReport counts it) and the credits given back, for the creator's
- * entries of each of their projects. The provider's cost is not even read here.
+ * entries of each of their projects. The provider's cost is not even read here. Deleted projects (REQ-PROD-78) are not
+ * listed one by one: what they used is one line, "Deleted projects", so the table still accounts for every charge.
  */
 async function spendingByProject(creatorId: string) {
   const { rows } = await pool().query(
-    `select p.id, p.title,
-            coalesce(e.model, 0)::bigint as model, coalesce(e.voice, 0)::bigint as voice,
-            coalesce(e.renderer, 0)::bigint as renderer, coalesce(e.screening, 0)::bigint as screening,
-            coalesce(e.refunded, 0)::bigint as refunded
-       from public.projects p
+    `select case when p.deleted_at is null then p.id::text else 'deleted' end as id,
+            case when p.deleted_at is null then p.title else 'Deleted projects' end as title,
+            sum(coalesce(p.model, 0))::bigint as model, sum(coalesce(p.voice, 0))::bigint as voice,
+            sum(coalesce(p.renderer, 0))::bigint as renderer, sum(coalesce(p.screening, 0))::bigint as screening,
+            sum(coalesce(p.refunded, 0))::bigint as refunded, max(p.created_at) as created_at
+       from (select p.id, p.title, p.deleted_at, p.created_at,
+                    e.model, e.voice, e.renderer, e.screening, e.refunded
+               from public.projects p
        left join (
          select project_id,
                 sum(-micro_credits) filter (where kind = 'model') as model,
@@ -228,8 +232,9 @@ async function spendingByProject(creatorId: string) {
             and kind in ('model', 'voice', 'voice_return', 'renderer', 'screening', 'refund')
           group by project_id
        ) e on e.project_id = p.id
-      where p.creator_id = $1
-      order by p.created_at desc, p.id`,
+      where p.creator_id = $1) p
+      group by 1, 2
+      order by (case when max(p.deleted_at) is null then 0 else 1 end), max(p.created_at) desc, 1`,
     [creatorId],
   );
   return rows.map((r) => {

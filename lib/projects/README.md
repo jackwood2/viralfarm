@@ -39,7 +39,33 @@ At a balance of zero or below, nothing is screened or queued and only `add_credi
   own header and must be the size asked for (the reducer is not trusted). Refused past `REFERENCE_MAX_COUNT`
   (counted again under the project's row lock).
 - `sendInput({db, store, screener, env}, {projectId, creatorId, input})` → `{ok: true, inputId}` or
-  `{ok: false, reason: 'refused' (with the creator-facing reason) | 'no_credits' | 'screening_failed'}`.
+  `{ok: false, reason: 'refused' (with the creator-facing reason) | 'no_credits' | 'screening_failed'}`. A send while work
+  is queued or running, or while another message of the creator's is being screened for the project, is refused
+  (`not_allowed`, `BUSY_MESSAGE` for the latter) BEFORE any screening request: nothing is charged (REQ-PROD-74;
+  docs/DECISIONS-REVIEW.md R-9). The project is taken for the message being screened under its row lock
+  (`projects.sending_input_id`, `sending_until`; `supabase/migrations/20261205110200_project_sending.sql`), given back
+  when the message is queued, refused or failed, and lapses by itself after `SEND_HOLD_SECONDS` (600). A resume and a
+  remake wait for it too.
+- `deleteProject({db, store, env, stopWaitMs?}, {projectId, creatorId, deletedBy})` (`REQ-PROD-78`, `delete.ts`): in one
+  transaction, queued work is taken off the queue, a running turn is asked to stop (the existing stop), a pause for
+  credits is ended, and the project is marked deleted (`deleted_at`, `deleted_by` = the Supabase user id that asked);
+  then it waits up to `stopWaitMs` (`DELETE_STOP_WAIT_MS`, 30 s) for a running turn to end. From then on `assertOwner`
+  and `lockProject` (every read, send, re-make, stop, reference, link of this module) and `listProjects` treat it as not
+  found for everyone; the worker never claims its work (a dead worker's open turn is closed as crashed and the project
+  waits); a turn that ends anyway leaves it waiting; the database refuses to queue or claim it again; the creators' RLS
+  hides its rows. Nothing is removed unless `PROJECT_DELETE_REMOVES_CONTENT` is on (`deleteRemovesContent(env)`: off by
+  default; on/off words only). With it on, `removeProjectContent({db, store}, projectId)` → `'done' | 'pending'`: every
+  object under `projects/<id>/` removed from the store; `project_code_versions`, `project_sessions`,
+  `project_session_entries` rows deleted; `project_inputs.payload` (`'{}'`, a remake keeps its version) and
+  `refusal_reason` (`'[removed]'`), `project_turns.outcome_detail` (`'{}'`) and `internal_reason`,
+  `project_files.render_request`, `project_commands.command` (`''`), `projects.title` and `session_id` emptied; every
+  file row marked deleted and purged; `content_removed_at` written last. KEPT: every credit entry, model call, container
+  record, media link, stop request and alert, and of the emptied rows their ids, kinds, times, costs, sizes, hashes and
+  outcomes. Safe to repeat; resumes after a crash half-way (storage first, then one transaction); `'pending'` while a
+  turn is open. `removeDeletedProjectsContent({db, store}, {limit?})`: the same for every project marked and not yet
+  removed (for a later job; nothing schedules it). The database allows the removal only for a project marked deleted and
+  only in a transaction that sets `viralfarm.remove_project_content` to its id
+  (`supabase/migrations/20261205110000_project_deletion.sql`).
 - `projectState(db, {projectId, creatorId})` — status, what the agent last showed (or the pause / failure
   message), the last refusal, the latest video's storage key, the latest code version, references, the
   balance, and `mayDo`.
@@ -108,7 +134,10 @@ At a balance of zero or below, nothing is screened or queued and only `add_credi
   earlier creator text in its own block; lib/runner's message does the same for the input.
 - `PostgresSessionRecordStore` — the contract's `SessionRecordStore` on Postgres.
 - The team: `crashReports(db, {since?, projectId?})`, `refundCrash(db, {turnId, givenBy, reason,
-  microCredits?})`.
+  microCredits?})`. A turn handed over at a normal stop of the worker (`ProjectWorker.drain`) is recorded with its own
+  outcome `handed_over` (`HANDED_OVER_MESSAGE` shown; what it was charged recorded, nothing as lost; no alert; in no crash
+  report; not refundable as a crash; `supabase/migrations/20261205110100_turn_handed_over.sql`, docs/DECISIONS-REVIEW.md
+  R-7). Real crashes stay `crashed`.
 
 ## Guaranteed (tested)
 
@@ -128,6 +157,8 @@ At a balance of zero or below, nothing is screened or queued and only `add_credi
 | `REQ-TECH-90` | `tests/project-store.spec.ts`, `tests/project-store-supabase.spec.ts`; on the real project `tests/req-tech-90.spec.ts` (`SUPABASE_REMOTE_TESTS=1`) | the store's suite (`tests/helpers/project-store-suite.ts`) on the folder, on a local stand-in of the Storage API, and on the real project; a visitor, another creator and the owner, each through the Storage API with the publishable key and their own token, cannot list, read, sign or write the bucket; no storage policy names `anon`, `authenticated` or PUBLIC; a link signed for the owner works for `MEDIA_LINK_SECONDS` and then fails, another creator gets none; deleting a project's files removes them; retries with a limit, nothing secret in an error, a 60 MB file up and down with about 1 MB held |
 | `REQ-PROD-74` (stop, step), `REQ-PROD-69`/`75` (remake) | `tests/projects-stop-step-remake.spec.ts` | a running turn stopped within about a second, charges kept, files saved, `stopped` recorded, nothing raised, the same conversation goes on; a stop after the work ended keeps what was shown; a queued project taken off the queue; a dead worker's stopped turn not carried on; the step's label for every tool (a name inherited by every object reads as an unknown tool) and never a secret part; a remake renders that version's files with its recorded request, charged by the render tool, latest video under that version, no agent turn, no new version; refused when already latest, never rendered, at zero; paused when the render is refused for credits and resumed; stoppable; a remake of an earlier version keeps another version's undelivered, paid final (row, object, bytes) and the next turn delivers it without paying; a remake of the version whose final is kept delivers that final with nothing rendered or charged; a lost paid final is dropped, raised and rendered again; a storage error that may pass charges nothing |
 | `REQ-TECH-90`/`80` (counting) | `tests/projects-media-usage.spec.ts` | one `project_media_links` row per link handed out, none for a refusal, no link when it cannot be recorded; `mediaUsage` per creator and project (links, bytes, stored bytes, byte-hours); purge stops the count; the table team-only and append-only (owner included); `MEDIA_LINK_SECONDS` ceiling 900; the local link signer |
+| `REQ-PROD-78` | `tests/req-prod-78.spec.ts` (the real bucket with `SUPABASE_REMOTE_TESTS=1`) | another creator cannot delete; marked (when, by whom); not listed; every read, send, re-make, stop, reference, link and delete not found for the creator and another; nothing removed with the switch off; with it on, storage, versions and the record gone, inputs, turns, files and commands emptied, every charge, cost, link count and report unchanged; safe to repeat; resumed after a crash in storage or inside the rows' transaction; a running turn stopped first; queued work never claimed; a dead worker's turn closed as crashed; pending while a turn is open; the database's guards (no removal unnamed, none of a live project, no charge record); RLS hides it; the web app's button, routes, pages and local links |
+| R-7, R-9 (`REQ-PROD-74`) | `tests/projects-handover-busy.spec.ts` | a handed-over turn: `handed_over`, charged once, nothing lost, no alert, no crash report, not refundable, carried on in the same conversation; a real crash unchanged; a send while working or while another is screened: refused before screening, no request, no charge; the hold given back however screening ends, lapsing by itself |
 | grants, RLS, guards | `tests/projects-db.spec.ts` | under plain Postgres and both Supabase default-privilege set-ups: private trigger functions, no sequence privilege for API roles, service_role without DELETE/TRUNCATE/REFERENCES/TRIGGER, the library working as service_role; a creator reads only their own projects and never a cost, a watermark, a lease token, an internal reason or the record; closed turns, inputs, versions and files change only as allowed; nothing deleted or truncated, the owner included |
 
 Media helpers: `tests/projects-media.spec.ts`.
@@ -265,8 +296,11 @@ so). A recorded video the worker moved meanwhile is left where it is.
 - Charging for what is stored and sent: it is counted (`project_media_links`, `mediaUsage`), not priced (the owner's
   open decision, `REQ-TECH-80`). What a link actually sends is the provider's to count (a link may be fetched in part,
   or more than once while it lives); the record holds what one full fetch sends.
-- Deleting a project's ROWS (the tables refuse deletes); `removeProjectFiles` removes its files only. Deleting a single
-  reference; retention of the conversation record (it grows for ever).
+- Deleting a single reference; retention of the conversation record of a live project (it grows for ever); a schedule
+  for `removeDeletedProjectsContent` (and how long after deletion it should run: docs/DECISIONS-REVIEW.md R-46); deleting
+  an account (the team's action, not built). A link to a deleted project's file signed by Supabase before the deletion
+  works until it expires (`MEDIA_LINK_SECONDS`, at most 900) unless the content was removed: a signed link cannot be
+  revoked (the local store's links are refused by the app at once).
 - A sweep that reports a crashed turn when no worker claims anything: a crash is found when the next
   claim runs (any worker's `runOnce` claims a project whose lease ran out), so a project is reported as
   soon as any worker is running.

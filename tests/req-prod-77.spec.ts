@@ -8,7 +8,8 @@ import { pageFetch, startProject, startWebApp, waitStatus, ROOT, type WebApp } f
 import { scriptedWorker } from './helpers/web-scripted-worker';
 
 let h: WebApp;
-beforeAll(async () => { h = await startWebApp('prod77'); }, 600_000);
+// A team is named (REQ-PROD-79), so the team's page exists on this server: the creator must still get nothing of it.
+beforeAll(async () => { h = await startWebApp('prod77', { env: { TEAM_MEMBERS: 'team-77@example.com' } }); }, 600_000);
 afterAll(async () => { await h?.close(); });
 
 let creator: Awaited<ReturnType<WebApp['signedIn']>>;
@@ -90,6 +91,11 @@ describe('REQ-PROD-77: what the creator sees, and what they never see', () => {
     bodies.push((await pageFetch(creator.page, `/api/projects/${otherProject}/stop`, { json: {} })).text);
     bodies.push(JSON.stringify(await pageFetch(creator.page, '/api/payments/checkout', { json: { kind: 'pack', pack: 'nope' } })));
     bodies.push(JSON.stringify(await pageFetch(creator.page, '/api/projects', { json: {} })));
+    // The team's page and route (REQ-PROD-79), asked for by a creator: nothing of the team's fields comes back.
+    for (const u of ['/team', `/team/creators/${creator.creatorId}`, '/api/team/refund']) bodies.push(`${u} ${JSON.stringify(await pageFetch(creator.page, u))}`);
+    const teamTry = await pageFetch(creator.page, '/api/team/refund', { json: { creatorId: creator.creatorId, token: randomUUID(), credits: '100', reason: 'myself' } });
+    expect(teamTry.status).toBe(404);
+    bodies.push(JSON.stringify(teamTry));
     for (const p of ['/', '/credits', ...projects.map((id) => `/projects/${id}`)]) {
       await creator.page.goto(p);
       bodies.push(`${p} ${await creator.page.content()}`);
@@ -99,12 +105,16 @@ describe('REQ-PROD-77: what the creator sees, and what they never see', () => {
       'provider_cost', 'providerCost', 'UsdMicros', 'usd_micros', 'costUsd', 'cost_usd', 'margin', 'difference', 'creditsValue',
       'credits_per_usd', 'creditsPerUsd', 'covers', 'storage_key', 'storageKey', 'internal_reason', 'internalReason', 'INTERNAL-REASON-77',
       'lease_token', 'session_id', 'sessionId', 'stripe_customer', 'cus_', 'sub_', 'in_',
+      // the team's fields (REQ-PROD-79: the team's code path is apart from the creator's)
+      'refund_by', 'refundBy', 'givenBy', 'resolved_by', 'resolvedBy', 'team_actions', 'alert_resolutions', 'actor_', 'vfteam',
+      'team-77@example.com', 'TEAM_MEMBERS', 'project_turn_failed',
       h.env.DATABASE_URL, h.env.SCREENING_SECRET, h.env.MEDIA_LINK_SECRET, h.env.STRIPE_SECRET_KEY, h.env.STRIPE_WEBHOOK_SECRET,
       new URL(h.env.DATABASE_URL).password,
       other.creatorId, other.userId, other.email, otherProject, 'OTHER-CREATOR-TITLE-77',
     ];
     // (CSS's own "margin:" in the pages' styles is not a margin of ours.)
-    const allButCss = all.replace(/\\?"?margin(-[a-z]+)?\\?"?\s*:/gi, '');
+    // (and the inline styles of Next's own not-found page, escaped once or twice inside JSON)
+    const allButCss = all.replace(/\\*"?margin(-[a-z]+)?\\*"?\s*:/gi, '');
     const hits = forbidden.filter((f) => (f === 'in_' || f === 'sub_' || f === 'cus_' ? new RegExp(`\\b${f}[A-Za-z0-9]{8,}`).test(allButCss) : allButCss.includes(f)));
     const near = hits.map((f) => { const i = allButCss.indexOf(f); return `${f}: ${allButCss.slice(Math.max(0, i - 80), i + 80)}`; });
     expect(near.join("\n----\n")).toBe("");
@@ -112,7 +122,8 @@ describe('REQ-PROD-77: what the creator sees, and what they never see', () => {
     // Values, not only names (fix round of 2026-12-05, item 5): the spending table shows each kind's credits as
     // lib/credits counts them, and no answer holds this creator's provider costs or margins in any form a page could
     // print them (millionths of a dollar, dollars to four or six places), nor an internal path or a stack.
-    const creditsAnswer = await pageFetch(creator.page, '/api/credits');
+    const creditsAnswer = await pageFetch(creator.page, "/api/credits");
+    if (!creditsAnswer.json?.spending) throw new Error(`credits answer: ${creditsAnswer.status} ${creditsAnswer.text.slice(0, 300)}`);
     const values: string[] = [];
     for (const id of projects) {
       const r = await projectReport(h.db.pool, id, { creatorId: creator.creatorId });

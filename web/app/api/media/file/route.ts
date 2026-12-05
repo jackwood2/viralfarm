@@ -2,13 +2,15 @@
 // it (LocalLinkSigner: the stand-in, on this machine, for Supabase Storage's signed links; REQ-PROD-75, REQ-TECH-90).
 // The token names the object and its expiry under an HMAC (MEDIA_LINK_SECRET); it was handed out only by lib/projects'
 // videoLink, after the ownership check, and counted. Like a Supabase link it is a bearer link until it expires (and,
-// here, the proxy also asks for a signed-in session). On the Supabase store this route does not serve anything: the
+// here, the proxy also asks for a signed-in session). A file of a project marked deleted is refused (404) whatever the
+// link (REQ-PROD-78). On the Supabase store this route does not serve anything: the
 // links point at Supabase. Answers byte ranges, so a player can seek.
 import fs from 'node:fs';
 import { openLocalLink } from '@backend/projects';
 import { HttpError, errorResponse } from '@/server/http';
 import { localStore } from '@/server/store';
 import { config } from '@/server/config';
+import { pool } from '@/server/db';
 
 export const dynamic = 'force-dynamic';
 
@@ -21,6 +23,11 @@ export async function GET(req: Request): Promise<Response> {
     const q = new URL(req.url).searchParams;
     const l = openLocalLink(config().mediaSecret, q.get('t'));
     if (!l.ok) throw new HttpError(l.why === 'expired' ? 410 : 403, l.why === 'expired' ? 'This link has expired. Reload the project\'s page for a new one.' : 'This link is not valid.');
+    // REQ-PROD-78: a link to a file of a deleted project is refused as if the file did not exist, even within its life.
+    const project = /^projects\/([0-9a-f-]{36})\//.exec(l.key)?.[1];
+    if (!project) throw new HttpError(404, 'Not found.');
+    const live = await pool().query(`select 1 from public.projects where id = $1 and deleted_at is null`, [project]);
+    if (!live.rows.length) throw new HttpError(404, 'Not found.');
     if (!(await local.has(l.key))) throw new HttpError(404, 'Not found.');
     const size = await local.size(l.key);
     const head: Record<string, string> = {
