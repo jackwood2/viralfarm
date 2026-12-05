@@ -58,7 +58,9 @@ describe('REQ-TECH-90: links, attacked', () => {
     expect(signs()).toBe(before);
   });
 
-  it('FAULT (medium): what a signed link sends is recorded nowhere per creator (REQ-TECH-90: "What is stored and sent is counted per creator so its cost can be charged"; REQ-TECH-80)', async () => {
+  // Was: 'FAULT (medium): what a signed link sends is recorded nowhere per creator ...' (closed in 7c6ab58:
+  // project_media_links; re-judged in docs/verification/web-and-fixes-2026-12-05.md).
+  it('a signed link is recorded per creator with what it may send (REQ-TECH-90: "What is stored and sent is counted per creator so its cost can be charged"; REQ-TECH-80)', async () => {
     const before = await rowCounts();
     const v = await videoLink({ db: w.t.pool, links: store, env }, { projectId: x.projectId, creatorId: x.creatorId });
     await referenceLink({ db: w.t.pool, links: store, env }, { projectId: x.projectId, creatorId: x.creatorId, referenceId: x.referenceId });
@@ -69,10 +71,17 @@ describe('REQ-TECH-90: links, attacked', () => {
     expect(grew, 'no table records a signed link or the bytes it may send').not.toEqual([]);
   });
 
-  it('RISK (low): MEDIA_LINK_SECONDS has no ceiling: a ten-year link is signed without complaint', async () => {
-    const tenYears = String(10 * 365 * 24 * 3600);
-    const v = await videoLink({ db: w.t.pool, links: store, env: { ...env, MEDIA_LINK_SECONDS: tenYears } }, { projectId: x.projectId, creatorId: x.creatorId });
-    expect(new Date(v.expiresAt).getTime() - Date.now()).toBeGreaterThan(9 * 365 * 24 * 3600 * 1000);
+  // Was: 'RISK (low): MEDIA_LINK_SECONDS has no ceiling: a ten-year link is signed without complaint' (7c6ab58 added a
+  // ceiling of 900 s on purpose; re-judged in docs/verification/web-and-fixes-2026-12-05.md).
+  it('MEDIA_LINK_SECONDS has a ceiling: a ten-year (or 901 s) link is refused and nothing signed; 900 s is signed', async () => {
+    const before = await rowCounts();
+    for (const s of [String(10 * 365 * 24 * 3600), '901']) {
+      const e = await videoLink({ db: w.t.pool, links: store, env: { ...env, MEDIA_LINK_SECONDS: s } }, { projectId: x.projectId, creatorId: x.creatorId }).catch((err) => err);
+      expect(e.code).toBe('config');
+    }
+    expect(await rowCounts()).toEqual(before);
+    const v = await videoLink({ db: w.t.pool, links: store, env: { ...env, MEDIA_LINK_SECONDS: '900' } }, { projectId: x.projectId, creatorId: x.creatorId });
+    expect(new Date(v.expiresAt).getTime() - Date.now()).toBeLessThanOrEqual(900_000 + 2_000);
   });
 
   it('RISK (medium): no operation deletes a project: after its files are removed its rows still say a video is kept, it is still listed, and only a link request finds the gap', async () => {

@@ -37,7 +37,9 @@ function payPlanPage(hh: PaymentsHarness, sessionId: string, day: string) {
 }
 
 describe('payments, verify 6: paying twice for one plan', () => {
-  it('FAULT (medium): two plan pages opened before either is paid (two tabs, a double click) both take a subscription; the second charges every month and is only raised', async () => {
+  // Was "FAULT (medium): two plan pages opened before either is paid (two tabs, a double click) both take a subscription;
+  // the second charges every month and is only raised"; closed by e07c0b8 (docs/verification/web-and-fixes-2026-12-05.md).
+  it('a second plan page while one is open expires the first at Stripe (or is refused)', async () => {
     const creatorId = await h.creator();
     const p1 = await startPlanCheckout(h.deps, { creatorId });
     let refused = false;
@@ -65,7 +67,9 @@ describe('payments, verify 6: paying twice for one plan', () => {
     expect(refused || firstExpired, 'a second plan page while one is open must be refused, or the first page expired at Stripe').toBe(true);
   });
 
-  it('FAULT (low): a creator whose renewal failed (past_due) is offered a NEW subscription; when Stripe\'s retry of the old one succeeds, both charge every month', async () => {
+  // Was "FAULT (low): a creator whose renewal failed (past_due) is offered a NEW subscription; when Stripe's retry of the
+  // old one succeeds, both charge every month"; closed by e07c0b8 (docs/verification/web-and-fixes-2026-12-05.md).
+  it('a creator whose renewal failed (past_due) is refused a new plan page (sent to the portal)', async () => {
     const creatorId = await h.creator();
     const s = await subscribe(h, creatorId, '2027-01');
     await h.deliver('invoice.paid', s.inv.id);
@@ -357,7 +361,9 @@ describe('payments, verify 6: the signature and the body', () => {
 });
 
 describe('payments, verify 6: database roles', () => {
-  it('FAULT (low): with a login that may only become service_role (as Supabase\'s own API login does), every notice fails: four reads run on the pool before `set role`', async () => {
+  // Was "FAULT (low): with a login that may only become service_role (as Supabase's own API login does), every notice
+  // fails: four reads run on the pool before `set role`"; closed by e07c0b8 (docs/verification/web-and-fixes-2026-12-05.md).
+  it('with a login that may only become service_role (as Supabase\'s own API login does), a paid notice is granted', async () => {
     const t = await createLedgerTestDb('pv6drole');
     const role = `vf_v6d_login_${process.pid}`;
     const pass = randomBytes(12).toString('hex');

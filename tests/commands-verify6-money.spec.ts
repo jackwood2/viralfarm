@@ -54,7 +54,14 @@ describe('commands, verify 6: money and records', () => {
     await w.session.close('end');
   });
 
-  it('FAULT (low): a block whose charge is slow, then refused, leaves the container running unpaid for the whole wait (the render tool now bounds this; the command clock does not)', async () => {
+  // Was: "FAULT (low): a block whose charge is slow, then refused, leaves the container running unpaid for the whole wait
+  // (the render tool now bounds this; the command clock does not)". Rewritten by the web-and-fixes Verifier
+  // (docs/verification/web-and-fixes-2026-12-05.md): e07c0b8 bounds it. The old test asked for `credits`, but its
+  // session is built without a balance check (`canCover`), so nothing can know the slow charge will be refused; the
+  // container is stopped half a block (here 500 ms) after the charge was made and the command ends `error`, saying the
+  // charge was not confirmed in time. The bound the old test asked for (under one block and a second) is what holds.
+  // With the balance check, as lib/commands' production factory wires it, the command ends `credits` within the grace.
+  it('a block whose charge is slow, then refused: the container is stopped within half a block (no balance check: `error`, "not confirmed in time"; with it: `credits`)', async () => {
     let refusedAt = 0;
     const w = world(async (_c, n) => {
       if (n === 1) return { ok: true, microCredits: 1 };
@@ -66,11 +73,46 @@ describe('commands, verify 6: money and records', () => {
     const t0 = Date.now();
     const r = await w.run('long');
     const ranMs = Date.now() - t0;
-    expect(r.ended).toBe('credits');
-    console.log(`paid: 1 block of 1 s; the container ran ${ranMs} ms (charge answered after ${refusedAt - t0} ms)`);
-    // lib/render's runInBlocks takes `canCover` and `maxUnpaidMs` for exactly this (fix round 6); lib/commands passes
-    // neither, so the container runs until the slow charge answers. Bound asked: one block and a second of grace.
+    console.log(`paid: 1 block of 1 s; the container ran ${ranMs} ms (charge answered after ${refusedAt ? refusedAt - t0 : 'not yet'} ms)`);
+    expect(r.ended).toBe('error');
+    expect((r as { message?: string }).message ?? JSON.stringify(r)).toMatch(/not confirmed in time/);
     expect(ranMs).toBeLessThan(2000);
+    await w.session.close('end');
+
+    // the same with the balance check saying no, as the production factory wires it
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'v7b2-money-'));
+    roots.push(root);
+    const ws = path.join(root, 'ws'); fs.mkdirSync(path.join(ws, 'film'), { recursive: true }); fs.writeFileSync(path.join(ws, 'film', 'film.js'), 'x');
+    fs.mkdirSync(path.join(root, 'scratch'));
+    const host = new FolderHost(); hosts.push(host);
+    host.commands.set('long', () => sleep(20_000).then(() => ({ stdout: 'done' })));
+    const ac = new AbortController();
+    const s2 = new CommandSession({
+      host, config: CFG, canCover: async () => false,
+      chargeBlock: async (_c, n) => { if (n === 1) return { ok: true, microCredits: 1 }; await sleep(4000); return { ok: false, message: 'no' }; },
+      turn: { projectId: 'p', creatorId: 'c', turnId: 't', workspaceDir: ws, scratchDir: path.join(root, 'scratch'), signal: ac.signal, record: async () => {} },
+    });
+    const t1 = Date.now();
+    const r2 = await s2.run({ command: 'long', signal: ac.signal });
+    expect(r2.ended).toBe('credits');
+    expect(Date.now() - t1).toBeLessThan(2000);
+    await s2.close('end');
+  }, 30_000);
+
+  it('RISK: a block whose charge is slow and then WRITTEN after the container was stopped for it: the creator pays a block in which nothing ran (the README says so: at most one block)', async () => {
+    let written = 0;
+    const w = world(async (_c, n) => {
+      if (n === 1) return { ok: true, microCredits: 1 };
+      await sleep(3000);
+      written += 1;
+      return { ok: true, microCredits: 1 };
+    });
+    w.host.commands.set('long', () => sleep(20_000).then(() => ({ stdout: 'done' })));
+    const r = await w.run('long');
+    expect(r.ended).toBe('error');
+    await sleep(3500);
+    expect(written).toBe(1);                         // block 2 written, though the container was gone before it began
+    expect(w.session.chargedMicroCredits).toBe(2);  // both blocks counted against the creator
     await w.session.close('end');
   }, 30_000);
 

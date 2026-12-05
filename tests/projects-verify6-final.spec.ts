@@ -57,7 +57,10 @@ const keepAFinal = (tag: string) => async (c: Ctx) => {
 };
 
 describe('P5-1 after 3ec0430: a kept final that cannot be restored', () => {
-  it('FAULT (low): a passing storage error (not a missing object: the store answers 503 once) while the next turn restores the kept final makes the worker DELETE the intact, paid final, row and object; the creator must pay for the render again, against "the customer never pays twice for one thing"; only a missing object or wrong bytes should drop it', async () => {
+  // Was: 'FAULT (low): a passing storage error (not a missing object: the store answers 503 once) while the next turn
+  // restores the kept final makes the worker DELETE the intact, paid final, ...' (closed in 7c6ab58; re-judged in
+  // docs/verification/web-and-fixes-2026-12-05.md).
+  it('a passing storage error (not a missing object: the store answers 503 once) while the next turn restores the kept final keeps the intact, paid final, row and object; only a missing object or wrong bytes drop it', async () => {
     const p = await newProject();
     expect(await send(p.projectId, p.creatorId, { kind: 'idea', text: 'flaky', wants: 'video' })).toMatchObject({ ok: true });
     let failNext = false;
