@@ -12,7 +12,7 @@ served: `REQ-TECH-93` (restarted when it ends, stopped cleanly, failures visible
 | `scheduler.fly.toml` | App `viralfarm-scheduler`: 1 machine, shared CPU, 512 MB, SIGTERM with 40 s, restart always, no public address |
 | `deploy.sh` | `deploy.sh worker`, `deploy.sh scheduler`, `deploy.sh stop worker` (scale to 0: stops the spending) |
 
-## Cost (spending limit: USD 10, set by Yesh on 2026-12-05)
+## Cost (spending limit: USD 10, shared with the other session; record every spend in docs/COORDINATION.md)
 
 Machines are billed per second while they run. At Fly's published rates (shared-cpu-1x with 256 MB: USD 0.0030 an hour;
 more memory: USD 6 per GB per month; fly.io/pricing-update, read 2026-12-05):
@@ -27,6 +27,12 @@ So USD 10 lasts **about 10 days with everything running**. No public addresses a
 builds on Fly's builder. Check the real spend in Fly's dashboard (Billing) and stop with `deploy.sh stop worker` and
 `deploy.sh stop scheduler` before it reaches the limit. Modal's containers, Anthropic and ElevenLabs are billed by them,
 not by Fly, and are outside this limit.
+
+## Dry until confirmed
+
+The worker runs with `--dry` (scripted model, stand-in voice and renderer: spends nothing) until Yesh confirms real mode
+against the shared database. In dry mode it still needs `DATABASE_URL`, `SCREENING_SECRET`, `AGENT_MODEL`,
+`SCREEN_MODEL` and the store; not the provider keys.
 
 ## Secrets (names only; set with `fly secrets set NAME=value --app <app>`, never in a file in this repository)
 

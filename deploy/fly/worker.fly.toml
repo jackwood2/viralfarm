@@ -15,8 +15,10 @@ kill_timeout = 60
 
 # One worker per machine, so each has its own WORKER_DATA_DIR ("run one worker per WORKER_DATA_DIR").
 # Two machines: `fly scale count worker=2` (deploy.sh does it).
+# --dry until Yesh confirms real mode against the shared database (Yesh, 2026-12-05): a scripted model, stand-in voice
+# and renderer, spends nothing. To go real, drop --dry here and redeploy.
 [processes]
-  worker = "node --import tsx tools/worker/run-worker.ts"
+  worker = "node --import tsx tools/worker/run-worker.ts --dry"
 
 # "restart the worker whenever it ends (any exit code) ... without limit"
 [[restart]]
