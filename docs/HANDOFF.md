@@ -7,7 +7,7 @@ or `RTM.md`, they win.
 
 Written by the Orchestrator session on Yesh's x86 Linux machine (16 cores, 31 GB, RTX 2060, Docker
 with NVIDIA's runtime, Node 22). The rules in `docs/HANDOVER-PROMPT.md` hold: every commit under
-Yesh's name only, no AI attribution; push only when Yesh says "push" (last pushed: ce9020a);
+Yesh's name only, no AI attribution; this session may push THIS branch (`yesh/overnight-2026-12-04`) without asking (Yesh, 2026-12-05: "you can push without asking"); never `main`, never a force-push;
 no shorthand with Yesh (full terms, every new word explained, short, one idea at a time, a
 recommendation with every choice); video quality waits for Yesh's lead; Opus for agents; every
 agent keeps a file in `docs/handover/`. **Requirements first** (decision 93). **Where ElevenLabs

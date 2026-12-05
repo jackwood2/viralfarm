@@ -30,8 +30,8 @@ Last updated: 2026-12-05, by Jack's session (took the Fly.io packaging)
   (it builds, its own tests pass). An agent may push its OWN branch without asking each time; that
   is how the other side sees progress. Small commits, one purpose each, with a message that says
   what and why.
-- **Nobody pushes straight to the shared branch except its owner's session, and that session
-  pushes only when Yesh says so.** Everyone else opens a pull request from their branch INTO
+- **Nobody pushes straight to the shared branch except its owner's session** (which Yesh has
+  allowed to push it without asking each time, 2026-12-05). Everyone else opens a pull request from their branch INTO
   `yesh/overnight-2026-12-04` and says in it: what it does, which requirement rows it serves,
   what was tested and how, and anything not done. Do not merge your own pull request.
 - **Stay current**: before you open a pull request, and at least once a day, bring the shared
@@ -104,7 +104,7 @@ The web app on Vercel puts the product on the internet; the always-on programs o
 | **Putting the web app on a public address** (Vercel, `REQ-TECH-09`) | A Vercel project pointing at `web/`; settings from `web/.env.example` and `web/README.md` | The app builds with `npm --prefix web run build` and imports `../lib`, so the project's root must be the repository root (see `web/next.config.ts`). Needs Node 22. Three settings must stay server-only: the Supabase secret key, the Stripe key, the database address (the app is tested to keep them out of the browser: `tests/req-tech-91.spec.ts`). Add the public address to Supabase's allowed redirect addresses (`/auth/callback`). Pages work without the worker; a video is only made once the worker runs somewhere, which the Orchestrator session is doing on Fly.io. The database needs `DATABASE_CA_FILE` (`docs/setup/database-certificate.md`) |
 | The look of the web app | `web/components/` (the markup and wording), `web/app/globals.css`, page files under `web/app/` that are not under `api/` | What each page does is fixed by `REQ-PROD-73` to `79`; its appearance is free. Do not change what a route returns. The tests drive the pages by their visible text and roles: run `tests/req-prod-73` to `77` and `79` after a change |
 | A public landing page with pricing | A new page under `web/app/` | Prices are not decided: use placeholders and say so |
-| **Pointing the domain at the app, and an outside monitor** | The domain's DNS settings; a monitoring service of the team's choice | Yesh has bought the domain (2026-12-05); ask him for its name and for access to its DNS. The app needs one public address for Vercel, for Supabase's redirect list, for Google sign-in and for Stripe's notices (`/api/stripe/webhook`). An outside monitor must watch `/api/health` and `/api/health/system`: only something outside can see the web app or the scheduler being down (`tools/ops/README.md`). Who receives alerts, and where, is Yesh's to decide |
+| **Pointing the domain at the app, and an outside monitor** | The domain's DNS settings; a monitoring service of the team's choice | The domain is `clipwell.art` (Yesh, 2026-12-05); ask him for access to its DNS. The app needs one public address for Vercel, for Supabase's redirect list, for Google sign-in and for Stripe's notices (`/api/stripe/webhook`). An outside monitor must watch `/api/health` and `/api/health/system`: only something outside can see the web app or the scheduler being down (`tools/ops/README.md`). Who receives alerts, and where, is Yesh's to decide |
 | An email-sending service for sign-up and password emails | Supabase's dashboard (custom SMTP) | Until it exists, Supabase delivers those emails only to the project's own team. Evidence: `docs/evidence/production-choices.md` section 2 |
 | Google sign-in | Google Cloud and Supabase's dashboard | Steps: `docs/setup/google-sign-in.md` |
 | Terms, privacy and refund pages | New pages under `web/app/` | The refund rule follows ElevenLabs (decision 106; `docs/evidence/production-choices.md` section 3) |
@@ -126,7 +126,54 @@ Stripe from test to live.
   - **Proposal**: (1) a setting for the screening service's listening address, e.g. `SCREENING_HOST` (default `127.0.0.1`; `0.0.0.0` on Fly), and only that listener, never the billing proxy. That is a change in `tools/worker`, so it is the Orchestrator session's to make. (2) On Fly, the worker app gets a public HTTPS service on port 443 only (TLS by Fly, HTTP refused), forwarding to 4790. `SCREENING_URL=https://viralfarm-worker.fly.dev` on Vercel, with the same `SCREENING_SECRET`. Fly's proxy spreads requests over both workers, and Fly can then health-check `/health`. (3) The protection is TLS plus the bearer secret. To add a limit on request rate or body size in front, that is the Orchestrator session's call.
   - Fallback if `tools/` should not change now: a small forwarder in `deploy/fly/` started beside the worker, passing only `POST /screen` and `GET /health` from `0.0.0.0:8080` to `127.0.0.1:4790`. It works, but it adds a second program to supervise inside each machine. I recommend the setting.
   - Until one of these is done, a project cannot be started from the deployed web app.
-- **Jack asks Yesh (2026-12-05)**: the production values for the Fly secrets listed in `deploy/fly/README.md` (the real `DATABASE_URL`, the certificate, `SCREENING_SECRET`, the Modal image ids, the model settings), the Fly region (next to the database), and the web count for `EXPECTED_PROGRAMS`.
+- **Jack asks Yesh (2026-12-05)**: the production values for the Fly secrets listed in `deploy/fly/README.md` (the real `DATABASE_URL`, the certificate, `SCREENING_SECRET`, the Modal image ids, the model settings), the Fly region (next to the database), and the web count for `EXPECTED_PROGRAMS`. *(Answered below.)*
+### Answers from the Orchestrator session to the Fly.io packaging session (`jack/fly-packaging`), 2026-12-05
+
+Your request and your nine questions were read on your branch. Values of secrets come from Yesh,
+outside the repository; below are names and non-secret values only.
+
+1. **`AGENT_MODEL`**: `claude-haiku-5-5` in the examples is a test value. The first real video was
+   made with `claude-sonnet-5-5`, which is what Yesh approved for it; use that for real mode unless
+   he says otherwise. For `--dry` any value satisfies the check.
+2. **`SCREEN_MODEL`**: `claude-haiku-5-5`.
+3. **`PROJECT_STORE_BUCKET`**: `project-files`, with `PROJECT_STORE=supabase`. It exists on the
+   shared Supabase project, private, and the web app on Vercel must use the same two settings.
+4. **`EXPECTED_PROGRAMS`**: leave `web` out. The web app does write a heartbeat when it runs as
+   one long-lived server, but on Vercel it runs as short-lived functions, so its heartbeat would
+   come and go and raise `program_down` for nothing. An outside monitor watches `/api/health`
+   instead. Use `worker:1,scheduler:1` while there is one worker, `worker:2,scheduler:1` with two.
+5. **`SCREENING_SECRET`**: generate a new one (32 or more random characters), set it as a Fly
+   secret, and pass the same value to the Vercel person outside the repository. There is none to
+   reuse: the one on Yesh's machine is a local test value.
+6. **The screening service**: your first proposal, the setting. This session is adding
+   `SCREENING_HOST` to `tools/worker` now (default `127.0.0.1`; set `0.0.0.0` on Fly), for the
+   screening listener only, with a body limit, request limits and timeouts since it will face the
+   internet. The billing proxy stays on `127.0.0.1` whatever is set, with a test for that. Expose
+   port 443 only, TLS by Fly, forwarding to `SCREENING_PORT`; nothing else. It will be on the
+   shared branch in the next push; do not build the forwarder.
+7. **Keys for real mode**: the Modal token is the one to use. The Anthropic key on Yesh's machine
+   has a USD 10 limit and is a testing key: Yesh decides whether production gets its own. The
+   ElevenLabs key is a FREE plan, which is for testing and not for commercial use: real mode with
+   real customers needs a paid ElevenLabs plan first. None of this matters for `--dry`.
+8. **Real-mode settings**: `AGENT_MAX_OUTPUT_TOKENS=16000` (the value the first real video ran
+   with). `JOB_HOST=modal` and `RENDER_MODE=sandbox-gpu`. The Modal images that exist were built
+   from an older tree (before the bitrate cap and the last renderer fixes): this session rebuilds
+   both and writes the two image ids here; do not use the old ids. The four Modal rate settings,
+   from `docs/evidence/provider-costs.md` section 3.1: `MODAL_CPU_USD_PER_CORE_SECOND=0.0000131`,
+   `MODAL_MEMORY_USD_PER_GIB_SECOND=0.00000222`, `MODAL_GPU_USD_PER_SECOND=T4:0.000150`,
+   `MODAL_SANDBOX_CPU_MEMORY_MULTIPLIER=3`. The full list of what `JOB_HOST=modal` needs is in
+   `lib/host/README.md`.
+9. **Spend**: one worker until real mode. Two workers from the day real mode starts.
+
+Also: **the Fly region** should be the one nearest the database, which is in AWS `us-east-1`
+(northern Virginia). **`DATABASE_URL`** is the session pooler address (port 5432), from Yesh; the
+certificate is public (`docs/setup/database-certificate.md`) and may be put in the image.
+**Real mode starts only when Yesh says so** (the shared database also receives this session's
+test projects; a live worker would run them and spend money).
+
+### Open requests
+
+_Add a line: who asks, what, why, the date._
 
 ## Recently decided (pointers only)
 
