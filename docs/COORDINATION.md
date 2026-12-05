@@ -13,25 +13,79 @@ Last updated: 2026-12-05, by the Orchestrator session on Yesh's Linux machine
 1. Before you change anything, find your work in "Who holds what". If the part you need is held
    by someone else, do not edit it: add a line under "Requests" and work on something else.
 2. Take a part by adding a row with your name, the folders, what you are doing, and the date.
-3. Work on your own branch. Bring work in through a pull request on GitHub; say in it which
-   requirement rows it serves.
+3. Work on your own branch and bring work in through a pull request ("Branches and pushing"
+   below).
 4. When you stop, remove or update your row, and push this file.
 5. A session cannot see another person's session. This file and GitHub are the only shared
    channel: if it is not written here or in a pull request, the other side does not know it.
 
+## Branches and pushing
+
+- **The shared branch is `yesh/overnight-2026-12-04`** on `github.com/jackwood2/viralfarm`. It
+  is where everything current lives. `main` is behind it and is not to be touched without Yesh.
+- **Start from it, on a branch of your own**: `git fetch origin`, then
+  `git switch -c <your-name>/<short-task> origin/yesh/overnight-2026-12-04`
+  (for example `jack/vercel-deploy`, `sam/fly-packaging`).
+- **Push your own branch often**: after every commit that leaves the work in a consistent state
+  (it builds, its own tests pass). An agent may push its OWN branch without asking each time; that
+  is how the other side sees progress. Small commits, one purpose each, with a message that says
+  what and why.
+- **Nobody pushes straight to the shared branch except its owner's session, and that session
+  pushes only when Yesh says so.** Everyone else opens a pull request from their branch INTO
+  `yesh/overnight-2026-12-04` and says in it: what it does, which requirement rows it serves,
+  what was tested and how, and anything not done. Do not merge your own pull request.
+- **Stay current**: before you open a pull request, and at least once a day, bring the shared
+  branch into yours (`git fetch origin` then `git merge origin/yesh/overnight-2026-12-04`), fix
+  conflicts on your side, and re-run your tests.
+- **This file is the exception to "pull request first"**: to take a part or post a request, a
+  commit that changes ONLY `docs/COORDINATION.md` may be pushed to your own branch and flagged to
+  Yesh, who has it brought across at once. Do not wait on a review to say what you hold.
+- **Commits are in the name of the person responsible.** No "generated with" lines and no AI
+  co-author lines in commits or pull requests (Yesh's rule for this repository).
+- **Never force-push a branch someone else may have pulled. Never rewrite the shared branch.**
+
+## The method: requirements first (this is not optional)
+
+The order is always the same, for a person or an agent:
+
+1. **Find the requirement row** in `docs/REQUIREMENTS.md` that the work serves (each has an id
+   such as `REQ-TECH-09`). If none fits, STOP: the work is new scope. Ask Yesh. Only when he
+   agrees is a row written, with his words and the date as its source, and a matching row added
+   to `docs/RTM.md` naming the test file that will prove it, with status `planned`.
+   `node tools/check-rtm.js` must still pass.
+2. **Write the test first**, named as the RTM row says (`tests/req-...spec.ts`), and see it fail.
+3. **Build the smallest thing that makes it pass.** Nothing the row does not ask for.
+4. **Say in the pull request** which rows, which tests, what you ran, what you did not.
+5. **You never set a row to `passing` yourself.** Whoever builds something may not be the one who
+   judges it: a separate Verifier re-runs the test, reads whether it really proves the row, tries
+   to break the work, and only then sets the Status cell. Until then the honest status is
+   "built, not verified".
+6. **A decision you had to make that no row settles** goes in your pull request under that
+   heading, so Yesh can confirm or change it. Do not bury a choice in code.
+
+Work that is only configuration of an outside service (a Vercel project, a Fly.io app, DNS, an
+email sender) still follows it: the rows exist already (`REQ-TECH-09` for the public address;
+`REQ-TECH-93` for surviving failures and being restarted; `REQ-PROD-38` for sign-in emails), and
+what proves them is written down: the smoke test against the deployed address, the commands run,
+the settings set (names, never values).
+
 ## Rules that apply to everyone (from `CLAUDE.md` and `docs/ORCHESTRATION.md`)
 
-- **Requirements first.** A row in `docs/REQUIREMENTS.md` and a row in `docs/RTM.md` naming its
-  test, before code. Tests first. Only a separate Verifier marks a row `passing`.
 - **Do not add scope.** If it is not in a requirement row, ask Yesh.
 - **Never commit a secret**, the Supabase project's reference id, or a path from your own
-  machine. Keys live in `.env`, which git ignores.
-- **Commit explicit paths** (never `git add -A`). Do not touch `main` without Yesh.
+  machine. Keys live in `.env`, which git ignores; Yesh passes values to you outside the
+  repository. Never paste a key into a chat, an issue, a pull request or a log.
+- **Commit explicit paths** (never `git add -A`).
 - **Database changes are new migration files**, never edits to one already applied to the
-  remote Supabase project (all up to `20261205110300` and the accounts round's are applied;
-  see `docs/handover/supabase-first-apply.md` for how one is applied and recorded).
+  remote Supabase project (see `docs/handover/supabase-first-apply.md` for how one is applied and
+  recorded; only the shared branch's owner applies migrations to the real project).
 - **Every back-end database connection goes through `lib/db`'s `servicePool`.** On the real
   database anything else connects as the owner and bypasses the access rules.
+- **Spending money needs a stated limit from Yesh first**: any paid request to a provider, any
+  cloud resource. Record what you spent.
+- **Leave nothing running** that you started and no longer need (a cloud machine, a container).
+- **Talking to Yesh**: plain words, no shorthand, one thing at a time, a recommendation with
+  every choice, and say what was and was not checked.
 
 ## Who holds what (right now)
 
@@ -51,7 +105,7 @@ the web app on Vercel, and the always-on programs on Fly.io. They touch differen
 | **Packaging the always-on programs for Fly.io** (the second deployment task; decision 118) | A NEW folder `deploy/fly/` only: a Dockerfile and a Fly configuration per program, and a short `deploy/fly/README.md` | There are two always-on programs besides the web app: the **worker** (`tools/worker/run-worker.ts`; it takes projects from the queue, runs the agent, and has the billing proxy for Anthropic requests inside it) and the **scheduler** (`tools/ops/run-scheduler.ts`; periodic tasks and alerts). Read `tools/worker/README.md` and `tools/ops/README.md` first: they state what a supervisor must do. Facts to build on: Node 22; both read every setting from the environment (keys as Fly secrets, never in the image or the repository); both connect to Supabase's database through `lib/db` and need `DATABASE_CA_FILE` (`docs/setup/database-certificate.md`: the certificate is public and can be put in the image); stop signal SIGTERM with a grace of 60 seconds for the worker and 40 for the scheduler (Fly's `kill_timeout`); restart always; run TWO workers and ONE scheduler (two schedulers are safe, one is enough); the worker needs `ffmpeg` and room for the agent's program, about 230 MB of memory per turn in progress and `WORKER_MAX_TURNS` of them (4 by default), so plan for about 2 GB; job containers do NOT run on Fly: set `JOB_HOST=modal` (the worker then needs no Docker) with the Modal settings in `lib/host/README.md`; the billing proxy must be reachable only by the worker itself, never from the internet; each program writes a heartbeat to the database, and the web app's `/api/health/system` reports them, so an outside monitor can watch that address. **Do not edit `lib/`, `tools/` or `web/`**: if packaging needs a change there (a setting, a start command), add a line under Requests. Yesh has a Fly.io account and a token on his machine; ask him for access and for the spending limit before creating anything |
 | The look of the web app | `web/components/` (the markup and wording), `web/app/globals.css`, page files under `web/app/` that are not under `api/` | What each page does is fixed by `REQ-PROD-73` to `79`; its appearance is free. Do not change what a route returns. The tests drive the pages by their visible text and roles: run `tests/req-prod-73` to `77` and `79` after a change |
 | A public landing page with pricing | A new page under `web/app/` | Prices are not decided: use placeholders and say so |
-| **A domain name, and an outside monitor** | The domain registrar; a monitoring service of the team's choice | The app needs one public address for Vercel, for Supabase's redirect list, for Google sign-in and for Stripe's notices (`/api/stripe/webhook`). An outside monitor must watch `/api/health` and `/api/health/system`: only something outside can see the web app or the scheduler being down (`tools/ops/README.md`). Who receives alerts, and where, is Yesh's to decide |
+| **Pointing the domain at the app, and an outside monitor** | The domain's DNS settings; a monitoring service of the team's choice | Yesh has bought the domain (2026-12-05); ask him for its name and for access to its DNS. The app needs one public address for Vercel, for Supabase's redirect list, for Google sign-in and for Stripe's notices (`/api/stripe/webhook`). An outside monitor must watch `/api/health` and `/api/health/system`: only something outside can see the web app or the scheduler being down (`tools/ops/README.md`). Who receives alerts, and where, is Yesh's to decide |
 | An email-sending service for sign-up and password emails | Supabase's dashboard (custom SMTP) | Until it exists, Supabase delivers those emails only to the project's own team. Evidence: `docs/evidence/production-choices.md` section 2 |
 | Google sign-in | Google Cloud and Supabase's dashboard | Steps: `docs/setup/google-sign-in.md` |
 | Terms, privacy and refund pages | New pages under `web/app/` | The refund rule follows ElevenLabs (decision 106; `docs/evidence/production-choices.md` section 3) |
