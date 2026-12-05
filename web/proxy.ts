@@ -1,7 +1,7 @@
 // Runs before every request (Next.js "proxy", formerly middleware), as Supabase's guide for Next.js server-side auth
 // sets it up: it refreshes the session cookies with auth.getClaims(), which verifies the access token.
 //
-// REQ-PROD-39: a signed-out visitor asking for any app page is sent to sign-in, and any API route answers 401 with no
+// REQ-PROD-39: a signed-out visitor asking for any app page is sent to sign-in (but / shows the landing page, REQ-PROD-83), and any API route answers 401 with no
 // data. The exceptions: the sign-in, sign-up, forgot-password and reset-password pages, the sign-in service's routes under
 // /auth/ (callback, sign-in, sign-up, reset, sign-out), and Stripe's webhook (it proves itself by its signature).
 // Every route checks the session again itself (web/server/session.ts): this is the first gate, not the only one.
@@ -21,7 +21,13 @@ import { isTeam, isTeamPagePath } from './server/team/members';
  */
 const TEAM_PAGES_BUILT_AT = '/vfteam';
 
-const PUBLIC_PAGES = new Set(['/sign-in', '/sign-up', '/forgot-password', '/reset-password']);
+/**
+ * REQ-PROD-83: a signed-out visitor at / is shown the public landing page, built at app/welcome, by a rewrite (the
+ * address stays /). A signed-in creator at / gets their projects as before.
+ */
+const LANDING_BUILT_AT = '/welcome';
+
+const PUBLIC_PAGES = new Set(['/sign-in', '/sign-up', '/forgot-password', '/reset-password', LANDING_BUILT_AT]);
 const PUBLIC_PREFIXES = ['/auth/'];
 // The health routes (chaos finding 5) answer an outside monitor: ok / not ok and the build's id, nothing else.
 const PUBLIC_API = new Set(['/api/stripe/webhook', '/api/health', '/api/health/system']);
@@ -82,6 +88,16 @@ export async function proxy(request: NextRequest) {
   if (signedIn && isTeamPagePath(pathname) && isTeam(String(claims?.sub ?? ''), typeof claims?.email === 'string' ? claims.email : null)) {
     const to = request.nextUrl.clone();
     to.pathname = `${TEAM_PAGES_BUILT_AT}${pathname.slice('/team'.length)}`;
+    const headers = new Headers(request.headers);
+    headers.set('content-security-policy', csp);
+    const r = NextResponse.rewrite(to, { request: { headers } });
+    response.cookies.getAll().forEach((c) => r.cookies.set(c));
+    return secured(r, csp, pathname);
+  }
+
+  if (!signedIn && pathname === '/') {
+    const to = request.nextUrl.clone();
+    to.pathname = LANDING_BUILT_AT;
     const headers = new Headers(request.headers);
     headers.set('content-security-policy', csp);
     const r = NextResponse.rewrite(to, { request: { headers } });
